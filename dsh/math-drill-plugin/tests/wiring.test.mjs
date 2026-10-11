@@ -17,6 +17,10 @@ import { join } from 'node:path'
 import { after, before, describe, it } from 'node:test'
 
 import { apply, Config, inject, name } from '../src/index.js'
+// 命名空间导入（**不是**具名导入）：接缝修复的红灯必须是"接缝的红"，
+// 若用具名 `import { createToolClient }`，提交①（只改测试、还没补导出）会在 **ESM 链接期**抛
+// `SyntaxError: does not provide an export named` —— 整个文件不执行，红灯变成模块加载错误。
+import * as plugin from '../src/index.js'
 import { MATH_DRILL_TOOL_NAMES } from '../src/tools.js'
 // 真实契约的锚：桩（stub）不自己发明方法名，而是**照着真服务的原型**建。
 // 起因（2026-09-19 实拍）：我把 `ctx.webServer.register` 写成 `registerRoute`，
@@ -113,16 +117,36 @@ function fakeResponse() {
 
 before(async () => {
   upstream = await new Promise((resolve) => {
+    const requests = []
     const server = createServer((req, res) => {
+      // 端点断言要用的**请求账本**（照 plugin.test.mjs 的 writes 惯例；这是接缝层的真实 HTTP 面）
+      requests.push({ method: req.method, url: req.url })
       if ((req.headers.authorization ?? '') !== `Bearer ${CREDENTIAL}`) {
         res.writeHead(401, { 'content-type': 'application/json' }); res.end('{"error":"unauthorized"}'); return
+      }
+      if (req.method === 'POST') {
+        let raw = ''
+        req.on('data', (chunk) => { raw += chunk })
+        req.on('end', () => {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify(req.url === '/m/coach/note'
+            ? { ok: true, id: 7, qid: 'imp.x.s0001', kind: 'grade', user: 'owner' }
+            : { ok: true, id: 1, difficulty: 4, difficultySource: 'agent', difficultyBase: 3 }))
+        })
+        return
       }
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify(req.url === '/api/daily'
         ? { server_version: 3, daily: { date: '2026-09-19' }, questions: [QUESTION] }
-        : { server_version: 3, data: { settings: { examTrack: 'math1' }, daily: null, checkins: {}, cards: {}, notes: {} } }))
+        : req.url.startsWith('/api/attempts')
+          ? { server_version: 3, attempts: [], days: 30 }
+          : req.url === '/api/kp'
+            ? { server_version: 3, kp: { c1n1: { subject: 'math1', chapter: '第一章 行列式' } } }
+            : { server_version: 3, data: { settings: { examTrack: 'math1' }, daily: null, checkins: {}, cards: {}, notes: {} } }))
     })
-    server.listen(0, '127.0.0.1', () => resolve({ server, baseUrl: `http://127.0.0.1:${server.address().port}` }))
+    server.listen(0, '127.0.0.1', () => resolve({
+      server, requests, baseUrl: `http://127.0.0.1:${server.address().port}`,
+    }))
   })
   credDir = mkdtempSync(join(tmpdir(), 'math-drill-wiring-'))
 })
@@ -201,6 +225,54 @@ describe('插件接线（ADR-015 决策 1/5）', () => {
     const error = await registeredVia(ctx.toolCalls)[0].execute({}, {}).then(() => null, (thrown) => thrown)
     assert.match(error.message, /权限过宽/)
     assert.equal(error.message.includes(CREDENTIAL), false)
+  })
+
+  // 2026-10-11 补：**端点断言**。为什么必须落在本文件（复核 ⚡）：
+  // 本文件走**接缝**（apply → wrapper → 工厂），而 plugin.test 直连工厂、整个跳过 wrapper；
+  // 两边各自全绿、中间那道缝从两侧都被绕过 —— 于是 math_drill_review / math_drill_write_review
+  // 出生即坏 20 天无人发现（全仓库对 /api/kp 与 /api/attempts 的请求次数 = 0）。
+  it('接缝与工厂同形 + 每个工具都打到它该打的端点（端点断言）', async () => {
+    // 同形断言放在**端点断言之后**：端点差集是承重证据（接缝缺方法的直接后果），
+    // 先断言 typeof 会让测试停在这里、看不到端点的实际 vs 期望。
+    const hasFactoryShapedExport = typeof plugin.createToolClient === 'function'
+
+    const path = join(credDir, 'credential-seam')
+    writeFileSync(path, `${CREDENTIAL}\n`, { mode: 0o600 })
+    chmodSync(path, 0o600)
+    const ctx = fakeContext()
+    await apply(ctx, { baseUrl: upstream.baseUrl, credentialPath: path })
+
+    const tools = registeredVia(ctx.toolCalls)
+    // 每个工具的**合法实参**（朴素 execute({}) 会在参数校验处就抛，测不到接缝）
+    const argsOf = {
+      math_drill_progress: {},
+      math_drill_today: {},
+      math_drill_review: { days: 30 },
+      math_drill_set_difficulty: { qid: 'lin.det.05ea473736a6', difficulty: 4, reason: '接缝测试' },
+      math_drill_write_review: { qid: 'imp.x.s0001', kind: 'grade', summary: '接缝测试用小结' },
+    }
+    const before = upstream.requests.length     // ← 快照切片：假上游是**文件级共享**的
+    const failures = []
+    for (const tool of tools) {
+      const args = argsOf[tool.name]
+      assert.ok(args !== undefined, `工具 ${tool.name} 没有实参表 —— 加工具时同步补这里`)
+      try {
+        await tool.execute(args, {})
+      } catch (error) {
+        failures.push(`${tool.name}: ${error.message}`)
+      }
+    }
+    const hit = new Set(upstream.requests.slice(before).map((r) => r.url.split('?')[0]))
+    const expected = ['/api/state', '/api/kp', '/api/attempts', '/api/daily',
+      '/m/qbank/set_difficulty', '/m/coach/note']
+    const missing = expected.filter((endpoint) => !hit.has(endpoint))
+    assert.deepEqual(missing, [],
+      `端点没打全（接缝缺方法的直接证据）。缺：${missing.join(' ')}｜实际：${[...hit].join(' ')}｜工具报错：${failures.join(' | ')}`)
+
+    // ② 同形断言（防回归：工厂有、wrapper 没有）。用 typeof 而不是具名导入 ——
+    //    提交①还没补导出，具名导入会在 **ESM 链接期**整文件不执行（红灯变成模块加载错误）。
+    assert.equal(hasFactoryShapedExport, true,
+      'wrapper 必须具名导出 createToolClient（防回归：工厂有、wrapper 没有）')
   })
 })
 
