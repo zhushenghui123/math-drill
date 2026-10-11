@@ -20,6 +20,79 @@ import { createMathDrillTools, MATH_DRILL_TOOL_NAMES, MATH_DRILL_WRITE_TOOL_NAME
 
 export { stripQuestionAnswers, summarizeDaily, summarizeProgress, summarizeReview } from './summarize.js'
 
+/**
+ * 造「交给工具的那个客户端门面」——必须是**与 API 工厂同形**的一层（4 读 2 写）。
+ *
+ * 为什么要单独具名导出（2026-10-11，接缝修复）：这个 wrapper 以前只活在 `apply()` 内部，
+ * 测试拿不到它的键 ⇒ 「工厂有、wrapper 没有」这类**接缝缺陷**从两侧都被绕过：
+ * `math_drill_review` 用了 `attempts`/`kp`、`math_drill_write_review` 用了 `writeNote`，
+ * 而 wrapper 只有 `state`/`daily`/`setDifficulty` ⇒ 两个工具**出生即坏**（前者 2026-09-20 起、
+ * 后者 2026-10-08 起，直到 10-11 复核用逐工具端点断言才抓到）。导出后测试可断言
+ * `Object.keys(createToolClient(...)) ⊇ Object.keys(createMathDrillClient(...))`。
+ *
+ * ⚠️ **不许改成生成式 wrapper**（`for (const key of keys)`）：会丢掉 ADR-018 / ADR-023 那类注释，
+ *    与本仓库的审计文化不符；新增方法请**手写**并注明出处 ADR。
+ *
+ * @param {{baseUrl: string, credentialPath: string, credentialEnv: string, timeoutMs: number}} resolved
+ * @returns {object} 与 `createMathDrillClient` 同形的门面（读 4 + 写 2）
+ */
+export function createToolClient(resolved) {
+  /** 每次调用现取凭据（轮换后无需重启；文件权限每次校验）。 */
+  function client() {
+    const credential = readCredential({ path: resolved.credentialPath, env: resolved.credentialEnv })
+    return createMathDrillClient({ baseUrl: resolved.baseUrl, credential, timeoutMs: resolved.timeoutMs })
+  }
+
+  return {
+    // ── 读方法（4）────────────────────────────────────────────
+    state: async () => {
+      try {
+        return await client().state()
+      } catch (error) {
+        throw explain(error, resolved)
+      }
+    },
+    kp: async () => {
+      try {
+        return await client().kp()
+      } catch (error) {
+        throw explain(error, resolved)
+      }
+    },
+    attempts: async (days) => {
+      try {
+        return await client().attempts(days)
+      } catch (error) {
+        throw explain(error, resolved)
+      }
+    },
+    daily: async () => {
+      try {
+        return await client().daily()
+      } catch (error) {
+        throw explain(error, resolved)
+      }
+    },
+    // ── 写方法（2，白名单；想加第三个必须先立 ADR）──────────────
+    // ADR-018：agent 判定的**难度**写回题库（append-only，取最新）。
+    setDifficulty: async (qid, difficulty, reason) => {
+      try {
+        return await client().setDifficulty(qid, difficulty, reason)
+      } catch (error) {
+        throw explain(error, resolved)
+      }
+    },
+    // ADR-023：agent 的**复盘/评语**写回控制台（kind=grade|review）。
+    writeNote: async (qid, kind, summary, reason, attemptId) => {
+      try {
+        return await client().writeNote(qid, kind, summary, reason, attemptId)
+      } catch (error) {
+        throw explain(error, resolved)
+      }
+    },
+  }
+}
+
 /** cordis 诊断用的插件名（与 cordis.patch.yml 的 id 对应）。 */
 export const name = 'math-drill-dsh'
 
@@ -68,38 +141,9 @@ export async function apply(ctx, config) {
     timeoutMs: Number(config?.timeoutMs ?? 10_000),
   }
 
-  /** 每次调用现取凭据（轮换后无需重启；文件权限每次校验）。 */
-  function client() {
-    const credential = readCredential({ path: resolved.credentialPath, env: resolved.credentialEnv })
-    return createMathDrillClient({ baseUrl: resolved.baseUrl, credential, timeoutMs: resolved.timeoutMs })
-  }
-
-  const tools = createMathDrillTools({
-    client: {
-      state: async () => {
-        try {
-          return await client().state()
-        } catch (error) {
-          throw explain(error, resolved)
-        }
-      },
-      daily: async () => {
-        try {
-          return await client().daily()
-        } catch (error) {
-          throw explain(error, resolved)
-        }
-      },
-      // ⚠️ 唯一的写方法（ADR-018）：agent 判定的难度写回题库。其余全是读。
-      setDifficulty: async (qid, difficulty, reason) => {
-        try {
-          return await client().setDifficulty(qid, difficulty, reason)
-        } catch (error) {
-          throw explain(error, resolved)
-        }
-      },
-    },
-  })
+  // 工具与 `/math` 命令**共用同一个门面**（同形、同错误包装）。
+  const toolClient = createToolClient(resolved)
+  const tools = createMathDrillTools({ client: toolClient })
 
   for (const tool of tools) {
     ctx.effect(() => ctx.tools.register(tool), `${name}: tool ${tool.name}`)
@@ -122,7 +166,7 @@ export async function apply(ctx, config) {
       handler: async (invocation) => {
         const argument = String(invocation?.rawInput ?? '').trim().toLowerCase()
         try {
-          const mathDrill = client()
+          const mathDrill = toolClient
           if (argument === '' || argument === 'progress') {
             return { kind: 'success', text: summarizeProgress(await mathDrill.state()) }
           }
