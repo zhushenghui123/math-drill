@@ -9,6 +9,12 @@
 
 const TRACK_NAMES = { math1: '数学一', math2: '数学二', math3: '数学三' }
 
+/** 学科 id → 中文名（ADR-026：agent 认科目靠它，不靠题号前缀猜）。 */
+const SUBJECT_NAMES = { calculus: '高等数学', linear: '线性代数', prob: '概率论与数理统计' }
+
+/** 难度的三条来源（ADR-018）→ 人话。题单与题库筛选共用同一套措辞。 */
+const DIFF_SOURCE = { agent: 'agent 评', question: '题库原生', none: '没标' }
+
 /**
  * 剥掉题目里的答案与解析（红线：agent 在讲解侧，不在答案侧）。
  *
@@ -98,14 +104,28 @@ export function summarizeDaily(payload) {
     types.set(type, (types.get(type) ?? 0) + 1)
   }
   const fmt = (map) => [...map.entries()].map(([key, count]) => `${key}×${count}`).join('、')
-  return [
+  const lines = [
     `今日题单（server_version=${payload?.server_version ?? 0}）：**${questions.length} 题**`,
     `· 考点：${fmt(kids)}`,
     `· 难度：${fmt(difficulties)}`,
     `· 题型：${fmt(types)}`,
     `· 题号：${questions.map((q) => String(q?.id ?? '?')).join('、')}`,
-    '（**题面与答案都不在本输出内**：看题、做题、判分都在研数控制台；这里只提供"该练什么"的数据。）',
-  ].join('\n')
+  ]
+  // ADR-026：**逐题**带上"在哪 + 练没练过"。以前只有 kid 码与题号 ⇒ agent 分不出科目/章，
+  // 实测它按题号前缀猜科目还猜错了（`imp.jmdw-gailv.*` 是来源书的 slug，不是科目）。
+  lines.push('· 逐题（科目 · 章 ｜ 考点 ｜ 难度 ｜ 作答状态）：')
+  for (const raw of questions) {
+    const q = stripQuestionAnswers(raw)
+    const place = [SUBJECT_NAMES[q.subject] ?? q.subject, q.chapter].filter(Boolean).join(' · ')
+    const kid = q.kidTitle ? String(q.kidTitle) : String(q.kid ?? '（未标注考点）')
+    const difficulty = q.difficulty === null || q.difficulty === undefined
+      ? '难度没标'
+      : `难度 ${q.difficulty}${DIFF_SOURCE[q.difficultySource] ? `（${DIFF_SOURCE[q.difficultySource]}）` : ''}`
+    const state = q.done === undefined ? '' : (q.done ? (q.wrong ? '；做过、从没做对过' : '；做过') : '；未做')
+    lines.push(`  - ${q.id} ｜ ${place || '（未归类）'} ｜ ${kid} ｜ ${difficulty}${state}`)
+  }
+  lines.push('（**题面与答案都不在本输出内**：看题、做题、判分都在研数控制台；这里只提供"该练什么"的数据。）')
+  return lines.join('\n')
 }
 
 /**
@@ -140,9 +160,6 @@ export function summarizeReview(attempts, kp) {
   lines.push('（题面与答案不在本输出内：看题、改错、判分都在研数控制台；这里只给"该补哪儿"的线索。）')
   return lines.join('\n')
 }
-
-/** 难度的三条来源（ADR-018）→ 人话。 */
-const DIFF_SOURCE = { agent: 'agent 评', question: '题库原生', none: '没标' }
 
 /**
  * `/m/qbank/list` 的返回 → **给模型看的候选清单**（ADR-025：agent 排题的"眼睛"）。

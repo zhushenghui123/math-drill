@@ -12,7 +12,7 @@
 | 工具 | 上游 | 给 agent 的 |
 |---|---|---|
 | `math_drill_progress` | `GET /api/state` | 轨道、目标考试与剩余天数、今日完成度、打卡、卡片/笔记数 |
-| `math_drill_today` | `GET /api/daily` | **只回数据**：题数、考点分布、难度分布、题型分布、题号（**不回题面/答案** —— 题在看板看） |
+| `math_drill_today` | `GET /api/daily` | **只回数据**：题数、考点/难度/题型分布、题号，**外加逐题的「科目 · 章 ｜ 考点人话 ｜ 难度 ｜ 作答状态」**（ADR-026；仍**不回题面/答案**） |
 | `math_drill_review` | `GET /api/attempts` + `/api/kp` | 对错与正确率、**最该复习的考点**（kid 翻人话）、最近错题（日期+考点+题号） |
 | `math_drill_pick` | `GET /m/qbank/list` | **排题的"眼睛"**（ADR-025）：按科目/章/考点/作答状态/难度筛题 + 排重名单 + 只看"我学过的章"；**只回元数据（题号/章/考点/难度/状态）**，题面与答案都不进上下文 |
 | `math_drill_set_difficulty` ⚠️**唯一的写** | `POST /m/qbank/set_difficulty` | 把**你判定的难度**写回题库（1-4 + 一句理由）；控制台随后按它显示，题库原生值保留 |

@@ -238,12 +238,61 @@ class APITestCase(ServerCase):
         self.assertGreaterEqual(len(qs), 1, "题库非空（test_07 已灌 2 题）")
         for f in ("id", "kid", "type", "stem", "options", "answer", "difficulty"):
             self.assertIn(f, qs[0])
+        # ADR-026：题单每题还要带「它在哪、练没练过」—— agent 靠这几个字段分堆，
+        # 光有 kid 码它分不出科目（实测按题号前缀猜还猜错了）。
+        for f in ("chapter", "subject", "kidTitle", "done", "wrong"):
+            self.assertIn(f, qs[0])
         # 同一天同一批：两次请求顺序与内容一致（确定性）
         _, body2, _ = _req(self.url("/api/daily"), cookie=self.cookie)
         self.assertEqual([q["id"] for q in qs], [q["id"] for q in body2["questions"]])
         # 未登录拿不到题库
         status_noauth, _, _ = _req(self.url("/api/daily"))
         self.assertEqual(status_noauth, 401)
+
+    def test_10c_daily_carries_where_and_progress(self) -> None:
+        """ADR-026 的行为面：科目/章/考点人话要对 ✓，作答状态要按**该用户**算 ✓。"""
+        self.store.load_kp([{"id": "c1n1", "title": "两个重要极限（一）",
+                             "chapter": "第一章 函数、极限与连续", "subject": "calculus",
+                             "exam": "all", "related": None}])
+        _, body, _ = _req(self.url("/api/daily"), cookie=self.cookie)
+        q = body["questions"][0]
+        self.assertEqual((q["subject"], q["chapter"], q["kidTitle"]),
+                         ("calculus", "第一章 函数、极限与连续", "两个重要极限（一）"))
+        self.assertEqual((q["done"], q["wrong"]), (False, False), "没做过的题不能显示成做过")
+
+        # 判错一次（判定的唯一入口是 /api/judge，这里直接把判决喂给 store）
+        self.store.record_attempt(qid=QUESTION["id"], kid="c1n1",
+                                  result={"verdict": "server_false", "correct": False})
+        _, body2, _ = _req(self.url("/api/daily"), cookie=self.cookie)
+        self.assertEqual((body2["questions"][0]["done"], body2["questions"][0]["wrong"]),
+                         (True, True), "做过且从没做对过 ⇒ wrong=True")
+
+        # 红线不变：agent 身份仍拿不到 answer，但**这些元数据要给**（否则它没法分堆）
+        _, agent_body, _ = _req(self.url("/api/daily"), bearer=self.bearer)
+        aq = agent_body["questions"][0]
+        self.assertIsNone(aq.get("answer"), "agent 不得拿到答案（ADR-016 决策 4）")
+        self.assertEqual((aq["subject"], aq["chapter"], aq["kidTitle"]),
+                         ("calculus", "第一章 函数、极限与连续", "两个重要极限（一）"))
+        self.assertEqual((aq["done"], aq["wrong"]), (True, True))
+
+    def test_10d_daily_difficulty_uses_effective_value(self) -> None:
+        """口径一致：题单的 `difficulty` = **生效值**（agent 判定优先），与题库页同源。
+
+        这是上线实测抓出来的坑：原生列 `questions.difficulty` 大面积为空（实测 6071/6120），
+        而 `agent_difficulty` 覆盖 6022 道 ⇒ 只看原生列会让 agent 在题单里看到"难度没标"，
+        而**同一批题**在题库页明明有难度 —— 两处真值。
+        """
+        _, body, _ = _req(self.url("/api/daily"), cookie=self.cookie)
+        q = body["questions"][0]
+        self.assertEqual((q["difficulty"], q["difficultyBase"], q["difficultySource"]),
+                         (2, 2, "question"), "没有 agent 判定时，题库原生值就是生效值")
+
+        self.store.record_difficulty(qid=QUESTION["id"], difficulty=4,
+                                     reason="先配方再用夹逼", src="dsh")
+        _, body2, _ = _req(self.url("/api/daily"), cookie=self.cookie)
+        q2 = body2["questions"][0]
+        self.assertEqual((q2["difficulty"], q2["difficultyBase"], q2["difficultySource"]),
+                         (4, 2, "agent"), "agent 判定优先，题库原生值只作留痕")
 
     def test_11_module_rpc_phase_gating(self) -> None:
         status, body, _ = _req(self.url("/m/review/sync"), method="POST", body={},

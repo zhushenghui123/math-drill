@@ -64,6 +64,13 @@ const QUESTION_WITH_ANSWER = {
   options: null,
   answer: '-3',
   analysis: '按第一行展开：1*(5*10-6*8)-2*(4*10-6*7)+3*(4*8-5*7) = -3。',
+  // ADR-026：题单每题带的"它在哪、练没练过"
+  subject: 'linear',
+  chapter: '第一章 行列式',
+  kidTitle: '行列式的性质与计算',
+  difficultySource: 'agent',
+  done: false,
+  wrong: false,
 }
 
 /** `/m/qbank/list` 的一行候选（ADR-025）。**故意带 `stem`**：用例要证明它不进模型上下文。 */
@@ -325,9 +332,25 @@ describe('红线：答案不进模型上下文（ADR-013 定位 / ADR-015 决策
     assert.match(text, /难度：2×1/)
     assert.match(text, /题型：blank×1/)
     assert.match(text, /linalg\.det\.3x3\.a/, '题号要给出（agent 据此指路）')
+    assert.match(text, /线性代数 · 第一章 行列式/, '科目+章要给（ADR-026：agent 靠它分堆）')
+    assert.match(text, /行列式的性质与计算/, '考点要给人话，不给 kid 码')
+    assert.match(text, /难度 2（agent 评）；未做/, '每题都要有难度（含来源）与作答状态')
     assert.equal(text.includes('三阶行列式'), false, '题面不进 DSH（决策人 2026-09-20 校正方向）')
     assert.equal(text.includes(QUESTION_WITH_ANSWER.answer), false, '答案不得进上下文')
     assert.equal(text.includes('按第一行展开'), false, '解析不得进上下文')
+  })
+
+  it('summarizeDaily：老服务端（没有新字段）也不崩，退化成 kid 码与"难度没标"', () => {
+    const legacy = { ...QUESTION_WITH_ANSWER }
+    delete legacy.subject
+    delete legacy.chapter
+    delete legacy.kidTitle
+    delete legacy.done
+    delete legacy.wrong
+    const text = summarizeDaily({ server_version: 7, daily: {}, questions: [legacy] })
+    assert.match(text, /c1n1/, '没了 chapter/kidTitle 就退回 kid 码')
+    assert.match(text, /难度 2/)
+    assert.equal(text.includes('未做'), false, '没有 done 字段时不编造作答状态')
   })
 
   it('summarizeDaily 空题库时给一句可读的说明', () => {

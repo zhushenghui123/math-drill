@@ -379,11 +379,46 @@ class Bridge:
         if not rows:
             return []
         stats = {r["qid"]: r for r in self.store.list_attempt_stats(user=user)}
-        kp = {r["id"]: {"chapter": r["chapter"], "subject": r["subject"]}
-              for r in self.store.conn.execute("SELECT id, chapter, subject FROM kp")}
+        # ADR-026：`kp` 多取一个 `title` —— 题单里每道题要能把 kid 翻成**人话**（agent 认得出"哪几道是概率"）。
+        kp = {r["id"]: {"chapter": r["chapter"], "subject": r["subject"], "title": r["title"]}
+              for r in self.store.conn.execute("SELECT id, chapter, subject, title FROM kp")}
         picked = pick_daily(rows, stats=stats, kp=kp, limit=limit,
                             today=date.today(), tau_days=self.cfg.tau_days)
-        return [self._question_json(r, with_answer=with_answer) for r in picked]
+        # ADR-026 修正：难度取**生效值**（agent 判定优先）—— 与题库页/控制台同一个口径。
+        # 实测：`questions.difficulty` 原生列 6071/6120 为空、但 `agent_difficulty` 覆盖 6022 道；
+        # 只看原生列 ⇒ 题单里 8/8 显示"难度没标"，而同一批题在题库页明明有难度（两处真值）。
+        adiff = self.store.latest_difficulties()
+        return [self._daily_question_json(r, stats, kp, adiff, with_answer=with_answer) for r in picked]
+
+    def _daily_question_json(self, row: dict, stats: dict, kp: dict, adiff: dict, *,
+                             with_answer: bool) -> dict:
+        """题单里的一道题 = 题目本体 + **「它在哪、练没练过」**（ADR-026）。
+
+        为什么要有这一层：题单以前只给 `kid` 码与题号，agent 拿它**分不出科目/章**
+        （实测过：它按题号前缀猜科目，猜错 —— `imp.jmdw-gailv.*` 是**来源书**的 slug，不是科目），
+        于是"按学过/没学过分堆"这件事在数据上根本不成立。
+
+        ⚠️ 红线不变：`answer` / `analysis` 只由 `with_answer` 决定（agent 身份不给，ADR-016 决策 4）；
+        `stem` 仍在（浏览器要渲染卡片）—— agent 侧由插件的 `summarizeDaily` 负责**不渲染**它。
+        """
+        q = self._question_json(row, with_answer=with_answer)
+        node = kp.get(row.get("kid") or "") or {}
+        st = stats.get(row["id"]) or {}
+        attempts = int(st.get("n") or 0)
+        correct = int(st.get("correct") or 0)
+        q["chapter"] = node.get("chapter")          # 章（= 题目类型）
+        q["subject"] = node.get("subject")          # 科目 id（calculus / linear / prob）
+        q["kidTitle"] = node.get("title")           # 考点人话
+        q["done"] = attempts > 0                    # 作答状态（该用户自己的）
+        q["wrong"] = attempts > 0 and correct == 0  # 做过但从没做对过
+        # 难度：**agent 判定优先**（ADR-018 决策 2 的读取口径，与 qbank 模块 `_difficulty_fields` 同源）
+        agent_rated = adiff.get(row["id"]) or {}
+        if agent_rated:
+            q["difficulty"] = agent_rated.get("difficulty")
+        q["difficultyBase"] = row.get("difficulty")
+        q["difficultySource"] = ("agent" if agent_rated
+                                 else ("question" if row.get("difficulty") is not None else "none"))
+        return q
 
 
 # ---------------------------------------------------------------- HTTP
