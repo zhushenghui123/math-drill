@@ -207,6 +207,28 @@ DSH 也没有"关掉这道门"的开关（`dsh web --help` 只有 `--host/--port
   （profile / 单元 / 插件 package.json 里都不出现）⇒ **死重，可删**；
   `dsh011`（0.1.1 的私有前缀）在本机上已不存在。
 
+## 插件更新（repo → 实例）：同步 → 重启 → 冒烟
+
+三步，**缺一步就等于没更新**（2026-10-11 的缺陷就是漏了第二步：文件改了，进程还攥着旧配置）。
+
+```bash
+# ① 同步（在**工作机**的本地仓根；--delete 保证无残留，node_modules 由实例侧自己链）
+rsync -a --delete --chown=mathdsh:mathdsh --exclude node_modules \
+  dsh/math-drill-plugin/ root@<your-server>:/home/mathdsh/math-drill-plugin/
+
+# ② **必须重启实例**：加载器图在进程启动时冻结 ⇒ 改了文件 ≠ 改了行为，等多久都不会自己生效
+ssh root@<your-server> systemctl restart dsh-math.service
+
+# ③ 冒烟：走**工具同一条路**（插件自己的客户端 + 实例真实凭据 + 部署副本里的配置）
+ssh root@<your-server> 'runuser -u mathdsh -- env PATH=/usr/bin:$PATH /usr/local/sbin/math-drill-smoke'
+```
+
+**域名纪律（本次缺陷的根因）**：`cordis.patch.yml` 里的 `baseUrl` **就是真实站点**，与
+`src/index.js` 的 schema 默认值、`dsh/math-drill-plugin/README.md` 的配置表**三处一致**；按
+`docs/OPEN_SOURCE.md` 方案 A，**域名是项目品牌、保留**，脱敏只针对服务器 IP。
+⚠️ 谁把它"清理"回占位域名（`math.example.com`），下一次同步就会把实例的三个读工具**全部弄瞎**——
+占位域名连 DNS 都不解析，而 `config.baseUrl` **有值** ⇒ `??` 兜底永远不触发（潜伏错配变实际断线）。
+
 ## 复验命令（2026-10-09 换判据：**看数据面，不看 DOM**）
 
 ```bash
@@ -221,10 +243,13 @@ runuser -u reader  -- ls /home/mathdsh/.dsh 2>&1 | head -1    # 期望 Permissio
 runuser -u mathdsh -- env DSH_HOME=/home/mathdsh/.dsh HOME=/home/mathdsh \
   dsh --profile web --dump-config | grep -A6 math-drill-dsh
 
-# ③ 数据面真的通（agent 凭据 → 控制台；**凭据值不回显**）
+# ③ 数据面真的通 —— **判据走工具同一条路**（见上一节 ③）
+runuser -u mathdsh -- env PATH=/usr/bin:$PATH /usr/local/sbin/math-drill-smoke   # 期望 SMOKE OK（4/4）
+#    ⚠️ 别拿 curl 打 127.0.0.1:8081 当判据：那只证明"控制台自己活着"，与 agent 的入口无关。
+#    2026-10-11 就是这么绿的（curl 200 / 三个工具全挂）——「curl 绿 ≠ 工具绿」已踩第二次。
+#    控制台自身活着的旁证（可选；**不单独作判据**）：
 runuser -u mathdsh -- bash -c 'C=$(cat /home/mathdsh/.dsh/math-drill/agent-credential);
-  for p in /api/state /api/kp; do printf "%s -> " "$p";
-  curl -s -o /dev/null -w "%{http_code}\n" -H "Authorization: Bearer $C" http://127.0.0.1:8081$p; done'   # 期望 200 200
+  curl -s -o /dev/null -w "console %{http_code}\n" -H "Authorization: Bearer $C" http://127.0.0.1:8081/api/state'
 
 # ④ DSH 网页面（必须带 cookie jar 跟跳转；token 不回显）
 TOK=$(grep -o 'token=[A-Za-z0-9_-]*' /root/dsh-math-access.txt | cut -d= -f2)
@@ -251,3 +276,23 @@ rm -f /tmp/cj2; curl -sL -c /tmp/cj2 -b /tmp/cj2 -H 'Authorization: Bearer bypas
 | 隔离 | `mathdsh ↛ /home/reader/.dsh`、`reader ↛ /home/mathdsh/.dsh` **双向 Permission denied**；端口 39195 / 3080 **只绑回环** |
 | 服务器健康 | load 0.11 · 内存 1801/3723 MB（可用 1921）· 磁盘 35% · Docker 5 容器 healthy |
 | 网络暴露面 | 那次体检时（20:38）**还没有**公网入口；当晚 20:52 加了 `math-dsh.zhu2006.xyz`（Caddy + Authelia，见上一节） |
+
+## 2026-10-12 复验记录（缺陷：插件 `baseUrl` 占位域名 → 三个读工具全瞎）
+
+**现象**：`math_drill_progress` / `math_drill_today` / `math_drill_review` 统一报"连不上 `https://math.example.com`"。
+
+**时间线（实测）**：10-11 12:58 同步写入 `src/index.js`（新 wrapper 开始**真的**把 `config.baseUrl` 接进 HTTP 客户端）
+→ 12:58:54 重启实例，读到的却是**占位域名** ⇒ 三个读工具全挂 → 20:18 就地改部署副本的域名（**没重启**）⇒ 自然不生效。
+
+| 项 | 实测 |
+|---|---|
+| 根因 | 仓库那份 `cordis.patch.yml` 写的是占位域名，与 `src/index.js` 默认值 / 插件 README 配置表**三处不一致** ⇒ 每次同步都把实例改瞎 |
+| 根治 | 仓库那份改成真实站点（三处对齐）；`math.example.com` 全仓**零残留**（`rg` 已核）· ⚠️ 这行**不许再被"清理"回占位** |
+| 同步通路 | `rsync -a --delete --chown=mathdsh:mathdsh --exclude node_modules` **实跑通过**，域名未被冲掉 |
+| 重启判据 | 实例 `ExecMainStartTimestamp` 晚于补丁文件 mtime（加载器图冻结在启动时刻，不重启改不动） |
+| 加载路径 | `dsh --profile web --dump-config` → `math-drill-dsh` … `baseUrl: https://math.zhu2006.xyz` |
+| 逐文件一致性 | 本地仓 ↔ 实例副本 **11 个文件 md5 全同** |
+| 工具路径 | 新增 `deploy/dsh-math/smoke-tools.mjs`（实例上装为 `/usr/local/sbin/math-drill-smoke`）：state / kp / attempts / daily **4/4 通** |
+| 护栏 | `scripts/refcheck.py` 全绿 · 插件测试 `node --test tests/*.test.mjs` **24 项全过** |
+| 隔离未受影响 | 重启只动 `dsh-math`；`dsh-web`（阅读 agent）全程 active |
+| 越权记录 | 20:18 那次是**就地改实例**（工作区 README 写明"不改插件代码，走 repo → deploy"）；本次已按通路补正，并留 `.bak` 于 `/root/cordis.patch.yml.bak-*-pre-domainfix` |

@@ -14,8 +14,10 @@
       name: '@math-drill/dsh-plugin'
       config:
         # math-drill 服务地址（生产：Caddy 反代后的域名）
-        # ⚠️ 部署时改成你自己的站点（本仓开源，不写死任何人的域名）
-        baseUrl: 'https://math.example.com'
+        # 域名 = 项目自己的品牌，按 docs/OPEN_SOURCE.md 方案 A **保留**；脱敏只针对服务器 IP。
+        # 与 src/index.js 的 schema 默认值保持一致 —— 两处写不一样，同步一次就会把实例改瞎。
+        # ⚠️ 改这里必须重启实例（加载器图在进程启动时冻结），否则改动不生效。
+        baseUrl: 'https://math.zhu2006.xyz'
         # 服务间凭据文件（0600）。留空则只认 credentialEnv。
         credentialPath: !!js dshHomePath('math-drill/agent-credential')
         # 环境变量覆盖位（优先级高于文件）；名字里**没有**凭据值
