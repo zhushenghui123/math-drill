@@ -48,6 +48,7 @@ const FACES = [
   ['kp（考点目录，progress/review 共用）', () => client.kp()],
   ['attempts（math_drill_review 的面）', () => client.attempts(7)],
   ['daily（math_drill_today 的面）', () => client.daily()],
+  ['qbank（math_drill_pick 的面，ADR-025）', () => client.qbankList({ limit: 3 })],
 ]
 
 function shapeOf(value) {
@@ -68,5 +69,5 @@ for (const [label, call] of FACES) {
   }
 }
 
-console.log(failed === 0 ? 'SMOKE OK（4/4）' : `SMOKE FAIL（${failed} 个面不通）`)
+console.log(failed === 0 ? `SMOKE OK（${FACES.length}/${FACES.length}）` : `SMOKE FAIL（${failed} 个面不通）`)
 process.exit(failed === 0 ? 0 : 1)

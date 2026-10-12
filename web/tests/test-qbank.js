@@ -96,6 +96,12 @@ console.log('\n=== web/js/qbank.js 题库浏览 ===');
      /qbLast\.chapter !== chapter\) \{ qbKid = null/.test(qbankSrc));
   ok('考点筛选下的空状态有专门文案（不跟"这个类型还没有题"混）',
      /这个考点下没有符合条件的题/.test(qbankSrc));
+  // 第四维筛选：只看我学过的（ADR-025）—— 判据在服务端，前端只负责把开关变成参数
+  ok('只看我学过的：开关打开时把 learned 传给服务端', /params\.learned\s*=\s*true/.test(qbankSrc));
+  ok('只看我学过的：是可与"全部/未做/做错"叠加的独立开关（不是第四档互斥筛选）',
+     /qbLearned = !qbLearned/.test(qbankSrc) && typeof qb.setLearned === 'function');
+  ok('只看我学过的：空状态解释"按章"，不让人以为题坏了',
+     qbankSrc.indexOf('只看我学过的') >= 0 && qbankSrc.indexOf('按章') >= 0);
   ok('难度来源标记：agent 评过的题要标出来', /difficultySource === 'agent'/.test(qbankSrc)
      && /agent 评/.test(qbankSrc));
   ok('学科中文名从知识树取（不在 qbank.js 里另立一套）',

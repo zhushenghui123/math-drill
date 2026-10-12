@@ -21,7 +21,7 @@ import { createMathDrillTools, MATH_DRILL_TOOL_NAMES, MATH_DRILL_WRITE_TOOL_NAME
 export { stripQuestionAnswers, summarizeDaily, summarizeProgress, summarizeReview } from './summarize.js'
 
 /**
- * 造「交给工具的那个客户端门面」——必须是**与 API 工厂同形**的一层（4 读 2 写）。
+ * 造「交给工具的那个客户端门面」——必须是**与 API 工厂同形**的一层（5 读 2 写）。
  *
  * 为什么要单独具名导出（2026-10-11，接缝修复）：这个 wrapper 以前只活在 `apply()` 内部，
  * 测试拿不到它的键 ⇒ 「工厂有、wrapper 没有」这类**接缝缺陷**从两侧都被绕过：
@@ -34,7 +34,7 @@ export { stripQuestionAnswers, summarizeDaily, summarizeProgress, summarizeRevie
  *    与本仓库的审计文化不符；新增方法请**手写**并注明出处 ADR。
  *
  * @param {{baseUrl: string, credentialPath: string, credentialEnv: string, timeoutMs: number}} resolved
- * @returns {object} 与 `createMathDrillClient` 同形的门面（读 4 + 写 2）
+ * @returns {object} 与 `createMathDrillClient` 同形的门面（读 5 + 写 2）
  */
 export function createToolClient(resolved) {
   /** 每次调用现取凭据（轮换后无需重启；文件权限每次校验）。 */
@@ -44,7 +44,7 @@ export function createToolClient(resolved) {
   }
 
   return {
-    // ── 读方法（4）────────────────────────────────────────────
+    // ── 读方法（5）────────────────────────────────────────────
     state: async () => {
       try {
         return await client().state()
@@ -69,6 +69,14 @@ export function createToolClient(resolved) {
     daily: async () => {
       try {
         return await client().daily()
+      } catch (error) {
+        throw explain(error, resolved)
+      }
+    },
+    // ADR-025：题库**只读筛选**（agent 排题的"眼睛"）。不是新端点：模块路由 `/m/qbank/list`。
+    qbankList: async (params) => {
+      try {
+        return await client().qbankList(params)
       } catch (error) {
         throw explain(error, resolved)
       }

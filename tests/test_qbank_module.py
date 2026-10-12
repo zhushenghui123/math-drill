@@ -21,8 +21,10 @@ from tempfile import TemporaryDirectory
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
+from bridge.api import UserScopedStore  # noqa: E402
 from core.registry import Registry  # noqa: E402
 from core.store import Store  # noqa: E402
+from modules.qbank.module import MAX_EXCLUDE_QIDS  # noqa: E402
 
 Q1 = {"id": "imp.tjq1.s1-6.q1-3", "kid": "c1n2", "type": "blank", "answer_type": "rational",
       "stem": r"求 $\lim_{x\to 0}\frac{\sin 2x}{\sin 5x}$", "answer": "2/5",
@@ -57,6 +59,13 @@ class QBankCase(unittest.TestCase):
     def call(self, rpc: str, payload: dict) -> dict:
         return self.registry.dispatch("modules/qbank", rpc, payload, ctx=self.store)
 
+    def call_as(self, user: str, rpc: str, payload: dict) -> dict:
+        """按**某个用户**调（复刻 bridge 的做法：`UserScopedStore` 把"我是谁"注入按用户的方法）。
+
+        `learned` 的身份隔离全靠这一层 —— 用裸 `Store` 调会回全量（见对应用例里的"证人"断言）。
+        """
+        return self.registry.dispatch("modules/qbank", rpc, payload,
+                                      ctx=UserScopedStore(self.store, user))
     # ---- 1. 装载
     def test_loaded_in_phase_1_with_its_rpcs(self) -> None:
         self.assertIn("modules/qbank", self.registry.loaded,
@@ -211,6 +220,85 @@ class QBankCase(unittest.TestCase):
                 self.call("set_difficulty", bad)
         with self.assertRaises(KeyError):
             self.call("set_difficulty", {"qid": "不存在的题", "difficulty": 2})
+
+    # ---- ADR-025：三个新筛选参数（difficulty / exclude_qids / learned），一律 fail-closed
+    def test_difficulty_filter_uses_effective_value(self) -> None:
+        """难度按**生效值**筛（agent 判定优先）—— 与 UI 口径同一个口径，不许另立一套。"""
+        self.assertEqual([i["qid"] for i in self.call("list", {"difficulty": 1})["items"]], [Q1["id"]])
+        self.assertEqual([i["qid"] for i in self.call("list", {"difficulty": 3})["items"]], [Q2["id"]])
+
+        self.call("set_difficulty", {"qid": Q1["id"], "difficulty": 3, "src": "dsh"})
+        self.assertEqual([i["qid"] for i in self.call("list", {"difficulty": 3})["items"]],
+                         [Q1["id"], Q2["id"]], "agent 判成 3 ⇒ 进 3 那一档")
+        self.assertEqual(self.call("list", {"difficulty": 1})["items"], [],
+                         "生效值优先 ⇒ 题库原生的 1 不再命中")
+        self.assertEqual(self.call("list", {"difficulty": 4})["items"], [])
+
+    def test_difficulty_is_fail_closed(self) -> None:
+        for bad in (0, 5, -1, "abc", 1.5, "叁"):
+            with self.assertRaises(ValueError, msg=f"difficulty={bad!r} 必须 400 而不是静默忽略"):
+                self.call("list", {"difficulty": bad})
+        for absent in (None, "", "   "):
+            payload = {} if absent is None else {"difficulty": absent}
+            self.assertEqual(len(self.call("list", payload)["items"]), 2, "缺省/空串 = 不过滤")
+
+    def test_difficulty_unrated_count_explains_empty_result(self) -> None:
+        """C1：无难度的题**必然**过不了难度筛选 ⇒ 单独报数，别让"筛出 0 题"无法解释。"""
+        self.store.load_questions([{"id": "imp.norating.1", "kid": "c1n2", "type": "blank",
+                                    "answer_type": "rational", "stem": "没标难度的题",
+                                    "answer": "1", "analysis": None, "difficulty": None,
+                                    "source": "test"}])
+        out = self.call("list", {"difficulty": 1})
+        self.assertEqual(out["counts"]["difficultyUnrated"], 1)
+        self.assertEqual([i["qid"] for i in out["items"]], [Q1["id"]], "无难度的那道进不来")
+        self.assertNotIn("difficultyUnrated", self.call("list", {})["counts"],
+                         "不带 difficulty 时不多这个键（结构不因无关调用而变）")
+
+    def test_exclude_qids_filters_only_the_returned_set(self) -> None:
+        out = self.call("list", {"exclude_qids": Q1["id"]})
+        self.assertEqual([i["qid"] for i in out["items"]], [Q2["id"]])
+        self.assertEqual(out["counts"]["matched"], 1)
+        self.assertEqual(len(self.call("list", {"exclude_qids": "no.such.qid"})["items"]), 2,
+                         "排除名单里没有的题 ⇒ 与全量相同")
+        self.assertEqual(self.call("list", {"exclude_qids": [Q1["id"], "  ", Q2["id"]]})["items"], [],
+                         "也接受 list 形态，并忽略空白项")
+        self.assertEqual([i["qid"] for i in self.call("list", {"exclude_qids": Q1["id"],
+                                                              "subject": "calculus"})["items"]], [],
+                         "与既有参数是 AND 关系")
+
+    def test_exclude_qids_is_fail_closed(self) -> None:
+        with self.assertRaises(ValueError):
+            self.call("list", {"exclude_qids": ",".join(f"q{i}" for i in range(MAX_EXCLUDE_QIDS + 1))})
+        self.assertEqual(len(self.call("list", {"exclude_qids": ""})["items"]), 2, "空串 = 不过滤")
+        ok = ",".join(f"q{i}" for i in range(MAX_EXCLUDE_QIDS))
+        self.assertEqual(len(self.call("list", {"exclude_qids": ok})["items"]), 2, "正好到上限不算越界")
+
+    def test_learned_scopes_to_the_caller_chapters(self) -> None:
+        """`learned` 按**调用方身份**算"我做过的章" —— 这条同时是 UserScopedStore 的必要性证人。"""
+        self.store.record_attempt(qid=Q1["id"], kid="c1n2",
+                                  result={"verdict": "server_true", "correct": True}, user="alice")
+        self.assertEqual([i["qid"] for i in self.call_as("alice", "list", {"learned": "true"})["items"]],
+                         [Q1["id"]], "alice 只做过 calculus 的章 ⇒ 只回那道")
+        self.assertEqual(self.call_as("bob", "list", {"learned": "true"})["items"], [],
+                         "bob 什么都没做过 ⇒ 空集（**不是**全量）")
+        self.assertEqual([i["qid"] for i in self.call("list", {"learned": "true"})["items"]],
+                         [Q1["id"]],
+                         "不包 UserScopedStore 时 user=None ⇒ 回全量：这不是期望行为，是**证人**")
+
+    def test_learned_is_fail_closed(self) -> None:
+        with self.assertRaises(ValueError, msg="learned=maybe 必须 400，不许当'不过滤'"):
+            self.call("list", {"learned": "maybe"})
+        self.assertEqual(len(self.call("list", {"learned": "false"})["items"]), 2)
+        self.assertEqual(len(self.call("list", {"learned": ""})["items"]), 2, "空串 = 不过滤")
+
+    def test_legacy_filters_unchanged_without_new_params(self) -> None:
+        """不变量：不带新参数时，老五个筛选的行为与返回结构一字不变。"""
+        base = self.call("list", {})
+        self.assertEqual(set(base["counts"]), {"matched", "returned"})
+        self.assertEqual([i["qid"] for i in base["items"]], [Q1["id"], Q2["id"]])
+        for payload in ({"subject": "linear"}, {"chapter": "第一章 行列式"}, {"kid": "l1n1"},
+                        {"done": "false"}, {"wrong": "true"}):
+            self.assertIn("items", self.call("list", payload), f"{payload} 仍要能调")
 
 
 if __name__ == "__main__":

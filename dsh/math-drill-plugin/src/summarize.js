@@ -141,3 +141,51 @@ export function summarizeReview(attempts, kp) {
   return lines.join('\n')
 }
 
+/** 难度的三条来源（ADR-018）→ 人话。 */
+const DIFF_SOURCE = { agent: 'agent 评', question: '题库原生', none: '没标' }
+
+/**
+ * `/m/qbank/list` 的返回 → **给模型看的候选清单**（ADR-025：agent 排题的"眼睛"）。
+ *
+ * ⚠️ **题面（`stem`）不进上下文**：本函数只取元数据字段。服务端本来就不回 answer/analysis
+ * （`core/store.py` 的列白名单），这里是第二道 —— **连题干都不给**：agent 在讲解侧，
+ * 要看某道题就让用户把题面贴过来，或让他在控制台打开 `#/q/<题号>`。
+ *
+ * @param {Record<string, any>} payload - `/m/qbank/list` 的响应。
+ * @param {Record<string, unknown>} [filters] - 本次实际用的筛选（只为在输出里写清条件）。
+ * @returns {string}
+ */
+export function summarizePick(payload, filters = {}) {
+  const items = Array.isArray(payload?.items) ? payload.items : []
+  const counts = payload?.counts ?? {}
+  const shown = Object.entries(filters)
+    .filter(([, value]) => value !== undefined && value !== null && value !== '')
+    .map(([key, value]) => `${key}=${Array.isArray(value) ? value.join(',') : value}`)
+  const lines = ['研数题库筛选（只读；题面与答案按设计不出控制台）']
+  if (shown.length > 0) lines.push(`条件：${shown.join(' · ')}`)
+  lines.push(`命中 ${counts.matched ?? items.length} 题，本页 ${counts.returned ?? items.length} 题`
+    + (counts.difficultyUnrated === undefined
+      ? ''
+      : `（另有 ${counts.difficultyUnrated} 题**没标难度**，它们永远进不了难度筛选）`))
+  if (items.length === 0) {
+    lines.push('一道都没有 —— 先放宽条件（去掉 learned / done / difficulty）再试；'
+      + '若始终为空，可能是这个章还没提炼出题。')
+  }
+  for (const item of items) {
+    const flags = [
+      item.done ? '做过' : '未做',
+      item.wrong ? '从没做对过' : null,
+      item.hasNote ? '有复盘' : null,
+      item.verify === 'unverified' ? '未审核（不能练）' : null,
+    ].filter(Boolean)
+    const difficulty = item.difficulty === null || item.difficulty === undefined
+      ? '难度没标'
+      : `难度 ${item.difficulty}（${DIFF_SOURCE[item.difficultySource] ?? item.difficultySource}）`
+    lines.push(`- ${item.qid} ｜ ${item.chapter ?? '未归类'} ｜ ${item.kidTitle ?? item.kid} ｜ `
+      + `${difficulty} ｜ ${flags.join('、')}`
+      + (item.attempts ? ` ｜ 做过 ${item.attempts} 次（对 ${item.correct ?? 0}）` : ''))
+  }
+  lines.push('题号（qid）是控制台的身份证：排完让用户在控制台按章找；写复盘/难度也用它。'
+    + '控制台当天的题单仍由控制台自己排（写题单接口尚未立项）。')
+  return lines.join('\n')
+}

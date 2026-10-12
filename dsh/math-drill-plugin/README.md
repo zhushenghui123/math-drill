@@ -1,6 +1,6 @@
 # `@math-drill/dsh-plugin` —— 考研数学 × DSH 桥接插件（**只做数据面**）
 
-把考研数学练题系统接到 DSH：给 agent **三个只读工具**（进度 / 今日题单 / 复盘）+ **两个写工具**
+把考研数学练题系统接到 DSH：给 agent **四个只读工具**（进度 / 今日题单 / 复盘 / 筛题库）+ **两个写工具**
 （`setDifficulty` 标难度，ADR-018 · `writeNote` 写复盘/评分，ADR-023）+ `/math` 斜杠命令。
 **不写作答**（判定链路无 LLM，agent 在讲解侧）。
 
@@ -14,6 +14,7 @@
 | `math_drill_progress` | `GET /api/state` | 轨道、目标考试与剩余天数、今日完成度、打卡、卡片/笔记数 |
 | `math_drill_today` | `GET /api/daily` | **只回数据**：题数、考点分布、难度分布、题型分布、题号（**不回题面/答案** —— 题在看板看） |
 | `math_drill_review` | `GET /api/attempts` + `/api/kp` | 对错与正确率、**最该复习的考点**（kid 翻人话）、最近错题（日期+考点+题号） |
+| `math_drill_pick` | `GET /m/qbank/list` | **排题的"眼睛"**（ADR-025）：按科目/章/考点/作答状态/难度筛题 + 排重名单 + 只看"我学过的章"；**只回元数据（题号/章/考点/难度/状态）**，题面与答案都不进上下文 |
 | `math_drill_set_difficulty` ⚠️**唯一的写** | `POST /m/qbank/set_difficulty` | 把**你判定的难度**写回题库（1-4 + 一句理由）；控制台随后按它显示，题库原生值保留 |
 
 **两条红线写进了代码，不是写在注释里**：

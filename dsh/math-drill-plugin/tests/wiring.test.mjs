@@ -142,7 +142,9 @@ before(async () => {
           ? { server_version: 3, attempts: [], days: 30 }
           : req.url === '/api/kp'
             ? { server_version: 3, kp: { c1n1: { subject: 'math1', chapter: '第一章 行列式' } } }
-            : { server_version: 3, data: { settings: { examTrack: 'math1' }, daily: null, checkins: {}, cards: {}, notes: {} } }))
+            : req.url.startsWith('/m/qbank/list')
+              ? { schemaVersion: 1, subjects: [], groups: [], items: [], counts: { matched: 0, returned: 0 } }
+              : { server_version: 3, data: { settings: { examTrack: 'math1' }, daily: null, checkins: {}, cards: {}, notes: {} } }))
     })
     server.listen(0, '127.0.0.1', () => resolve({
       server, requests, baseUrl: `http://127.0.0.1:${server.address().port}`,
@@ -248,6 +250,7 @@ describe('插件接线（ADR-015 决策 1/5）', () => {
       math_drill_progress: {},
       math_drill_today: {},
       math_drill_review: { days: 30 },
+      math_drill_pick: { subject: 'linear', limit: 3 },
       math_drill_set_difficulty: { qid: 'lin.det.05ea473736a6', difficulty: 4, reason: '接缝测试' },
       math_drill_write_review: { qid: 'imp.x.s0001', kind: 'grade', summary: '接缝测试用小结' },
     }
@@ -263,7 +266,7 @@ describe('插件接线（ADR-015 决策 1/5）', () => {
       }
     }
     const hit = new Set(upstream.requests.slice(before).map((r) => r.url.split('?')[0]))
-    const expected = ['/api/state', '/api/kp', '/api/attempts', '/api/daily',
+    const expected = ['/api/state', '/api/kp', '/api/attempts', '/api/daily', '/m/qbank/list',
       '/m/qbank/set_difficulty', '/m/coach/note']
     const missing = expected.filter((endpoint) => !hit.has(endpoint))
     assert.deepEqual(missing, [],

@@ -8,6 +8,16 @@
   · `detail`          → 详情页：题面 + 难度 + 我的作答史 + agent 复盘
   · `set_difficulty`  → **唯一的写动作**（ADR-018）：把 agent 判定的难度记一条
 
+`list` 的筛选（ADR-025 加了后三个）：
+
+  subject / chapter / kid / done / wrong —— 老五个，缺省不过滤；
+  **difficulty**（生效难度 1-4，agent 判定优先）/ **exclude_qids**（排重名单，上限 500）/
+  **learned**（只看"本用户做过题的**章**"）。
+
+⚠️ **两套纪律是有意并存的**：老参数 `_bool_of` 认不出就"不过滤"（上线在先、调用方依赖它），
+新参数一律 **fail-closed**（越界/认不出 ⇒ `ValueError` ⇒ bridge 转 **400**）—— 否则
+`difficulty=abc` 会静默退化成"不过滤"，又是一次假绿（2026-10-11 教训：参数传了等于没传、还不报错）。
+
 **难度的两条来源**（ADR-018 决策 2）：题库自带的 `questions.difficulty` 是数据管线的产物，
 agent 判定另存 `agent_difficulty`（append-only，取最新）。读取时**agent 优先**：
 `difficulty` = 生效值、`difficultyBase` = 题库原生、`difficultySource` = `agent` / `question`。
@@ -30,9 +40,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-__all__ = ["on_request", "MAX_LIMIT", "DEFAULT_LIMIT", "DIFF_MIN", "DIFF_MAX"]
+__all__ = ["on_request", "MAX_LIMIT", "DEFAULT_LIMIT", "DIFF_MIN", "DIFF_MAX", "MAX_EXCLUDE_QIDS"]
 
 DIFF_MIN, DIFF_MAX = 1, 4        #: 难度值域（ARCHITECTURE §3.1：INT 1-4）
+
+#: `exclude_qids` 的上限（ADR-025 风险 R4）：排重名单而已，超了就是调用方在往请求里塞上下文。
+MAX_EXCLUDE_QIDS = 500
 
 #: 一页最多返回多少题 —— 防止把浏览器/agent 的上下文一次塞爆（与 /api/attempts 的 limit 同理）。
 MAX_LIMIT = 200
@@ -128,6 +141,55 @@ def _limit_of(payload: dict) -> int:
     return max(1, min(MAX_LIMIT, n))
 
 
+def _chapter_of(kp: dict, q: dict) -> str:
+    """题 → 它所属的「题目类型」（= kp 的章）。查不到落「未归类」，与 `_list` 同口径。"""
+    return (kp.get(q.get("kid") or "", {}) or {}).get("chapter") or "未归类"
+
+
+def _difficulty_of(payload: dict) -> int | None:
+    """难度筛选（**生效值**，agent 判定优先，同 UI 口径）。
+
+    缺省 = 不过滤；给了但越界/不是整数 ⇒ `ValueError`（bridge 转 400）。
+    """
+    raw = payload.get("difficulty")
+    if raw is None or (isinstance(raw, str) and raw.strip() == ""):
+        return None
+    try:
+        n = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"difficulty 必须是 {DIFF_MIN}-{DIFF_MAX} 的整数，收到 {raw!r}") from None
+    if not (DIFF_MIN <= n <= DIFF_MAX):
+        raise ValueError(f"difficulty 超出值域 {DIFF_MIN}-{DIFF_MAX}：{n}")
+    return n
+
+
+def _exclude_of(payload: dict) -> set[str]:
+    """`exclude_qids`：逗号分隔串（也接受 list）。空 = 不过滤；超过 `MAX_EXCLUDE_QIDS` ⇒ 400。"""
+    raw = payload.get("exclude_qids")
+    if raw is None:
+        return set()
+    parts = [str(x) for x in raw] if isinstance(raw, (list, tuple)) else str(raw).split(",")
+    out = {p.strip() for p in parts if p.strip()}
+    if len(out) > MAX_EXCLUDE_QIDS:
+        raise ValueError(f"exclude_qids 最多 {MAX_EXCLUDE_QIDS} 个，收到 {len(out)} 个")
+    return out
+
+
+def _learned_of(payload: dict) -> bool:
+    """`learned=true` ⇒ 只看"该题所属**章**里、本用户有作答记录"的题（ADR-025：按章，不按 kid）。
+
+    ⚠️ 判据来自 `_attempt_index(store)`，而 bridge 传进来的 store 是 **`UserScopedStore`**
+    ⇒ `user` 由包装层注入。**别在本模块里绕开它去拿全局作答**（那就回全量 = 假绿）。
+    """
+    raw = payload.get("learned")
+    if raw is None or (isinstance(raw, str) and raw.strip() == ""):
+        return False
+    v = _bool_of(raw)
+    if v is None:
+        raise ValueError(f"learned 只认 true/false（1/0/yes/no 也认），收到 {raw!r}")
+    return bool(v)
+
+
 def _bool_of(v):
     """查询串进来的是**字符串** —— `bool("false") is True`，直接用会静默把筛选反过来。
 
@@ -151,18 +213,31 @@ def _list(store, payload: dict) -> dict:
     kid = payload.get("kid") or None
     done_filter = _bool_of(payload.get("done"))           # None / True / False
     wrong_filter = _bool_of(payload.get("wrong"))         # None / True / False（"错过且没做对过"）
+    # ADR-025 的三个新参数：**fail-closed**（越界/认不出 ⇒ ValueError ⇒ 400）
+    difficulty_filter = _difficulty_of(payload)
+    exclude_qids = _exclude_of(payload)
+    learned_filter = _learned_of(payload)
     limit = _limit_of(payload)
 
     kp = _kp_index(store)
-    stats = _attempt_index(store)
+    stats = _attempt_index(store)      # 已按调用方身份过滤（bridge 传的是 UserScopedStore）
     notes = _note_index(store)
     adiff = _difficulty_index(store)
     vmap = _verify_index(store)
+    views = store.list_question_views()
+    unrated = 0                        # 被难度那一刀切掉的题里，**根本没标难度**的条数（C1）
+
+    # 「已学范围」= 本用户**做过题的章**的集合（按章，不按 kid —— 章是既有粒度，见 ADR-025）
+    learned_chapters: set[str] = set()
+    if learned_filter:
+        for q in views:
+            if q["id"] in stats:
+                learned_chapters.add(_chapter_of(kp, q))
 
     items: list[dict] = []
     buckets: dict[str, dict] = {}
     chapter_buckets: dict[tuple[str, str], dict] = {}
-    for q in store.list_question_views():
+    for q in views:
         node = kp.get(q.get("kid") or "", {})
         subj = node.get("subject") or "unknown"
         chap = node.get("chapter") or "未归类"
@@ -174,6 +249,7 @@ def _list(store, payload: dict) -> dict:
         # 不存作答原文（ADR-017 代价 1），所以这里只能按"对/错计数"判，不能按最后一次的对错判
         # —— 后者要新列，属架构级改动，本期不做。
         wrong = n_att > 0 and n_ok == 0
+        diff = _difficulty_fields(q["id"], q.get("difficulty"), adiff)   # 生效难度（agent 优先）
 
         b = buckets.setdefault(subj, {"id": subj, "total": 0, "done": 0, "mastered": 0, "attempts": 0, "correct": 0})
         b["total"] += 1
@@ -204,6 +280,16 @@ def _list(store, payload: dict) -> dict:
             continue
         if wrong_filter is not None and bool(wrong_filter) != wrong:
             continue
+        if learned_filter and chap not in learned_chapters:
+            continue
+        if q["id"] in exclude_qids:
+            continue
+        if difficulty_filter is not None:
+            if diff["difficulty"] is None:
+                unrated += 1           # 无难度的题**必然**过不了难度筛选 —— 单独报数，别让它看起来像"库里没题"
+                continue
+            if diff["difficulty"] != difficulty_filter:
+                continue
         items.append({
             "qid": q["id"],
             "kid": q.get("kid"),
@@ -214,7 +300,7 @@ def _list(store, payload: dict) -> dict:
             "wrong": wrong,
             "type": q.get("type"),
             "answerType": q.get("answer_type"),
-            **_difficulty_fields(q["id"], q.get("difficulty"), adiff),
+            **diff,
             # 题面**给**（卡片要显示它）；答案与解析不在白名单里，结构上出不来。
             "stem": q.get("stem"),
             "done": done,
@@ -277,12 +363,18 @@ def _list(store, payload: dict) -> dict:
     # 反着写（`i["done"]`）会把 48 张未做的卡全推到前面，做完的两张沉到列表尾部 —— 实测踩过。
     items.sort(key=lambda i: (not i["done"], i["qid"]))
 
+    counts = {"matched": len(items), "returned": min(len(items), limit)}
+    if difficulty_filter is not None:
+        # C1（复核清单）：难度筛选下"没标难度的题必然不可见"，把这一类**单独报数** ——
+        # 否则调用方分不清"被筛没了"还是"数据里本来就没有难度"，前者要改条件、后者要补数据。
+        counts["difficultyUnrated"] = unrated
+
     return {
         "schemaVersion": 1,
         "subjects": subjects,
         "groups": groups,
         "items": items[:limit],
-        "counts": {"matched": len(items), "returned": min(len(items), limit)},
+        "counts": counts,
     }
 
 

@@ -66,7 +66,7 @@ export function createMathDrillClient({ baseUrl, credential, timeoutMs = 10_000,
       throw new MathDrillError('429：被限速（agent 桶；降低调用频率后重试）')
     }
     if (response.status === 400) {
-      throw new MathDrillError('400：入参被拒（难度必须是 1-4 的整数）')
+      throw new MathDrillError('400：入参被拒（难度 1-4 / exclude_qids ≤500 / learned 只认 true|false）')
     }
     if (response.status === 404) {
       throw new MathDrillError('404：题号不存在（先用 math_drill_today 或题库页确认题号）')
@@ -98,6 +98,23 @@ export function createMathDrillClient({ baseUrl, credential, timeoutMs = 10_000,
       method: 'GET',
       headers: { Authorization: `Bearer ${credential}`, Accept: 'application/json' },
     }),
+    /**
+     * `GET /m/qbank/list` —— 题库**只读筛选**（ADR-025）。不是新端点：模块路由 `/m/<模块>/<rpc>`。
+     *
+     * 服务端的入参是 `body ⊕ query` 且**同名查询串优先** ⇒ 这里一律走查询串，并**丢掉空值键**
+     * （空串在服务端 = "不过滤"，传了等于没传，还会让日志看着像筛过了）。
+     * 三个新参数（difficulty / exclude_qids / learned）fail-closed：越界 ⇒ 400，不会静默忽略。
+     */
+    qbankList: (params = {}) => {
+      const query = Object.entries(params)
+        .filter(([, value]) => value !== undefined && value !== null && value !== '')
+        .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`)
+        .join('&')
+      return send(`/m/qbank/list${query ? `?${query}` : ''}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${credential}`, Accept: 'application/json' },
+      })
+    },
     /**
      * `POST /m/qbank/set_difficulty` —— **唯一的写方法**（ADR-018）：记一条 agent 判定的难度。
      * 服务端 append-only、取最新生效；题库原生难度不被覆盖。

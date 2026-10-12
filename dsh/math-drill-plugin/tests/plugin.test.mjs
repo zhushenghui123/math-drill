@@ -19,7 +19,7 @@ import { join } from 'node:path'
 import { after, before, describe, it } from 'node:test'
 
 import { createMathDrillClient, MathDrillError, WRITE_METHOD_NAMES } from '../src/math-drill-api.js'
-import { daysUntil, stripQuestionAnswers, summarizeDaily, summarizeProgress } from '../src/summarize.js'
+import { daysUntil, stripQuestionAnswers, summarizeDaily, summarizePick, summarizeProgress } from '../src/summarize.js'
 import { CredentialError, readCredential } from '../src/credential.js'
 
 const CREDENTIAL = 'agent-credential-value-for-tests-0123456789'
@@ -64,6 +64,25 @@ const QUESTION_WITH_ANSWER = {
   options: null,
   answer: '-3',
   analysis: '按第一行展开：1*(5*10-6*8)-2*(4*10-6*7)+3*(4*8-5*7) = -3。',
+}
+
+/** `/m/qbank/list` 的一行候选（ADR-025）。**故意带 `stem`**：用例要证明它不进模型上下文。 */
+const PICK_ITEM = {
+  qid: 'lin.det.05ea473736a6',
+  kid: 'l1n1',
+  kidTitle: '行列式的性质与计算',
+  chapter: '第八章 行列式',
+  subject: 'linear',
+  done: false,
+  wrong: false,
+  attempts: 0,
+  correct: 0,
+  difficulty: 2,
+  difficultyBase: 1,
+  difficultySource: 'agent',
+  hasNote: false,
+  verify: 'auto_verified',
+  stem: '计算行列式 [[密封题面，断言不进上下文]] 的值。',
 }
 
 // ---------------------------------------------------------------- 假上游
@@ -131,6 +150,18 @@ function startFakeUpstream({ onWrite } = {}) {
         server_version: 7,
         daily: { date: '2026-09-19' },
         questions: [QUESTION_WITH_ANSWER],
+      }))
+      return
+    }
+    if (req.url.startsWith('/m/qbank/list')) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        schemaVersion: 1,
+        query: req.url.split('?')[1] ?? '',       // 回显查询串：让用例能断言"参数真的传出去了"
+        subjects: [],
+        groups: [],
+        items: [PICK_ITEM],
+        counts: { matched: 1, returned: 1 },
       }))
       return
     }
@@ -211,9 +242,23 @@ describe('客户端：读方法若干 + **一个**写方法（ADR-015 决策 5 �
 
   it('写方法集合 = 白名单（想加写方法必须先立 ADR，这里会当场红）', () => {
     const methods = Object.keys(client()).sort()
-    assert.deepEqual(methods, ['attempts', 'daily', 'kp', 'setDifficulty', 'state', 'writeNote'])
+    assert.deepEqual(methods, ['attempts', 'daily', 'kp', 'qbankList', 'setDifficulty', 'state', 'writeNote'])
     assert.deepEqual(WRITE_METHOD_NAMES, ['setDifficulty', 'writeNote'],
                      'ADR-018 代价 2 + ADR-023：写面从"结构性没有"降级为"可枚举"，这个常量就是新护栏')
+  })
+
+  it('qbankList 走 GET + Bearer，筛选项拼进查询串（空值不传，ADR-025）', async () => {
+    const out = await client().qbankList({
+      subject: 'linear', done: false, difficulty: 2, exclude_qids: 'a,b',
+      learned: undefined, limit: 5,
+    })
+    assert.equal(out.counts.matched, 1)
+    assert.match(out.query, /subject=linear/)
+    assert.match(out.query, /done=false/, 'false 必须真的传出去（不能因为假值被过滤掉）')
+    assert.match(out.query, /difficulty=2/)
+    assert.match(out.query, /exclude_qids=a%2Cb/)
+    assert.match(out.query, /limit=5/)
+    assert.doesNotMatch(out.query, /learned/, '空值键不传：服务端把空串当"不过滤"，传了等于没传')
   })
 
   it('setDifficulty 走 POST + Bearer + JSON，且带上 src=dsh', async () => {
@@ -287,6 +332,25 @@ describe('红线：答案不进模型上下文（ADR-013 定位 / ADR-015 决策
 
   it('summarizeDaily 空题库时给一句可读的说明', () => {
     assert.match(summarizeDaily({ questions: [] }), /没有出题/)
+  })
+
+  it('summarizePick 只回元数据：题面（stem）不进上下文，难度没标的题要说清（ADR-025）', () => {
+    const text = summarizePick({
+      items: [PICK_ITEM],
+      counts: { matched: 1, returned: 1, difficultyUnrated: 3 },
+    }, { subject: 'linear', difficulty: 2 })
+    assert.match(text, /lin\.det\.05ea473736a6/, '题号要给（它是控制台的身份证）')
+    assert.match(text, /难度 2（agent 评）/)
+    assert.match(text, /第八章 行列式/)
+    assert.match(text, /另有 3 题\*\*没标难度\*\*/, '无难度的题要单独报数，否则"筛出 0 题"无法解释')
+    assert.doesNotMatch(text, /密封题面/, '红线：题面不进模型上下文')
+    assert.doesNotMatch(text, /\[\[/, '连题面里的矩阵写法都不该出现')
+  })
+
+  it('summarizePick 空结果时给的是"怎么放宽"而不是留白', () => {
+    const text = summarizePick({ items: [], counts: { matched: 0, returned: 0 } }, { learned: true })
+    assert.match(text, /一道都没有/)
+    assert.match(text, /learned/)
   })
 
   it('summarizeProgress 汇总轨道/天数/今日完成度/打卡', () => {

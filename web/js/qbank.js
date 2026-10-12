@@ -242,6 +242,7 @@
      多传一个参数就得改 app.js 的解析，收益不值这个风险。 */
   var qbFilter = null;      // null（全部）| 'undone' | 'wrong'
   var qbKid = null;         // 选中的**考点**（kid）；null = 该章的「全部考点」
+  var qbLearned = false;    // 「只看我学过的（**按章**）」（ADR-025）：与 qbFilter/qbKid 是 **AND**
   var qbLast = null;        // { subject, chapter } —— 供切换筛选后原地重绘
 
   function setFilter(f) {
@@ -253,6 +254,13 @@
      考点是**章内**的概念 ⇒ 换章时清空（见 pageChapter 开头）。 */
   function setKid(kid) {
     qbKid = (qbKid === kid) ? null : kid;     // 再点一次同一个 = 取消
+    if (qbLast) { pageChapter(qbLast.subject, qbLast.chapter); }
+  }
+
+  /* 「只看我学过的」（ADR-025）：判据在服务端（`learned=true`），且是**按章**算的 ——
+     章里只要有过一次作答，整章的题都算"学过"。它和「未做/做错」不是同一维：那两个互斥、这个可叠加。 */
+  function setLearned() {
+    qbLearned = !qbLearned;
     if (qbLast) { pageChapter(qbLast.subject, qbLast.chapter); }
   }
 
@@ -284,7 +292,12 @@
     }
     return '<div class="mt16" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
       '<span style="color:var(--ink-3);font-size:13px">筛选</span>' +
-      btn(null, '全部') + btn('undone', '未做') + btn('wrong', '做错') + '</div>';
+      btn(null, '全部') + btn('undone', '未做') + btn('wrong', '做错') +
+      '<span style="width:10px"></span>' +
+      '<button class="btn"' + (qbLearned ? ' style="border-color:var(--amber);color:var(--amber)"' : '') +
+      ' title="只看我做过题的**章**里的题（按章，不是按考点；可与上面三档叠加）"' +
+      ' onclick="MDQbank.setLearned()">只看我学过的</button>' +
+      '</div>';
   }
 
   function pageChapter(subject, chapter) {
@@ -296,6 +309,7 @@
     if (qbFilter === 'undone') { params.done = false; }
     if (qbFilter === 'wrong') { params.wrong = true; }
     if (qbKid) { params.kid = qbKid; }        // 第三维：按考点
+    if (qbLearned) { params.learned = true; } // 第四维：只看学过的章（服务端按调用方身份算）
     api().qbankList(params).then(function (d) {
       if (!subjectsCache) { subjectsCache = d.subjects || []; fillNav(subjectsCache); }
       var g = (d.groups || []).filter(function (x) { return x.chapter === chapter; })[0] ||
@@ -314,10 +328,13 @@
       html += kidBar(g);
       if (!items.length) {
         html += '<div class="card mt16"><div class="card-title">' +
-          (qbKid ? '这个考点下没有符合条件的题' : (qbFilter ? '没有符合条件的题' : '这个类型还没有题')) + '</div>' +
+          (qbKid ? '这个考点下没有符合条件的题'
+                 : (qbFilter || qbLearned) ? '没有符合条件的题' : '这个类型还没有题') + '</div>' +
           '<div style="color:var(--ink-3);font-size:13px;line-height:1.7">' +
-          (qbFilter
-            ? '换个筛选看看，或点「全部」。<br>⚠️「做错」= 做过但**从没做对过**（系统不存作答原文，判不了"最后一次做错"）。'
+          ((qbFilter || qbLearned)
+            ? '换个筛选看看，或点「全部」。' +
+              (qbLearned ? '<br>⚠️「只看我学过的」是**按章**算的：这个章你还没有任何作答记录，所以整章的题都被排除了。' : '') +
+              (qbFilter === 'wrong' ? '<br>⚠️「做错」= 做过但**从没做对过**（系统不存作答原文，判不了"最后一次做错"）。' : '')
             : '题库里还没有归到这个类型的题目 —— 数据提炼跑完就会自动出现在这里。') + '</div></div>';
       } else {
         html += '<div class="qb-grid">' + items.map(cardHtml).join('') + '</div>';
@@ -484,6 +501,7 @@
     pageChapter: pageChapter,
     setFilter: setFilter,
     setKid: setKid,
+    setLearned: setLearned,
     report: report,
     pageQuestion: pageQuestion,
     loadSubjects: loadSubjects,

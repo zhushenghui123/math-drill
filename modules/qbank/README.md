@@ -12,8 +12,15 @@
 
 ```
 GET /m/qbank/list?subject=linear&chapter=第八章 行列式&kid=l1n1&done=false&wrong=true&limit=80
-# 栏目页：**五个筛选**（subject / chapter / kid / done / wrong，`items` 受筛选，`subjects[]`/`groups[]` 恒为全量）
+                 &difficulty=2&exclude_qids=lin.det.a,lin.det.b&learned=true
+# 栏目页：**八个筛选**（ADR-025 加了后三个），`items` 受筛选，`subjects[]`/`groups[]` 恒为全量
 #   · done=false 未做 · done=true 已做 · wrong=true **做错**（做过且从没做对过）
+#   · difficulty=1-4 按**生效难度**筛（agent 判定优先）· exclude_qids 排重名单（上限 500）
+#   · learned=true 只看"我做过题的**章**"（按章，不是按考点；身份由 UserScopedStore 注入）
+#   · ⚠️ **两套纪律并存（ADR-025 有意为之）**：done/wrong 认不出就"不过滤"（老行为，调用方依赖）；
+#     difficulty/exclude_qids/learned **fail-closed**（越界或认不出 ⇒ 400），不许静默退化
+#   · ⚠️ 用 difficulty 筛时，**没标难度的题必然进不来** ⇒ 响应 `counts.difficultyUnrated` 单独报数
+#     （不带该参数时这个键不出现），避免"筛出 0 题"分不清是筛没了还是数据没有难度
 #   · ⚠️ wrong 的判据只能按"对/错计数"（attempts 不存作答原文，ADR-017 代价 1）⇒
 #     "最后一次做错"这类口径**做不到**，要新列，属架构级改动，本期不做（见 `module.py` `_list` 注释）
 #   · **已知限制（2026-10-07 复核 S4）**：前端筛选是 `qbank.js` 的文件内状态、**不进路由**

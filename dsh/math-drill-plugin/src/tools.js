@@ -13,12 +13,12 @@
  */
 
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { summarizeDaily, summarizeProgress, summarizeReview } from './summarize.js'
+import { summarizeDaily, summarizePick, summarizeProgress, summarizeReview } from './summarize.js'
 
 /** 本插件注册的工具名（顺序即呈现顺序）。 */
 export const MATH_DRILL_TOOL_NAMES = [
-  'math_drill_progress', 'math_drill_today', 'math_drill_review', 'math_drill_set_difficulty',
-  'math_drill_write_review',
+  'math_drill_progress', 'math_drill_today', 'math_drill_review', 'math_drill_pick',
+  'math_drill_set_difficulty', 'math_drill_write_review',
 ]
 
 /**
@@ -92,6 +92,46 @@ export function createMathDrillTools({ client }) {
     presentCall: () => ({ title: '复盘考研数学', kind: 'read' }),
   })
 
+  // ADR-025：agent 排题的"眼睛" —— 只读筛题库。**只给元数据，题面/答案仍不出控制台。**
+  const pick = defineTool({
+    name: 'math_drill_pick',
+    description:
+      '按条件**筛研数题库**（只读）：科目 / 章（题目类型）/ 考点 / 作答状态（未做、做错）/ 难度 / '
+      + '排重名单 / 只看"我学过的章"。用于"按你现在的进度从题库里挑几道"这类**排题**场景。'
+      + '**只回元数据（题号、章、考点、难度、作答状态），不回题面、不回答案** —— 看题/做题/判分都在控制台。'
+      + '⚠️ 这里筛出来的只是**候选**：控制台当天的题单仍由控制台自己排（写题单接口尚未立项），'
+      + '所以排完请把结果讲给用户、让他在控制台按章找，不要声称"我已经把今天的题排好了"。',
+    parameters: {
+      subject: { type: 'string', description: '学科 id：calculus / linear / prob（不传 = 全部）。' },
+      chapter: { type: 'string', description: '章名（= 题目类型，如「第八章 行列式」）。' },
+      kid: { type: 'string', description: '考点 id（如 l1n1）：章内再细筛。' },
+      done: { type: 'boolean', description: 'true 只看做过的；false 只看没做过的。' },
+      wrong: { type: 'boolean', description: 'true 只看"做过但从没做对过"的。' },
+      difficulty: { type: 'number', description: '按**生效难度** 1-4 筛（agent 判定优先）。⚠️ 没标难度的题天然进不来。' },
+      exclude_qids: { type: 'string', description: '排重名单，逗号分隔（上限 500）—— 把最近推过的题号填进来。' },
+      learned: { type: 'boolean', description: 'true = 只看"我做过题的**章**"里的题（按章，不是按考点）。' },
+      limit: { type: 'number', description: '一次最多几题（默认 20，上限 200）。' },
+    },
+    output: TEXT_OUTPUT,
+    async execute(args) {
+      const limit = Math.max(1, Math.min(200, Number(args?.limit ?? 20) || 20))
+      const params = {
+        subject: args?.subject,
+        chapter: args?.chapter,
+        kid: args?.kid,
+        done: args?.done,
+        wrong: args?.wrong,
+        difficulty: args?.difficulty,
+        exclude_qids: args?.exclude_qids,
+        learned: args?.learned,
+        limit,
+      }
+      const payload = await client.qbankList(params)
+      return { text: summarizePick(payload, params) }
+    },
+    presentCall: () => ({ title: '筛选研数题库', kind: 'read' }),
+  })
+
   // ⚠️ 本插件**唯一**会改服务端状态的工具（ADR-018）。其余全部只读。
   const setDifficulty = defineTool({
     name: 'math_drill_set_difficulty',
@@ -158,5 +198,5 @@ export function createMathDrillTools({ client }) {
     presentCall: () => ({ title: '写回 agent 复盘', kind: 'edit' }),
   })
 
-  return [progress, today, review, setDifficulty, writeReview]
+  return [progress, today, review, pick, setDifficulty, writeReview]
 }
