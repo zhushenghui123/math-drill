@@ -27,7 +27,7 @@ export class MathDrillError extends Error {
  * **允许存在的写方法**（白名单真值）。加一个 = 必须先有 ADR（ADR-018 代价 2/4）。
  * @type {readonly string[]}
  */
-export const WRITE_METHOD_NAMES = Object.freeze(['setDifficulty', 'writeNote'])
+export const WRITE_METHOD_NAMES = Object.freeze(['setDifficulty', 'writeNote', 'writePlan'])
 
 /**
  * 建一个客户端（读方法若干 + 白名单里的写方法）。
@@ -65,15 +65,23 @@ export function createMathDrillClient({ baseUrl, credential, timeoutMs = 10_000,
     if (response.status === 429) {
       throw new MathDrillError('429：被限速（agent 桶；降低调用频率后重试）')
     }
-    if (response.status === 400) {
-      throw new MathDrillError(
-        '400：入参被拒（难度 1-4 / exclude_qids ≤500 / learned·practiceable 只认 true|false）')
-    }
-    if (response.status === 404) {
-      throw new MathDrillError('404：题号不存在（先用 math_drill_today 或题库页确认题号）')
-    }
     if (!response.ok) {
-      throw new MathDrillError(`${response.status}：${path} 未返回 200`)
+      // 服务端的 400/404 带着**它自己的 message**（模块抛 ValueError/KeyError 的那句话）——
+      // 优先透出来：否则 agent 只看到"入参被拒"这种通用文案，永远不知道**为什么**被拒
+      // （实测：把"未审核、不能练"盖成了参数清单，等于把最有用的一句藏起来）。
+      let detail = ''
+      try {
+        const body = await response.json()
+        if (body && typeof body.message === 'string') detail = body.message
+      } catch { /* 非 JSON 体：退回到通用文案 */ }
+      if (response.status === 400) {
+        throw new MathDrillError('400：' + (detail
+          || '入参被拒（难度 1-4 / exclude_qids ≤500 / learned·practiceable 只认 true|false）'))
+      }
+      if (response.status === 404) {
+        throw new MathDrillError('404：' + (detail || '题号不存在（先用 math_drill_pick 或题库页确认题号）'))
+      }
+      throw new MathDrillError(`${response.status}：${detail || `${path} 未返回 200`}`)
     }
     return /** @type {object} */ (await response.json())
   }
@@ -145,6 +153,21 @@ export function createMathDrillClient({ baseUrl, credential, timeoutMs = 10_000,
       body: JSON.stringify({
         qid, kind, summary, reason, attempt_id: attemptId, src: 'dsh',
       }),
+    }),
+    /**
+     * `POST /m/picker/plan_write` —— **第三个写方法**（ADR-027）：**今天这份题单**。
+     *
+     * 幂等替换（同一天再写 = 覆盖）；`items: []` = 清空。服务端会校验"题号真实存在 + **可练**"
+     * （不通过 ⇒ 404/400）—— 因为未审核的题排进去也练不了，留着就是死项。
+     */
+    writePlan: (items, rationale) => send('/m/picker/plan_write', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${credential}`,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ items, rationale, src: 'dsh' }),
     }),
   }
 }

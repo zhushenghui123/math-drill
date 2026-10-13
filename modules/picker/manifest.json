@@ -1,7 +1,8 @@
 {
   "name": "picker",
-  "phase": "2b",
-  "enabled": false,
-  "blob_fields": ["kp_state"],
-  "description": "带时间衰减的加权选题器（测试先行）"
+  "phase": "1",
+  "enabled": true,
+  "blob_fields": [],
+  "rpc": ["plan_write", "plan_read"],
+  "description": "当天题单的**写入口**（ADR-027）：agent 排的题单幂等替换落库、控制台当天以它为优先；兜底选题算法本体仍在 core/picker.py"
 }

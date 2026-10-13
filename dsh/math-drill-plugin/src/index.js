@@ -21,7 +21,7 @@ import { createMathDrillTools, MATH_DRILL_TOOL_NAMES, MATH_DRILL_WRITE_TOOL_NAME
 export { stripQuestionAnswers, summarizeDaily, summarizeProgress, summarizeReview } from './summarize.js'
 
 /**
- * 造「交给工具的那个客户端门面」——必须是**与 API 工厂同形**的一层（5 读 2 写）。
+ * 造「交给工具的那个客户端门面」——必须是**与 API 工厂同形**的一层（5 读 3 写）。
  *
  * 为什么要单独具名导出（2026-10-11，接缝修复）：这个 wrapper 以前只活在 `apply()` 内部，
  * 测试拿不到它的键 ⇒ 「工厂有、wrapper 没有」这类**接缝缺陷**从两侧都被绕过：
@@ -34,7 +34,7 @@ export { stripQuestionAnswers, summarizeDaily, summarizeProgress, summarizeRevie
  *    与本仓库的审计文化不符；新增方法请**手写**并注明出处 ADR。
  *
  * @param {{baseUrl: string, credentialPath: string, credentialEnv: string, timeoutMs: number}} resolved
- * @returns {object} 与 `createMathDrillClient` 同形的门面（读 5 + 写 2）
+ * @returns {object} 与 `createMathDrillClient` 同形的门面（读 5 + 写 3）
  */
 export function createToolClient(resolved) {
   /** 每次调用现取凭据（轮换后无需重启；文件权限每次校验）。 */
@@ -81,7 +81,7 @@ export function createToolClient(resolved) {
         throw explain(error, resolved)
       }
     },
-    // ── 写方法（2，白名单；想加第三个必须先立 ADR）──────────────
+    // ── 写方法（3，白名单；想加第四个必须先立 ADR）──────────────
     // ADR-018：agent 判定的**难度**写回题库（append-only，取最新）。
     setDifficulty: async (qid, difficulty, reason) => {
       try {
@@ -94,6 +94,14 @@ export function createToolClient(resolved) {
     writeNote: async (qid, kind, summary, reason, attemptId) => {
       try {
         return await client().writeNote(qid, kind, summary, reason, attemptId)
+      } catch (error) {
+        throw explain(error, resolved)
+      }
+    },
+    // ADR-027：**今天这份题单**（"手"）—— 幂等替换；`items: []` = 清空。
+    writePlan: async (items, rationale) => {
+      try {
+        return await client().writePlan(items, rationale)
       } catch (error) {
         throw explain(error, resolved)
       }

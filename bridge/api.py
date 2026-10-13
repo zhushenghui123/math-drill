@@ -382,13 +382,40 @@ class Bridge:
         # ADR-026：`kp` 多取一个 `title` —— 题单里每道题要能把 kid 翻成**人话**（agent 认得出"哪几道是概率"）。
         kp = {r["id"]: {"chapter": r["chapter"], "subject": r["subject"], "title": r["title"]}
               for r in self.store.conn.execute("SELECT id, chapter, subject, title FROM kp")}
-        picked = pick_daily(rows, stats=stats, kp=kp, limit=limit,
-                            today=date.today(), tau_days=self.cfg.tau_days)
         # ADR-026 修正：难度取**生效值**（agent 判定优先）—— 与题库页/控制台同一个口径。
         # 实测：`questions.difficulty` 原生列 6071/6120 为空、但 `agent_difficulty` 覆盖 6022 道；
         # 只看原生列 ⇒ 题单里 8/8 显示"难度没标"，而同一批题在题库页明明有难度（两处真值）。
         adiff = self.store.latest_difficulties()
+        today = date.today()
+
+        # ADR-027：**agent 排的题单优先** —— 写了几道就是几道（不补位），顺序即 plan 的顺序。
+        # 用练习池反查（未审核的题在写入口就被 400 挡掉了）；查不到的题直接跳过、不编造。
+        plan = self.store.get_daily_plan(day=today.isoformat(), user=user)
+        if plan and plan["items"]:
+            by_id = {r["id"]: r for r in rows}
+            planned = []
+            for item in plan["items"]:
+                row = by_id.get(item["qid"])
+                if row is None:
+                    continue
+                q = self._daily_question_json(row, stats, kp, adiff, with_answer=with_answer)
+                q["planReason"] = item.get("reason")
+                planned.append(q)
+            return planned
+
+        picked = pick_daily(rows, stats=stats, kp=kp, limit=limit,
+                            today=today, tau_days=self.cfg.tau_days)
         return [self._daily_question_json(r, stats, kp, adiff, with_answer=with_answer) for r in picked]
+
+    def daily_plan_meta(self, *, user: str = "owner") -> dict:
+        """当天题单的**来源**（ADR-027）：控制台据此判断"我缓存的那份是不是过期了"。"""
+        day = date.today().isoformat()
+        plan = self.store.get_daily_plan(day=day, user=user)
+        if not plan:
+            return {"active": False, "day": day, "revision": 0, "count": 0, "rationale": None}
+        items = plan["items"]
+        return {"active": bool(items), "day": day, "revision": plan["revision"],
+                "count": len(items), "rationale": plan.get("rationale")}
 
     def _daily_question_json(self, row: dict, stats: dict, kp: dict, adiff: dict, *,
                              with_answer: bool) -> dict:
@@ -432,7 +459,9 @@ class UserScopedStore:
     """
 
     _USER_KW = ("list_attempts", "list_attempt_stats", "record_attempt", "record_note",
-                "list_notes", "get_blob", "put_blob", "put_settings")
+                "list_notes", "get_blob", "put_blob", "put_settings",
+                # ADR-027：当天题单是按人的（agent 给谁排、就只有谁看得见）
+                "put_daily_plan", "get_daily_plan")
 
     def __init__(self, store, user: str) -> None:
         self._store = store
@@ -566,8 +595,11 @@ class Handler(BaseHTTPRequestHandler):
                 # 判据 `== "browser"`（fail-closed）：只有已验证的浏览器会话拿得到 answer/analysis。
                 # **不提供任何查询参数覆盖**（agent 无法自行索取答案）。
                 with_answer = b.identity(self) == "browser"
+                # ADR-027：`plan` 是**题单来源**（谁排的、第几版）；控制台据此决定要不要
+                # 丢掉它缓存里的当天清单（详 §11.5 与 ADR-027 代价 2）。
                 self._send(HTTPStatus.OK, {"server_version": blob["server_version"],
                                            "daily": blob["data"].get("daily"),
+                                           "plan": b.daily_plan_meta(user=b.user_of(self)),
                                            "questions": b.daily_questions(with_answer=with_answer,
                                                                         user=b.user_of(self))})
                 return

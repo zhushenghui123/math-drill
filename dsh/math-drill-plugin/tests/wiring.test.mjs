@@ -131,6 +131,8 @@ before(async () => {
           res.writeHead(200, { 'content-type': 'application/json' })
           res.end(JSON.stringify(req.url === '/m/coach/note'
             ? { ok: true, id: 7, qid: 'imp.x.s0001', kind: 'grade', user: 'owner' }
+            : req.url === '/m/picker/plan_write'
+              ? { ok: true, day: '2026-10-13', revision: 1, count: 1, cleared: false }
             : { ok: true, id: 1, difficulty: 4, difficultySource: 'agent', difficultyBase: 3 }))
         })
         return
@@ -253,6 +255,7 @@ describe('插件接线（ADR-015 决策 1/5）', () => {
       math_drill_pick: { subject: 'linear', limit: 3 },
       math_drill_set_difficulty: { qid: 'lin.det.05ea473736a6', difficulty: 4, reason: '接缝测试' },
       math_drill_write_review: { qid: 'imp.x.s0001', kind: 'grade', summary: '接缝测试用小结' },
+      math_drill_write_plan: { items: ['lin.det.05ea473736a6'], rationale: '接缝测试' },
     }
     const before = upstream.requests.length     // ← 快照切片：假上游是**文件级共享**的
     const failures = []
@@ -267,7 +270,7 @@ describe('插件接线（ADR-015 决策 1/5）', () => {
     }
     const hit = new Set(upstream.requests.slice(before).map((r) => r.url.split('?')[0]))
     const expected = ['/api/state', '/api/kp', '/api/attempts', '/api/daily', '/m/qbank/list',
-      '/m/qbank/set_difficulty', '/m/coach/note']
+      '/m/qbank/set_difficulty', '/m/coach/note', '/m/picker/plan_write']
     const missing = expected.filter((endpoint) => !hit.has(endpoint))
     assert.deepEqual(missing, [],
       `端点没打全（接缝缺方法的直接证据）。缺：${missing.join(' ')}｜实际：${[...hit].join(' ')}｜工具报错：${failures.join(' | ')}`)

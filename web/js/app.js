@@ -521,16 +521,45 @@
     // 打散顺序，避免每次同题序
     return shuffle(hot.map(function (x) { return x.q.id; }));
   }
+  /* 当天题单以谁为准（ADR-027）：
+   *   服务端说"今天有 agent 排的题单" ⇒ **照它来**（题号与顺序都用服务端给的）；
+   *   没有 ⇒ 用本机兜底 `pickDailyQuiz(5)`，界面上标「临时题单」。
+   * 为什么同一个日期里还要比一次 revision：这份清单是**存在 blob 里**的 —— 用户早上打开页面、
+   * agent 中午才排题，不比对 revision 就会一直用早上缓存的那份（两处真值，实测过的坑）。 */
+  function applyPlanToDaily(d) {
+    var plan = (typeof MDStore !== 'undefined' && MDStore.dailyPlan) ? MDStore.dailyPlan() : null;
+    var active = !!(plan && plan.active);
+    var rev = active ? Number(plan.revision || 0) : 0;
+    var changed = false;
+    if (active) {
+      if (d.planRevision !== rev) {
+        var ids = (MDStore.dailyIds ? MDStore.dailyIds() : []) || [];
+        if (ids.length) d.quizIds = ids;      // 服务端给的顺序就是题单顺序，不自己再抽
+        d.planRevision = rev;
+        d.planActive = true;
+        changed = true;
+      }
+    } else if (d.planActive) {
+      d.quizIds = pickDailyQuiz(5);           // plan 被撤了 ⇒ 回到兜底
+      d.planRevision = 0;
+      d.planActive = false;
+      changed = true;
+    }
+    if (changed) save();
+    return d;
+  }
   function getOrCreateDaily() {
     var t = todayStr();
-    if (state.daily && state.daily.date === t) return state.daily;
+    if (state.daily && state.daily.date === t) return applyPlanToDaily(state.daily);
     state.daily = {
       date: t,
       reviewIds: dueCards().slice(0, 30).map(function (c) { return c.id; }),
       newIds: nextNewNodes(state.settings.dailyNew || 2),
       quizIds: pickDailyQuiz(5),
-      reviewDoneIds: [], newDoneIds: [], quizDoneIds: []
+      reviewDoneIds: [], newDoneIds: [], quizDoneIds: [],
+      planRevision: 0, planActive: false
     };
+    applyPlanToDaily(state.daily);
     save();
     return state.daily;
   }
@@ -2134,10 +2163,22 @@
   function renderQuizList() {
     var isFiltered = !!quizState.filtered;
     var modeLabel = isFiltered ? '筛选练习' : '每日一练';
+    // 题单来源（ADR-027）：agent 排的 = 以它为准；没排 = 本机兜底的"临时题单"
+    var plan = (!isFiltered && typeof MDStore !== 'undefined' && MDStore.dailyPlan)
+      ? MDStore.dailyPlan() : null;
+    var planNote = '';
+    if (!isFiltered) {
+      planNote = (plan && plan.active)
+        ? '<div class="banner ok">今日题单由 <b>agent 排定</b>（' + Number(plan.count || 0) + ' 题）' +
+          (plan.rationale ? ' —— ' + esc(plan.rationale) : '') + '</div>'
+        : '<div class="banner warn">临时题单（agent 今天还没排）</div>';
+    }
     var remaining = quizState.qids.filter(function (id) { return !quizState.done[id]; });
-    var txt = remaining.length ? '<b>' + remaining.length + '</b> 道待做 · ' + (isFiltered ? '按所选条件随机抽取' : '抽题策略：优先掌握度低与错题多的知识点') : '全部完成';
+    var strategy = isFiltered ? '按所选条件随机抽取'
+      : ((plan && plan.active) ? 'agent 排的题单' : '抽题策略：优先掌握度低与错题多的知识点');
+    var txt = remaining.length ? '<b>' + remaining.length + '</b> 道待做 · ' + strategy : '全部完成';
     var html = head(modeLabel, txt, isFiltered ? '<button class="btn small" onclick="location.hash=\'#/settings\'">重新筛选</button>' : '') +
-      '<div id="quiz-list"></div>';
+      planNote + '<div id="quiz-list"></div>';
     $('#main').innerHTML = html;
     var list = $('#quiz-list');
     quizState.qids.forEach(function (qid, idx) {

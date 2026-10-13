@@ -20,6 +20,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -274,6 +275,46 @@ class APITestCase(ServerCase):
         self.assertEqual((aq["subject"], aq["chapter"], aq["kidTitle"]),
                          ("calculus", "第一章 函数、极限与连续", "两个重要极限（一）"))
         self.assertEqual((aq["done"], aq["wrong"]), (True, True))
+
+    def test_10e_daily_prefers_the_agent_plan(self) -> None:
+        """ADR-027：agent 排的题单**优先** —— 顺序照 plan、**不补位**，并带上来源元信息。"""
+        second = dict(QUESTION, id="linalg.det.3x3.b", difficulty=3)
+        self.store.load_questions([second])
+        today = date.today().isoformat()
+
+        # 没排题 ⇒ 兜底题单（plan.active=False），题还是有的
+        _, body, _ = _req(self.url("/api/daily"), cookie=self.cookie)
+        self.assertFalse(body["plan"]["active"])
+        self.assertGreaterEqual(len(body["questions"]), 1)
+
+        # agent 排两道、**指定顺序** ⇒ 题单就是它（不重排、不补位到 8）
+        self.store.put_daily_plan(day=today, rationale="今天补行列式", items=[
+            {"qid": second["id"], "reason": "先补这个"}, {"qid": QUESTION["id"], "reason": None}])
+        _, body2, _ = _req(self.url("/api/daily"), cookie=self.cookie)
+        self.assertTrue(body2["plan"]["active"])
+        self.assertEqual((body2["plan"]["count"], body2["plan"]["rationale"]), (2, "今天补行列式"))
+        self.assertEqual([q["id"] for q in body2["questions"]], [second["id"], QUESTION["id"]])
+        self.assertEqual(body2["questions"][0]["planReason"], "先补这个")
+
+        # 清空 ⇒ 回到兜底；revision **继续前进**（控制台据此认出"题单换了"）
+        self.store.put_daily_plan(day=today, items=[])
+        _, body3, _ = _req(self.url("/api/daily"), cookie=self.cookie)
+        self.assertFalse(body3["plan"]["active"])
+        self.assertGreater(body3["plan"]["revision"], body2["plan"]["revision"])
+
+    def test_10f_plan_items_that_left_the_pool_are_skipped(self) -> None:
+        """plan 里的题若后来"不能练"了（撤回审核/重灌题库），读面**跳过**它，而不是硬塞给用户。"""
+        today = date.today().isoformat()
+        second = dict(QUESTION, id="linalg.det.3x3.b", difficulty=3)
+        self.store.load_questions([second])
+        self.store.put_daily_plan(day=today, items=[{"qid": QUESTION["id"]}, {"qid": second["id"]}])
+        self.store.record_provenance([{"qid": QUESTION["id"], "bank": "t", "book_title": "某书",
+                                      "page_idx": 1, "bbox": None, "blocks": None,
+                                      "number_source": "ocr", "number_evidence": None,
+                                      "verify": "unverified", "segment_schema": "corpus_segment@1"}])
+        _, body, _ = _req(self.url("/api/daily"), cookie=self.cookie)
+        self.assertEqual([q["id"] for q in body["questions"]], [second["id"]],
+                         "离开练习池的那道被跳过（不编造、不报错）")
 
     def test_10d_daily_difficulty_uses_effective_value(self) -> None:
         """口径一致：题单的 `difficulty` = **生效值**（agent 判定优先），与题库页同源。

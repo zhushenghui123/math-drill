@@ -1,6 +1,6 @@
 # `@math-drill/dsh-plugin` —— 考研数学 × DSH 桥接插件（**只做数据面**）
 
-把考研数学练题系统接到 DSH：给 agent **四个只读工具**（进度 / 今日题单 / 复盘 / 筛题库）+ **两个写工具**
+把考研数学练题系统接到 DSH：给 agent **四个只读工具**（进度 / 今日题单 / 复盘 / 筛题库）+ **三个写工具**
 （`setDifficulty` 标难度，ADR-018 · `writeNote` 写复盘/评分，ADR-023）+ `/math` 斜杠命令。
 **不写作答**（判定链路无 LLM，agent 在讲解侧）。
 
@@ -15,15 +15,18 @@
 | `math_drill_today` | `GET /api/daily` | **只回数据**：题数、考点/难度/题型分布、题号，**外加逐题的「科目 · 章 ｜ 考点人话 ｜ 难度 ｜ 作答状态」**（ADR-026；仍**不回题面/答案**） |
 | `math_drill_review` | `GET /api/attempts` + `/api/kp` | 对错与正确率、**最该复习的考点**（kid 翻人话）、最近错题（日期+考点+题号） |
 | `math_drill_pick` | `GET /m/qbank/list` | **排题的"眼睛"**（ADR-025）：按科目/章/考点/作答状态/难度筛题 + 排重名单 + 只看"我学过的章" + **默认只回能练的**（`practiceable`，可不传即 true）；**只回元数据（题号/章/考点/难度/状态）**，题面与答案都不进上下文 |
-| `math_drill_set_difficulty` ⚠️**唯一的写** | `POST /m/qbank/set_difficulty` | 把**你判定的难度**写回题库（1-4 + 一句理由）；控制台随后按它显示，题库原生值保留 |
+| `math_drill_set_difficulty`（写） | `POST /m/qbank/set_difficulty` | 把**你判定的难度**写回题库（1-4 + 一句理由）；控制台随后按它显示，题库原生值保留 |
+| `math_drill_write_review`（写） | `POST /m/coach/note` | 把**评语/复盘**写回控制台（`kind=grade|review`）；显示为「agent 评」，不冒充判分（ADR-023） |
+| `math_drill_write_plan`（写） | `POST /m/picker/plan_write` | **今天这份题单**（ADR-027，即"手"）：幂等替换、**顺序即题单顺序**；写完之后控制台当天的「每日一练」就是它（标「agent 排定」），`items: []` = 清空回兜底。只能排今天、最多 30 道、题号必须**存在且能练** |
 
 **两条红线写进了代码，不是写在注释里**：
 
 1. **答案不进上下文** —— `/api/daily` 的响应带 `answer`/`analysis`（服务端给前端判分用的），
    `src/summarize.js` 的 `stripQuestionAnswers` 在进模型前剥掉它们。
    agent 在**讲解侧**，不在答案侧（ADR-013 的定位 + ADR-015 决策 5）。
-2. **写面白名单** —— `src/math-drill-api.js` 暴露若干 GET 方法 + **一个** POST（`setDifficulty`，ADR-018）；
-   写方法集合由 `WRITE_METHOD_NAMES` 声明、测试盯着它不许长大。
+2. **写面白名单** —— `src/math-drill-api.js` 暴露若干 GET 方法 + **三个** POST
+   （`setDifficulty` ADR-018 · `writeNote` ADR-023 · `writePlan` ADR-027）；
+   写方法集合由 `WRITE_METHOD_NAMES` 声明、测试盯着它不许长大（加第四个必须先立 ADR）。
    ⚠️ **如实登记**：在这之前本插件的卖点是"**结构性只读**"（代码里根本没有写方法）——
    那句话从 ADR-018 起**不再成立**，现在靠的是可枚举白名单 + 测试护栏。**写作答仍不得直写库**（必须走判定端点，ADR-007）。
 

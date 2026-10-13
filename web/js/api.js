@@ -18,6 +18,9 @@
   var DB_KEY = 'kaoyan_math_tutor_v1';   // 沿用旧存档键名：改了就等于丢掉用户旧进度
   var DEBOUNCE_MS = 800;
 
+  //: `/api/daily` 最近一次的「题单来源」与题号顺序（ADR-027）——控制台据此决定当天题单以谁为准。
+  var lastDaily = { plan: null, ids: [] };
+
   var state = {
     version: 0,        // 与服务端 server_version 对齐
     pending: false,    // 有本地改动还没推上去
@@ -194,13 +197,26 @@
        离线/未登录时抛出——调用方（app.js）据此提示去 /setup 拿 cookie。 */
     loadQuestions: function () {
       return request('GET', '/api/daily').then(function (r) {
-        if (r.status === 200 && r.data && Array.isArray(r.data.questions)) return r.data.questions;
+        if (r.status === 200 && r.data && Array.isArray(r.data.questions)) {
+          lastDaily = {
+            plan: r.data.plan || null,
+            ids: r.data.questions.map(function (q) { return String(q.id); }),
+          };
+          return r.data.questions;
+        }
         var err = new Error((r.data && (r.data.message || r.data.error)) ||
                             ('题库拉取失败 HTTP ' + r.status));
         err.code = r.data && r.data.error;
         throw err;
       });
     },
+
+    /* 当天题单的**来源**（ADR-027）：`{active, revision, count, rationale}`；还没拉到过 = null。
+       `active` 为真 ⇒ 今天这份题单是 **agent 排的**，控制台照它来；否则是兜底的"临时题单"。 */
+    dailyPlan: function () { return lastDaily.plan },
+
+    /* 服务端给的当天题号，**顺序即题单顺序** —— plan 生效时控制台直接照抄，不自己再抽一次。 */
+    dailyIds: function () { return lastDaily.ids.slice() },
 
     /* 题库浏览（ADR-017）：栏目页与题目详情页的数据源。
        ⚠️ 服务端**永不回答案与解析**（列白名单在 core/store.py 的 _VIEW_COLS），

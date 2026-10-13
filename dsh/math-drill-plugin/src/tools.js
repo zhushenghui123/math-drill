@@ -18,7 +18,7 @@ import { summarizeDaily, summarizePick, summarizeProgress, summarizeReview } fro
 /** 本插件注册的工具名（顺序即呈现顺序）。 */
 export const MATH_DRILL_TOOL_NAMES = [
   'math_drill_progress', 'math_drill_today', 'math_drill_review', 'math_drill_pick',
-  'math_drill_set_difficulty', 'math_drill_write_review',
+  'math_drill_set_difficulty', 'math_drill_write_review', 'math_drill_write_plan',
 ]
 
 /**
@@ -26,9 +26,12 @@ export const MATH_DRILL_TOOL_NAMES = [
  *
  * ⚠️ 这两个常量是配套的：写面从「结构性没有」降级成「可枚举」以后，**这个数组就是新的护栏**。
  * 2026-10-08 加了第二个：`math_drill_write_review`（ADR-023 —— agent 复盘/评分写回）；
- * 想加第三个 = 先立 ADR。
+ * 2026-10-13 加了第三个：`math_drill_write_plan`（ADR-027 —— **今天这份题单**，幂等替换）。
+ * 想加第四个 = 先立 ADR。
  */
-export const MATH_DRILL_WRITE_TOOL_NAMES = ['math_drill_set_difficulty', 'math_drill_write_review']
+export const MATH_DRILL_WRITE_TOOL_NAMES = [
+  'math_drill_set_difficulty', 'math_drill_write_review', 'math_drill_write_plan',
+]
 
 /** 统一文本输出契约（沿用 bridge-browser 同款：一个 `{ text }` 对象 = 一个文本块）。 */
 const TEXT_OUTPUT = {
@@ -136,7 +139,7 @@ export function createMathDrillTools({ client }) {
     presentCall: () => ({ title: '筛选研数题库', kind: 'read' }),
   })
 
-  // ⚠️ 本插件**唯一**会改服务端状态的工具（ADR-018）。其余全部只读。
+  // ⚠️ 会改服务端状态的工具之一（另两个见 `MATH_DRILL_WRITE_TOOL_NAMES`；加一个必须先立 ADR）。
   const setDifficulty = defineTool({
     name: 'math_drill_set_difficulty',
     description:
@@ -202,5 +205,34 @@ export function createMathDrillTools({ client }) {
     presentCall: () => ({ title: '写回 agent 复盘', kind: 'edit' }),
   })
 
-  return [progress, today, review, pick, setDifficulty, writeReview]
+  // ADR-027：**今天这份题单**（"手"）—— 幂等替换；写完之后控制台当天的「每日一练」就是它。
+  const writePlan = defineTool({
+    name: 'math_drill_write_plan',
+    description:
+      '把**你排好的今天这份题单**写进研数控制台。写完之后，用户当天打开「每日一练」看到的就是你排的题'
+      + '（**按你给的顺序**，界面上标「agent 排定」）；不写的话控制台用它自己的兜底题单（界面标「临时题单」）。'
+      + '**同一天再写 = 覆盖**（幂等，不是追加）；`items: []` = 清空、让控制台回到兜底。'
+      + '纪律：题号必须真实存在且**能练**（先用 math_drill_pick 拿，它默认只回能练的）；'
+      + '一次最多 30 道；**只能排今天**；每题可带一句 reason（≤200 字），另可给整份题单一句 rationale。'
+      + '写的是**结论** —— 别一天刷好几版。',
+    parameters: {
+      items: { type: 'array', description: '题单，按顺序：`[{qid, reason?}]` 或 `["qid", …]`；上限 30；传 `[]` = 清空。' },
+      rationale: { type: 'string', description: '今天这份题单的一句话理由（显示在控制台题单上方，≤200 字）。' },
+    },
+    output: TEXT_OUTPUT,
+    async execute(args) {
+      const items = Array.isArray(args?.items) ? args.items : []
+      const rationale = args?.rationale == null ? undefined : String(args.rationale)
+      const out = await client.writePlan(items, rationale)
+      return {
+        text: out?.cleared
+          ? '已清空今天的题单 —— 控制台回到它自己的兜底题单。'
+          : `已写下今天的题单：**${out?.count ?? 0} 题**（第 ${out?.revision ?? '?'} 版）。`
+            + '用户今天打开「每日一练」看到的就是这些题，按你给的顺序。',
+      }
+    },
+    presentCall: () => ({ title: '写入今日题单', kind: 'edit' }),
+  })
+
+  return [progress, today, review, pick, setDifficulty, writeReview, writePlan]
 }

@@ -32,11 +32,12 @@ __all__ = ["ConflictError", "Store", "SCHEMA_VERSION"]
 #: 5 = **加列**：`attempts.user_id` / `agent_notes.user_id`（多用户数据隔离第一步）；
 #: 6 = 加 `agent_creds` 表（**每人一把 agent 凭据**：服务间请求按凭据解出是"谁"）。
 #: 7 = 加 `question_reports` 表（**报错回流队列**：做题时一键报坏题，ADR-022）。
+#: 8 = 加 `daily_plan` 表（**agent 排的当天题单**：写入即替换，ADR-027）。
 #: **注意迁移现状**：本文件的 schema 变更至今
 #: **全是"加表"**，靠 `CREATE TABLE IF NOT EXISTS` 每次启动幂等地补上；**没有**真正的
 #: 步进迁移（加列/改类型没有机制）。故 `ensure_schema` 允许把已记录的版本号**前推**
 #: （见其 docstring）；哪天要加列，必须先补步进迁移，不许再靠这一手。
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 #: **步进迁移**：加列/改类型只能写在这里（`CREATE TABLE IF NOT EXISTS` 只能加表）。
 #: 键 = 目标版本；值 = 按序执行的 SQL；只在「库里记的版本 < 目标版本」时执行，
@@ -190,6 +191,16 @@ CREATE TABLE IF NOT EXISTS question_reports (
     created_at REAL    NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_question_reports_status ON question_reports(status, id);
+CREATE TABLE IF NOT EXISTS daily_plan (
+    user_id   TEXT    NOT NULL,
+    day       TEXT    NOT NULL,
+    revision  INTEGER NOT NULL,
+    rationale TEXT,
+    src       TEXT,
+    ts        REAL    NOT NULL,
+    items     TEXT    NOT NULL,   -- JSON: [{"qid": …, "reason": …}, …]；`[]` = 已清空（但 revision 继续涨）
+    PRIMARY KEY (user_id, day)
+);
 """
 
 
@@ -630,6 +641,45 @@ class Store:
         with self._lock:
             rows = self.conn.execute("SELECT qid, verify FROM question_provenance").fetchall()
         return {r["qid"]: r["verify"] for r in rows}
+
+    # ------------------------------------------------------------ 当天题单（ADR-027）
+
+    def put_daily_plan(self, *, day: str, items: list[dict], user: str = "owner",
+                       rationale: str | None = None, src: str = "agent") -> dict:
+        """**幂等替换**当天的题单（ADR-027）：同一天再写 = 覆盖，不追加。
+
+        `items=[]` = **清空**（回到控制台自己的选题器）；清空**不删行**、`revision` 继续 +1 ——
+        否则"清空后再写一份新的"会让 revision 回到 1，而控制台缓存里存的也是 1 ⇒
+        **它认不出题单已经换了**（这正是本表要防的那类两处真值）。
+        """
+        payload = json.dumps(items or [], ensure_ascii=False)
+        with self._lock:
+            prev = self.conn.execute(
+                "SELECT revision FROM daily_plan WHERE user_id=? AND day=?", (user, day)).fetchone()
+            revision = int(prev["revision"]) + 1 if prev else 1
+            self.conn.execute(
+                "INSERT INTO daily_plan(user_id, day, revision, rationale, src, ts, items)"
+                " VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id, day) DO UPDATE SET"
+                " revision=excluded.revision, rationale=excluded.rationale, src=excluded.src,"
+                " ts=excluded.ts, items=excluded.items",
+                (user, day, revision, rationale, src, time.time(), payload))
+            self.conn.commit()
+        return {"revision": revision, "cleared": not items, "count": len(items or [])}
+
+    def get_daily_plan(self, *, day: str, user: str = "owner") -> dict | None:
+        """当天题单（从没写过 = None；写过但已清空 = `items: []`）。
+
+        `items` 是 `[{"qid": …, "reason": …}, …]`，**顺序即题单顺序**。
+        """
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT revision, rationale, src, ts, items FROM daily_plan"
+                " WHERE user_id=? AND day=?", (user, day)).fetchone()
+        if row is None:
+            return None
+        return {"revision": int(row["revision"]), "rationale": row["rationale"],
+                "src": row["src"], "ts": row["ts"],
+                "items": json.loads(row["items"]) if row["items"] else []}
 
     def list_questions(self) -> list[dict]:
         """按 id 排序返回全部题目（题库视图；给 bridge 的 /api/daily 用）。"""
