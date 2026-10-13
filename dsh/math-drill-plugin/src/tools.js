@@ -99,6 +99,8 @@ export function createMathDrillTools({ client }) {
       '按条件**筛研数题库**（只读）：科目 / 章（题目类型）/ 考点 / 作答状态（未做、做错）/ 难度 / '
       + '排重名单 / 只看"我学过的章"。用于"按你现在的进度从题库里挑几道"这类**排题**场景。'
       + '**只回元数据（题号、章、考点、难度、作答状态），不回题面、不回答案** —— 看题/做题/判分都在控制台。'
+      + '**默认只要"能练的"**（`practiceable`，默认 true）—— 题库里大半语料题是"未审核、不能练"，'
+      + '它们看得见但练不了，默认不给你，免得候选里一堆废的；想连它们一起看就显式传 false。'
       + '⚠️ 这里筛出来的只是**候选**：控制台当天的题单仍由控制台自己排（写题单接口尚未立项），'
       + '所以排完请把结果讲给用户、让他在控制台按章找，不要声称"我已经把今天的题排好了"。',
     parameters: {
@@ -110,6 +112,7 @@ export function createMathDrillTools({ client }) {
       difficulty: { type: 'number', description: '按**生效难度** 1-4 筛（agent 判定优先）。⚠️ 没标难度的题天然进不来。' },
       exclude_qids: { type: 'string', description: '排重名单，逗号分隔（上限 500）—— 把最近推过的题号填进来。' },
       learned: { type: 'boolean', description: 'true = 只看"我做过题的**章**"里的题（按章，不是按考点）。' },
+      practiceable: { type: 'boolean', description: '默认 true = 只回**能练的**题（与每日一练同判据）；传 false 才会带上"未审核、不能练"的题。' },
       limit: { type: 'number', description: '一次最多几题（默认 20，上限 200）。' },
     },
     output: TEXT_OUTPUT,
@@ -124,6 +127,7 @@ export function createMathDrillTools({ client }) {
         difficulty: args?.difficulty,
         exclude_qids: args?.exclude_qids,
         learned: args?.learned,
+        practiceable: args?.practiceable === undefined ? true : args.practiceable,
         limit,
       }
       const payload = await client.qbankList(params)

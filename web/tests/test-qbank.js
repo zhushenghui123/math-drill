@@ -102,6 +102,14 @@ console.log('\n=== web/js/qbank.js 题库浏览 ===');
      /qbLearned = !qbLearned/.test(qbankSrc) && typeof qb.setLearned === 'function');
   ok('只看我学过的：空状态解释"按章"，不让人以为题坏了',
      qbankSrc.indexOf('只看我学过的') >= 0 && qbankSrc.indexOf('按章') >= 0);
+  // 第五维筛选：难度（ADR-025 补）—— 按生效难度，且"没标难度的筛不出来"要说清
+  ok('难度筛选：选中后把 difficulty 传给服务端', /params\.difficulty\s*=\s*qbDiff/.test(qbankSrc));
+  ok('难度筛选：再点一次同一个 = 取消（与考点筛选同一套交互）',
+     /String\(qbDiff\) === String\(k\)/.test(qbankSrc) && typeof qb.setDiff === 'function');
+  ok('难度筛选：四档都用页面既有的标签渲染（不另造一套难度词）',
+     /DIFF_LABEL\[k\]/.test(qbankSrc) && /\[1, 2, 3, 4\]\.map/.test(qbankSrc));
+  ok('难度筛选：空状态讲清"没标难度的题必然筛不出来"',
+     qbankSrc.indexOf('没标难度的题必然筛不出来') >= 0);
   ok('难度来源标记：agent 评过的题要标出来', /difficultySource === 'agent'/.test(qbankSrc)
      && /agent 评/.test(qbankSrc));
   ok('学科中文名从知识树取（不在 qbank.js 里另立一套）',

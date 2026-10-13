@@ -300,6 +300,31 @@ class QBankCase(unittest.TestCase):
                         {"done": "false"}, {"wrong": "true"}):
             self.assertIn("items", self.call("list", payload), f"{payload} 仍要能调")
 
+    # ---- ADR-025 补：practiceable（只回能练的）—— agent 排题的候选不该大半是不能练的
+    def test_practiceable_filter_matches_the_practice_pool_rule(self) -> None:
+        # 没有旁表行的题 = auto_verified ⇒ 可练（生成器题）
+        out = self.call("list", {"practiceable": "true"})
+        self.assertEqual([i["qid"] for i in out["items"]], [Q1["id"], Q2["id"]])
+
+        # 把 Q1 标成 unverified（语料题那道门）⇒ 它仍**看得见**，但 practiceable 把它挡在外面
+        self.store.record_provenance([{"qid": Q1["id"], "bank": "test", "book_title": "某书",
+                                      "page_idx": 1, "bbox": None, "blocks": None,
+                                      "number_source": "ocr", "number_evidence": None,
+                                      "verify": "unverified", "segment_schema": "corpus_segment@1"}])
+        self.assertEqual([i["qid"] for i in self.call("list", {"practiceable": "true"})["items"]],
+                         [Q2["id"]], "未审核的题不进候选（与 practice_pool 同判据）")
+        visible = self.call("list", {})
+        self.assertEqual([i["qid"] for i in visible["items"]], [Q1["id"], Q2["id"]],
+                         "不带这个参数时照旧看得见（题库页要显示它，并标未审核）")
+        self.assertEqual([i["verify"] for i in visible["items"] if i["qid"] == Q1["id"]],
+                         ["unverified"], "界面据此标「未审核（不能练）」")
+
+    def test_practiceable_is_fail_closed(self) -> None:
+        with self.assertRaises(ValueError, msg="practiceable=maybe 必须 400"):
+            self.call("list", {"practiceable": "maybe"})
+        self.assertEqual(len(self.call("list", {"practiceable": "false"})["items"]), 2, "显式 false = 不过滤")
+        self.assertEqual(len(self.call("list", {"practiceable": ""})["items"]), 2, "空串 = 不过滤")
+
 
 if __name__ == "__main__":
     unittest.main()

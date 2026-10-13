@@ -17,6 +17,8 @@ GET /m/qbank/list?subject=linear&chapter=第八章 行列式&kid=l1n1&done=false
 #   · done=false 未做 · done=true 已做 · wrong=true **做错**（做过且从没做对过）
 #   · difficulty=1-4 按**生效难度**筛（agent 判定优先）· exclude_qids 排重名单（上限 500）
 #   · learned=true 只看"我做过题的**章**"（按章，不是按考点；身份由 UserScopedStore 注入）
+#   · practiceable=true 只回**能练的**（与 practice_pool 同判据 `verify != 'unverified'`）——
+#     agent 排题要带它，否则候选里大半是"未审核、练不了"的题；不带则全量可见（题库页要标出未审核）
 #   · ⚠️ **两套纪律并存（ADR-025 有意为之）**：done/wrong 认不出就"不过滤"（老行为，调用方依赖）；
 #     difficulty/exclude_qids/learned **fail-closed**（越界或认不出 ⇒ 400），不许静默退化
 #   · ⚠️ 用 difficulty 筛时，**没标难度的题必然进不来** ⇒ 响应 `counts.difficultyUnrated` 单独报数

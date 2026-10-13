@@ -243,6 +243,7 @@
   var qbFilter = null;      // null（全部）| 'undone' | 'wrong'
   var qbKid = null;         // 选中的**考点**（kid）；null = 该章的「全部考点」
   var qbLearned = false;    // 「只看我学过的（**按章**）」（ADR-025）：与 qbFilter/qbKid 是 **AND**
+  var qbDiff = null;        // 难度筛选（1-4；null = 不筛）。取**生效难度**（agent 判定优先）
   var qbLast = null;        // { subject, chapter } —— 供切换筛选后原地重绘
 
   function setFilter(f) {
@@ -261,6 +262,13 @@
      章里只要有过一次作答，整章的题都算"学过"。它和「未做/做错」不是同一维：那两个互斥、这个可叠加。 */
   function setLearned() {
     qbLearned = !qbLearned;
+    if (qbLast) { pageChapter(qbLast.subject, qbLast.chapter); }
+  }
+
+  /* 难度筛选（ADR-025 补）：按**生效难度**筛（agent 判定优先，与卡片上显示的口径同一个）。
+     ⚠️ 没标难度的题必然筛不出来 —— 空状态的文案要把这句话说清楚，否则像是"库里没题"。 */
+  function setDiff(k) {
+    qbDiff = (String(qbDiff) === String(k)) ? null : Number(k);   // 再点一次同一个 = 取消
     if (qbLast) { pageChapter(qbLast.subject, qbLast.chapter); }
   }
 
@@ -297,6 +305,14 @@
       '<button class="btn"' + (qbLearned ? ' style="border-color:var(--amber);color:var(--amber)"' : '') +
       ' title="只看我做过题的**章**里的题（按章，不是按考点；可与上面三档叠加）"' +
       ' onclick="MDQbank.setLearned()">只看我学过的</button>' +
+      '<span style="width:10px"></span>' +
+      '<span style="color:var(--ink-3);font-size:13px">难度</span>' +
+      [1, 2, 3, 4].map(function (k) {
+        var on = (qbDiff === k) ? ' style="border-color:var(--amber);color:var(--amber)"' : '';
+        return '<button class="btn" title="只看难度 ' + k + '/4（' + DIFF_LABEL[k] +
+          '）—— 取生效难度（agent 判过的以它为准）；没标难度的题不会出现在这里"' +
+          ' onclick="MDQbank.setDiff(' + k + ')"' + on + '>' + k + ' ' + DIFF_LABEL[k] + '</button>';
+      }).join('') +
       '</div>';
   }
 
@@ -310,6 +326,7 @@
     if (qbFilter === 'wrong') { params.wrong = true; }
     if (qbKid) { params.kid = qbKid; }        // 第三维：按考点
     if (qbLearned) { params.learned = true; } // 第四维：只看学过的章（服务端按调用方身份算）
+    if (qbDiff) { params.difficulty = qbDiff; }  // 第五维：按生效难度
     api().qbankList(params).then(function (d) {
       if (!subjectsCache) { subjectsCache = d.subjects || []; fillNav(subjectsCache); }
       var g = (d.groups || []).filter(function (x) { return x.chapter === chapter; })[0] ||
@@ -329,11 +346,12 @@
       if (!items.length) {
         html += '<div class="card mt16"><div class="card-title">' +
           (qbKid ? '这个考点下没有符合条件的题'
-                 : (qbFilter || qbLearned) ? '没有符合条件的题' : '这个类型还没有题') + '</div>' +
+                 : (qbFilter || qbLearned || qbDiff) ? '没有符合条件的题' : '这个类型还没有题') + '</div>' +
           '<div style="color:var(--ink-3);font-size:13px;line-height:1.7">' +
-          ((qbFilter || qbLearned)
+          ((qbFilter || qbLearned || qbDiff)
             ? '换个筛选看看，或点「全部」。' +
               (qbLearned ? '<br>⚠️「只看我学过的」是**按章**算的：这个章你还没有任何作答记录，所以整章的题都被排除了。' : '') +
+              (qbDiff ? '<br>⚠️ 难度筛选取**生效难度**，而**没标难度的题必然筛不出来** —— 换一档看看，或先让 agent 把难度判过。' : '') +
               (qbFilter === 'wrong' ? '<br>⚠️「做错」= 做过但**从没做对过**（系统不存作答原文，判不了"最后一次做错"）。' : '')
             : '题库里还没有归到这个类型的题目 —— 数据提炼跑完就会自动出现在这里。') + '</div></div>';
       } else {
@@ -502,6 +520,7 @@
     setFilter: setFilter,
     setKid: setKid,
     setLearned: setLearned,
+    setDiff: setDiff,
     report: report,
     pageQuestion: pageQuestion,
     loadSubjects: loadSubjects,

@@ -277,6 +277,29 @@ describe('插件接线（ADR-015 决策 1/5）', () => {
     assert.equal(hasFactoryShapedExport, true,
       'wrapper 必须具名导出 createToolClient（防回归：工厂有、wrapper 没有）')
   })
+
+  it('math_drill_pick 默认只回「能练的」（practiceable=true），显式 false 才放开（ADR-025 补）', async () => {
+    const path = join(credDir, 'credential-pick')
+    writeFileSync(path, `${CREDENTIAL}\n`, { mode: 0o600 })
+    chmodSync(path, 0o600)
+    const ctx = fakeContext()
+    await apply(ctx, { baseUrl: upstream.baseUrl, credentialPath: path })
+    const pick = registeredVia(ctx.toolCalls).find((tool) => tool.name === 'math_drill_pick')
+    assert.ok(pick, 'math_drill_pick 必须注册')
+
+    let before = upstream.requests.length
+    await pick.execute({ subject: 'linear', limit: 3 }, {})
+    let urls = upstream.requests.slice(before).map((r) => r.url)
+    assert.equal(urls.length, 1)
+    assert.match(urls[0], /practiceable=true/,
+      '默认必须只要能练的 —— 否则 agent 的候选里大半是"未审核、练不了"的题')
+
+    before = upstream.requests.length
+    await pick.execute({ subject: 'linear', limit: 3, practiceable: false }, {})
+    urls = upstream.requests.slice(before).map((r) => r.url)
+    assert.equal(urls.length, 1)
+    assert.match(urls[0], /practiceable=false/, '显式 false = 不过滤（要连未审核的一起看）')
+  })
 })
 
 describe('/math 斜杠命令（C4）', () => {

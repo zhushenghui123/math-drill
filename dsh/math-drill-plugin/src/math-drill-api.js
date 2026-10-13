@@ -66,7 +66,8 @@ export function createMathDrillClient({ baseUrl, credential, timeoutMs = 10_000,
       throw new MathDrillError('429：被限速（agent 桶；降低调用频率后重试）')
     }
     if (response.status === 400) {
-      throw new MathDrillError('400：入参被拒（难度 1-4 / exclude_qids ≤500 / learned 只认 true|false）')
+      throw new MathDrillError(
+        '400：入参被拒（难度 1-4 / exclude_qids ≤500 / learned·practiceable 只认 true|false）')
     }
     if (response.status === 404) {
       throw new MathDrillError('404：题号不存在（先用 math_drill_today 或题库页确认题号）')

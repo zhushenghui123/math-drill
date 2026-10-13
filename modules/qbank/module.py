@@ -12,7 +12,8 @@
 
   subject / chapter / kid / done / wrong —— 老五个，缺省不过滤；
   **difficulty**（生效难度 1-4，agent 判定优先）/ **exclude_qids**（排重名单，上限 500）/
-  **learned**（只看"本用户做过题的**章**"）。
+  **learned**（只看"本用户做过题的**章**"）/ **practiceable**（只回**能练的** —— 与
+  `Store.practice_pool()` 同源的 `verify != 'unverified'`，agent 排题时该带上，否则候选里大半不能练）。
 
 ⚠️ **两套纪律是有意并存的**：老参数 `_bool_of` 认不出就"不过滤"（上线在先、调用方依赖它），
 新参数一律 **fail-closed**（越界/认不出 ⇒ `ValueError` ⇒ bridge 转 **400**）—— 否则
@@ -181,13 +182,30 @@ def _learned_of(payload: dict) -> bool:
     ⚠️ 判据来自 `_attempt_index(store)`，而 bridge 传进来的 store 是 **`UserScopedStore`**
     ⇒ `user` 由包装层注入。**别在本模块里绕开它去拿全局作答**（那就回全量 = 假绿）。
     """
-    raw = payload.get("learned")
+    return _strict_bool_of(payload, "learned")
+
+
+def _strict_bool_of(payload: dict, key: str) -> bool:
+    """**新参数专用**的严格布尔解析（ADR-025 的 fail-closed 纪律）：缺省/空串 = False；
+    认不出的值一律 `ValueError`（⇒ 400），**不许**像老参数那样静默退化成"不过滤"。
+    """
+    raw = payload.get(key)
     if raw is None or (isinstance(raw, str) and raw.strip() == ""):
         return False
     v = _bool_of(raw)
     if v is None:
-        raise ValueError(f"learned 只认 true/false（1/0/yes/no 也认），收到 {raw!r}")
+        raise ValueError(f"{key} 只认 true/false（1/0/yes/no 也认），收到 {raw!r}")
     return bool(v)
+
+
+def _practiceable_of(payload: dict) -> bool:
+    """`practiceable=true` ⇒ 只回**能进练习池**的题（ADR-019 决策 4 的那道门，反过来用）。
+
+    为什么要有它：agent 排题时拿到的候选里**大头是不能练的**（`unverified` 语料题看得见、练不了，
+    且每日一练也不会给它们）—— 实测真机第一页 12 道里只有 3 道能练。判据与 `Store.practice_pool()`
+    完全同源：`COALESCE(verify,'auto_verified') != 'unverified'`（没有旁表行的生成器题算可练）。
+    """
+    return _strict_bool_of(payload, "practiceable")
 
 
 def _bool_of(v):
@@ -217,6 +235,7 @@ def _list(store, payload: dict) -> dict:
     difficulty_filter = _difficulty_of(payload)
     exclude_qids = _exclude_of(payload)
     learned_filter = _learned_of(payload)
+    practiceable_filter = _practiceable_of(payload)   # ADR-025 补：只回能练的（与 practice_pool 同源）
     limit = _limit_of(payload)
 
     kp = _kp_index(store)
@@ -282,6 +301,8 @@ def _list(store, payload: dict) -> dict:
             continue
         if learned_filter and chap not in learned_chapters:
             continue
+        if practiceable_filter and vmap.get(q["id"], "auto_verified") == "unverified":
+            continue       # 与 Store.practice_pool() 同一判据：未审核的语料题不进练习池
         if q["id"] in exclude_qids:
             continue
         if difficulty_filter is not None:
