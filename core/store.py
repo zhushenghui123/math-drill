@@ -311,41 +311,62 @@ class Store:
                 os.close(dir_fd)
 
     def put_blob(self, base_version: int, incoming: dict, user: str = "owner") -> dict:
-        """客户端整块 PUT。成功返回新 blob；版本不匹配抛 ConflictError（带最新 blob）。"""
+        """客户端整块 PUT。成功返回新 blob；版本不匹配抛 ConflictError（带最新 blob）。
+
+        ⚠️ **读-比-写必须在同一把锁里**（ADR-028）：`get_blob` / `_write_blob` 各自持锁，
+        但它们之间那段（比 `base_version` → 合并 → 递增 → 写）曾经**不在临界区** ⇒
+        两个并发 PUT 都通过版本检查、后写的整份覆盖先写的，而 CAS（409）**永远不会触发**。
+        正确形状照 `put_daily_plan()`（它从一开始就是这么写的）。锁是 RLock ⇒ 这里可安全重入。
+        """
         if not isinstance(incoming, dict):
             raise ValueError("incoming 必须是 dict")
-        current = self.get_blob(user)
-        if int(base_version) != int(current["server_version"]):
-            raise ConflictError(current)
+        with self._lock:
+            current = self.get_blob(user)
+            if int(base_version) != int(current["server_version"]):
+                raise ConflictError(current)
 
-        merged = dict(current["data"])
-        for key, value in incoming.items():
-            rule = MERGE_RULES.get(key, DEFAULT_RULE)
-            if rule == "retired":
-                continue                     # attempts 永不进 blob（ADR-007）
-            if rule == "server_authoritative":
-                continue                     # settings：服务端是真相源，客户端整块 PUT 不动它
-            if rule == "newer_wins" and key in merged:
-                if _updated_at(value) <= _updated_at(merged[key]):
-                    continue
-            merged[key] = value
+            merged = dict(current["data"])
+            report: dict[str, list[str]] = {"unstamped": [], "stale": []}
+            for key, value in incoming.items():
+                rule = MERGE_RULES.get(key, DEFAULT_RULE)
+                if rule == "retired":
+                    continue                     # attempts 永不进 blob（ADR-007）
+                if rule == "server_authoritative":
+                    continue                     # settings：服务端是真相源，客户端整块 PUT 不动它
+                if rule == "newer_wins" and key in merged:
+                    a, b = _updated_at(value), _updated_at(merged[key])
+                    if a <= b:
+                        if a == 0.0 and b == 0.0:
+                            # **双方都没时间戳** ⇒ 没有任何排序信息可用。旧行为是"丢弃写入方"，
+                            # 实测把浏览器侧的进度**冻结了 26 天**（`daily.date` 停在 09-17、
+                            # 56 个版本里 0 个段带时间戳）且全程静默；现在按 last-write-wins 收下，
+                            # 并把这件事记进响应，让下次有人漏盖时间戳时**看得见**（ADR-028）。
+                            merged[key] = value
+                            report["unstamped"].append(key)
+                            continue
+                        report["stale"].append(key)
+                        continue
+                merged[key] = value
 
-        blob = {"server_version": int(current["server_version"]) + 1, "data": merged}
-        self._write_blob(blob, user)
-        return blob
+            blob = {"server_version": int(current["server_version"]) + 1, "data": merged}
+            if report["unstamped"] or report["stale"]:
+                blob["merge_report"] = report       # 只在真发生事时出现（常见路径的形状不变）
+            self._write_blob(blob, user)
+            return blob
 
     def put_settings(self, base_version: int, settings: dict, user: str = "owner") -> dict:
         """§3.5：客户端改设置 = **显式 PUT 特殊段**（避免两设备互踩）。"""
         if not isinstance(settings, dict):
             raise ValueError("settings 必须是 dict")
-        current = self.get_blob(user)          # ← 必须是**该用户**的 blob（否则版本比 owner 的）
-        if int(base_version) != int(current["server_version"]):
-            raise ConflictError(current)
-        merged = dict(current["data"])
-        merged["settings"] = settings
-        blob = {"server_version": int(current["server_version"]) + 1, "data": merged}
-        self._write_blob(blob, user)
-        return blob
+        with self._lock:                        # ADR-028：读-比-写同锁（同 put_blob）
+            current = self.get_blob(user)       # ← 必须是**该用户**的 blob（否则版本比 owner 的）
+            if int(base_version) != int(current["server_version"]):
+                raise ConflictError(current)
+            merged = dict(current["data"])
+            merged["settings"] = settings
+            blob = {"server_version": int(current["server_version"]) + 1, "data": merged}
+            self._write_blob(blob, user)
+            return blob
 
     # ------------------------------------------------------------ attempts（I5）
     _VERDICT_TO_CORRECT = {

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -95,6 +96,70 @@ class TestBlob(unittest.TestCase):
             latest = cm.exception.latest
             self.assertEqual(latest["server_version"], 1)
             self.assertIn("devA", latest["data"]["cards"])   # 客户端拿最新重放
+            s.close()
+
+    # ---- ADR-028：缺时间戳的处置 + 读-比-写同锁（这两条都是实测事故的回归）
+
+    def test_unstamped_sections_keep_the_incoming_write(self) -> None:
+        """两端都没有 `updated_at` ⇒ **写入方胜**（last-write-wins），并把这件事记进响应。
+
+        真实事故：客户端一个段都没盖时间戳（全仓 `web/` 里 `updated_at` 零命中），
+        服务端 `_updated_at` 双双为 0 ⇒ 旧行为"丢弃写入方" ⇒ 浏览器侧进度（卡片/打卡/每日练/成就）
+        **自 09-17 起再没进过服务器**，56 个版本、0 个时间戳，而界面一路报"已同步"。
+        """
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            s.put_blob(0, {"daily": {"date": "2026-09-17", "quizDoneIds": []}})
+            out = s.put_blob(1, {"daily": {"date": "2026-10-13", "quizDoneIds": ["q1"]}})
+            self.assertEqual(s.get_blob()["data"]["daily"]["date"], "2026-10-13")
+            self.assertEqual(s.get_blob()["data"]["daily"]["quizDoneIds"], ["q1"])
+            self.assertEqual(out["merge_report"]["unstamped"], ["daily"],
+                             "漏盖时间戳要**看得见**，不能再静默")
+            s.close()
+
+    def test_stale_section_is_still_dropped_and_reported(self) -> None:
+        """契约不变：带时间戳且更旧的一方仍然丢掉，只是**这次会报出来**。"""
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            s.put_blob(0, {"daily": {"updated_at": 200, "v": "new"}})
+            out = s.put_blob(1, {"daily": {"updated_at": 100, "v": "stale"}})
+            self.assertEqual(s.get_blob()["data"]["daily"]["v"], "new")
+            self.assertEqual(out["merge_report"]["stale"], ["daily"])
+            self.assertNotIn("merge_report", s.put_blob(
+                2, {"daily": {"updated_at": 300, "v": "newest"}}),
+                "没发生事时不多这个键（常见路径形状不变）")
+            s.close()
+
+    def test_concurrent_put_with_same_base_version_never_loses_a_write(self) -> None:
+        """两个并发 PUT（同一个 base_version）必须**恰好一个成功、一个 409**。
+
+        旧实现里"比版本 → 合并 → 递增 → 写"横跨两次加锁 ⇒ 两个都通过检查、后写的整份覆盖先写的，
+        而 CAS（409）永远不触发 —— 丢更新且完全静默。
+        """
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            barrier = threading.Barrier(2)
+            results: list[tuple[str, str]] = []
+
+            def writer(tag: str) -> None:
+                barrier.wait()                     # 把交错点固定在"两边都要开始写"的那一刻
+                try:
+                    s.put_blob(0, {"cards": {tag: {"updated_at": 1}}})
+                    results.append(("ok", tag))
+                except ConflictError:
+                    results.append(("conflict", tag))
+
+            threads = [threading.Thread(target=writer, args=(tag,)) for tag in ("devA", "devB")]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            self.assertEqual(sorted(kind for kind, _ in results), ["conflict", "ok"],
+                             "一个成功、一个拿 409（不许两个都成功）")
+            blob = s.get_blob()
+            self.assertEqual(blob["server_version"], 1, "只推进一版")
+            self.assertEqual(len(blob["data"]["cards"]), 1, "赢的那份在；输的那份带 409 回去重放")
             s.close()
 
 

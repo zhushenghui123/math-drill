@@ -90,6 +90,8 @@ norm: function (s) {
         return !!(r && r.correct === true);
       });
     },
+    /* ⚠️ 返回的是**纯文本**（题面/答案/解析都是数据）——调用方拼进 innerHTML 前**必须**自己
+       转义或过 `md()`。历史上三处调用点是裸拼（`'<span>' + answerText(q)`），已统一改成 `md(...)`。 */
     answerText: function (q) {
       if (q.type === 'choice') return '答案：' + q.answer + '。' + (q.analysis || '');
       return '答案：' + q.answer + '。' + (q.analysis || '');

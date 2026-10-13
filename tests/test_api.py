@@ -237,8 +237,10 @@ class APITestCase(ServerCase):
         qs = body.get("questions")
         self.assertIsInstance(qs, list)
         self.assertGreaterEqual(len(qs), 1, "题库非空（test_07 已灌 2 题）")
-        for f in ("id", "kid", "type", "stem", "options", "answer", "difficulty"):
+        for f in ("id", "kid", "type", "stem", "options", "answer", "difficulty", "answerType"):
             self.assertIn(f, qs[0])
+        self.assertEqual(qs[0]["answerType"], QUESTION["answer_type"],
+                         "ADR-029：题型必须下发 —— 前端靠它区分「选择题 / 填空 / 语料题自评」")
         # ADR-026：题单每题还要带「它在哪、练没练过」—— agent 靠这几个字段分堆，
         # 光有 kid 码它分不出科目（实测按题号前缀猜还猜错了）。
         for f in ("chapter", "subject", "kidTitle", "done", "wrong"):

@@ -88,7 +88,31 @@ console.log('\n=== web/js/api.js 存储桥 ===');
     ok('去抖后发 PUT /api/state', calls.length === 1 && calls[0].opt.method === 'PUT');
     const sent = JSON.parse(calls[0].opt.body);
     ok('PUT 带 base_version', sent.base_version === 0, JSON.stringify(sent.base_version));
-    ok('PUT 带 data', sent.data && sent.data.cards && sent.data.cards.a === 1);
+  ok('PUT 带 data', sent.data && sent.data.cards && sent.data.cards.a === 1);
+  }
+
+  // ③b 合并契约（ADR-028）：**时间戳由客户端盖** —— 服务端 newer-wins 全靠它；
+  //     漏盖的后果实测过：某个段首推之后永远不再更新（浏览器进度冻结 26 天）
+  {
+    const { win, calls } = makeEnv();
+    win.MDStore.save({ cards: { a: 1 }, daily: { date: '2026-10-13' }, list: [1, 2] });
+    win.__flush();
+    await new Promise(res => setImmediate(res));
+    const sent = JSON.parse(calls[0].opt.body);
+    ok('缺 updated_at 的段会被补上时间戳（部署前这里一个都没有）',
+       typeof sent.data.cards.updated_at === 'number' && typeof sent.data.daily.updated_at === 'number');
+    ok('同一份 PUT 里所有段共用同一个时间戳（避免段间乱序）',
+       sent.data.cards.updated_at === sent.data.daily.updated_at);
+    ok('数组段原样透传（不给数组塞 updated_at）',
+       Array.isArray(sent.data.list) && sent.data.list.length === 2);
+  }
+  {
+    const { win, calls } = makeEnv();
+    win.MDStore.save({ daily: { date: '2026-10-13', updated_at: 12345 } });
+    win.__flush();
+    await new Promise(res => setImmediate(res));
+    const sent = JSON.parse(calls[0].opt.body);
+    ok('调用方自带的时间戳被尊重（只补缺、不覆盖）', sent.data.daily.updated_at === 12345);
   }
 
   // ④ 409 冲突：采用服务端版本号后重放一次

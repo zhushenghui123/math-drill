@@ -89,10 +89,34 @@
     });
   }
 
+  /* 契约（contracts/blob_merge.md）：可变段按 `updated_at` newer-wins，而**时间戳由客户端负责盖**。
+     ⚠️ 这里曾经一个都不盖（全仓 `web/` 里 `updated_at` 零命中）⇒ 服务端两端都是 0 时会丢弃写入方，
+     浏览器侧的进度（卡片 / 打卡 / 每日练 / 成就 / 卡组）自 09-17 起**再没进过服务器**，
+     而状态灯一路报"已同步 vN"（每个 PUT 都 200、版本号还在涨，409 冲突检测因此永不触发）。
+     同一份 PUT 里所有段共用**一个**时间戳，避免段间乱序。 */
+  function stampSections(data) {
+    var now = Date.now();
+    var out = {};
+    Object.keys(data || {}).forEach(function (k) {
+      var v = data[k];
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        var copy = {};
+        Object.keys(v).forEach(function (kk) { copy[kk] = v[kk]; });
+        // 只在**缺**的时候补：调用方若自己带了时间戳（迁移/特殊场景），尊重它。
+        if (typeof copy.updated_at !== 'number') copy.updated_at = now;
+        out[k] = copy;
+      } else {
+        out[k] = v;
+      }
+    });
+    return out;
+  }
+
   function push(data) {
     state.pending = true;
     notify();
-    return request('PUT', '/api/state', { base_version: state.version, data: data })
+    var payload = stampSections(data);
+    return request('PUT', '/api/state', { base_version: state.version, data: payload })
       .then(function (r) {
         if (r.status === 200 && r.data && typeof r.data.server_version === 'number') {
           state.version = r.data.server_version;
@@ -106,7 +130,7 @@
           var latest = (r.data && r.data.latest) || {};
           if (typeof latest.server_version === 'number') state.version = latest.server_version;
           notify();
-          return request('PUT', '/api/state', { base_version: state.version, data: data })
+          return request('PUT', '/api/state', { base_version: state.version, data: payload })
             .then(function (r2) {
               if (r2.status === 200) {
                 state.version = r2.data.server_version;

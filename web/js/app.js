@@ -799,8 +799,12 @@
 
   /* ============ 页面渲染 ============ */
   function head(title, sub, actions) {
-    return '<div class="page-head"><div><div class="page-title">' + title + '</div>' +
-      (sub ? '<div class="page-sub">' + sub + '</div>' : '') + '</div>' +
+    // ⚠️ `title` / `sub` **必须转义**：它们会从路由参数一路进来
+    // （`#/s/<学科>/<章>` → decodeURIComponent → qbank 的 head(chapter, …)），
+    // 曾经实测 `<img src=x onerror=…>` 直接落地（反射型 DOM XSS，无需交互、未登录即触发）。
+    // 第三个参数 `actions` 是**调用方给的 HTML**（按钮），保持原样不转义。
+    return '<div class="page-head"><div><div class="page-title">' + esc(title) + '</div>' +
+      (sub ? '<div class="page-sub">' + esc(sub) + '</div>' : '') + '</div>' +
       (actions ? '<div class="page-actions">' + actions + '</div>' : '') + '</div>';
   }
 
@@ -2068,7 +2072,7 @@
     if (r) {
       slot.innerHTML = '<div class="q-feedback ' + (r.correct ? 'ok' : 'no') + '">' +
         (r.correct ? icon('check') + ' 答对了' : icon('x') + ' 答错了，我的答案：' + esc(r.answer)) + '<br>' +
-        '<span class="ans">' + AIEngine.Judge.answerText(q) + '</span></div>' +
+        '<span class="ans">' + md(AIEngine.Judge.answerText(q)) + '</span></div>' +
         '<div style="margin-top:14px"><button class="btn primary" onclick="App.bossNext()">' +
         (bossState.idx + 1 >= bossState.qids.length ? '看结果 →' : '下一题 →') + '</button></div>';
       return;
@@ -2206,7 +2210,22 @@
       var r = quizState.done[q.id];
       slot.innerHTML = '<div class="q-feedback ' + (r.correct ? 'ok' : 'no') + '">' +
         (r.correct ? icon('check') + ' 回答正确' : icon('x') + ' 回答错误，我的答案：' + esc(r.answer)) + '<br>' +
-        '<span class="ans">' + AIEngine.Judge.answerText(q) + '</span></div>';
+        '<span class="ans">' + md(AIEngine.Judge.answerText(q)) + '</span></div>';
+      return;
+    }
+    // 语料题（`answer_type = self_report`）：书上的"解答"是给人读的过程、不是可判的值
+    // （ADR-019 决策 3）⇒ **自评是一等公民通道**（JUDGE_CONTRACT I6）。
+    // ⚠️ 没有这个入口时，用户按上一版占位符提示输入真实答案只会拿到 400、且不落账 ——
+    // 而这类题占练习池的 98%（实测 2730/2779），等于"每日一练"整条路是堵的（ADR-029）。
+    if (q.answerType === 'self_report') {
+      slot.innerHTML = '<div class="fill-row" style="flex-wrap:wrap;gap:8px">' +
+        '<button class="btn" onclick="App.revealSelfAnswer(\'' + q.id + '\')">看答案 / 解析</button>' +
+        '<button class="btn primary" onclick="App.selfReport(\'' + q.id + '\',\'对\')">做对了</button>' +
+        '<button class="btn" onclick="App.selfReport(\'' + q.id + '\',\'错\')">做错了</button>' +
+        '<span class="muted" style="font-size:12px">（这题来自语料，机器判不了 —— 自己对照答案判）</span>' +
+        '</div>' +
+        '<div id="selfans-' + q.id + '" hidden style="margin-top:10px"><div class="q-feedback ok">' +
+        '<span class="ans">' + md(AIEngine.Judge.answerText(q)) + '</span></div></div>';
       return;
     }
     if (q.type === 'choice') {
@@ -2243,6 +2262,19 @@
     var v = $('#fill-' + qid).value.trim();
     if (!v) { toast('先输入答案', 'no'); return; }
     submitAnswer(q, v);
+  };
+
+  /* 自评通道（ADR-029）：语料题走这里。
+     `raw_answer` 只传 **'对' / '错'** —— 判定器认的就是这几个词（core/judge.py 的 _SELF_TRUE/_SELF_FALSE，
+     另外还认 正确/错误、true/false、1/0、yes/no）；传别的（比如真实数学答案）服务端会 400。 */
+  App.revealSelfAnswer = function (qid) {
+    var el = document.getElementById('selfans-' + qid);
+    if (el) el.hidden = false;
+  };
+  App.selfReport = function (qid, verdict) {
+    var q = QDATA.filter(function (x) { return x.id === qid; })[0];
+    if (!q) return;
+    submitAnswer(q, verdict);      // 与选择/填空同一条判定链：POST /api/judge → 落 attempts
   };
   function renderQuizResult(list) {
     var okN = Object.keys(quizState.done).filter(function (id) { return quizState.done[id].correct; }).length;
@@ -2403,7 +2435,8 @@
       if (!q) return '';
       return '<div class="mistake-item"><span class="mi-tag">错题</span> ' + srcBadge(q) + ' <span style="font-size:12px;color:var(--ink-3)">' + esc((NODE[q.kid] || {}).title || '') + ' · ' + (a.date || '') + '</span>' +
         '<div class="mt8">' + md(q.stem) + '</div>' +
-        '<div class="q-feedback no mt8"><b>我的答案：</b>' + (a.answer || '（未作答）') + '<br><b>正确答案：</b>' + md(q.answer) + '<br>' + md(q.analysis) + '</div>' +
+        // 「我的答案」是用户自己输入的自由文本 ⇒ 一样要转义（同句的 md(q.answer) 早就转了）
+        '<div class="q-feedback no mt8"><b>我的答案：</b>' + esc(a.answer || '（未作答）') + '<br><b>正确答案：</b>' + md(q.answer) + '<br>' + md(q.analysis) + '</div>' +
         '<div class="mt8">' +
         '<button class="btn small primary" onclick="location.hash=\'#/quiz/r/' + q.id + '\'">重练这题</button> ' +
         '<button class="btn small" onclick="App.similar(\'' + q.kid + '\',\'' + q.id + '\')">练同类题</button> ' +
@@ -2481,7 +2514,7 @@
       html += '<div class="fill-row"><input id="sim-fill" placeholder="输入你的答案（如 1/2、\\pi、x^2）"' + (done ? ' disabled value="' + esc(s.ans) + '"' : '') + '><button class="btn primary" onclick="App.simFill()">' + (done ? '已提交' : '提交') + '</button></div>';
     }
     if (done) {
-      html += '<div class="q-feedback ' + (s.win ? 'ok' : 'no') + ' mt8"><b>' + (s.win ? icon('check') + ' 答对了' : icon('x') + ' 这道题答错了') + '</b><br><span class="ans">' + AIEngine.Judge.answerText(q) + '</span></div>';
+      html += '<div class="q-feedback ' + (s.win ? 'ok' : 'no') + ' mt8"><b>' + (s.win ? icon('check') + ' 答对了' : icon('x') + ' 这道题答错了') + '</b><br><span class="ans">' + md(AIEngine.Judge.answerText(q)) + '</span></div>';
     }
     html += '</div>';
     $('#sim-body').innerHTML = html;

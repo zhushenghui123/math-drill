@@ -360,6 +360,10 @@ class Bridge:
             "id": row["id"], "kid": row["kid"], "type": row["type"],
             "stem": row["stem"], "options": options,
             "difficulty": row["difficulty"], "source": row["source"],
+            # ADR-029：**题型要下发** —— 没有它，前端只能"有 options 就是选择题、否则就填空"，
+            # 而语料题（answer_type='self_report'，占练习池 98%）只能自评、填什么都是 400。
+            # 注意这是"题型"不是"答案"：不破答案分层（ADR-016 决策 4）。
+            "answerType": row["answer_type"],
         }
         if with_answer:
             q["answer"] = row["answer"]
