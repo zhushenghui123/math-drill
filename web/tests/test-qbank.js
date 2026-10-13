@@ -110,6 +110,14 @@ console.log('\n=== web/js/qbank.js 题库浏览 ===');
      /DIFF_LABEL\[k\]/.test(qbankSrc) && /\[1, 2, 3, 4\]\.map/.test(qbankSrc));
   ok('难度筛选：空状态讲清"没标难度的题必然筛不出来"',
      qbankSrc.indexOf('没标难度的题必然筛不出来') >= 0);
+  // 复盘卡片（ADR-023 的 kind 取值）：别再统一印成"讲解"、也别把 reason 一律叫"错误原因"
+  ok('复盘卡片：grade/review 各有自己的标签（认不出的 kind 照原样印）',
+     qbankSrc.indexOf("n.kind === 'grade' ? '<span class=\"qb-tag\">agent 评</span>'") >= 0 &&
+     qbankSrc.indexOf("n.kind === 'review' ? '<span class=\"qb-tag\">复盘</span>'") >= 0);
+  ok('复盘卡片：reason 标"依据"（不是"错误原因"——那只对错因类成立）',
+     qbankSrc.indexOf('<b>依据</b>') >= 0 && qbankSrc.indexOf('<b>错误原因</b>') < 0);
+  ok('复盘空状态：说清"聊过就会写进来"，不再说"写权尚未开放"',
+     qbankSrc.indexOf('和 agent 聊过这道题之后') >= 0 && qbankSrc.indexOf('写权尚未开放') < 0);
   ok('难度来源标记：agent 评过的题要标出来', /difficultySource === 'agent'/.test(qbankSrc)
      && /agent 评/.test(qbankSrc));
   ok('学科中文名从知识树取（不在 qbank.js 里另立一套）',

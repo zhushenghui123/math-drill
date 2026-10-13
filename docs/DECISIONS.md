@@ -378,7 +378,7 @@ Chandra 2 的「硬件闸门未验」升级为**已判定不适配**：实测为
   5. **出处用现有 `questions.source` 单列承载**（形如 `ocr:tongji-quanjie-1 p8 习题1-1(1)`），**不新增 provenance 列**：完整 provenance（book / page / ocr / segment / verified / relations，DATA_PIPELINE §2.A）留待灌库批量期另立 ADR。
 - **代价（承认）**：
   1. **"我当时如何错的"在数据层没有来源**：`attempts` 表只有 `verdict / correct / user_ms / device`，**没有作答原文**（`modules/qbank/README.md` 写的"输入原文 ✅ 已有"是**错的**，同批订正）。⇒ 复盘的"怎么错的"只能来自 agent 与决策人的对话，从库里推不出来。将来要么给 attempts 加列（需迁移机制，见代价 5），要么由 agent 写入时把上下文一并落进 `agent_notes`。
-  2. **第二个写者的先声**：`agent_notes` 在形态上就是 ADR-002 双写者风险的第一个落点。本期**无写端点**故不激活；**一旦给 agent 开写权，必须按 ADR-015 代价 5 重开 ADR-002**。
+  2. **第二个写者的先声**：`agent_notes` 在形态上就是 ADR-002 双写者风险的第一个落点。本期**无写端点**故不激活；**一旦给 agent 开写权，必须按 ADR-015 代价 5 重开 ADR-002**。⚠️ **2026-10-08 已由 ADR-023 开放**（`modules/coach` 的 `note`；写 `agent_notes` 表、不进 blob ⇒ 未破 ADR-002 的单写者纪律）。
   3. **题面经 `/m/qbank/*` 对持服务间凭据者同样可读**（只剥答案、不剥题面）—— 与"版权数据跨机传输"同属 ADR-015 代价 6 那条威胁。本 ADR 不新开传输面，但登记在此。
   4. **qbank 从 P3 提前 ⇒ P3 原本的能力仍未做**：跨源融合去重（DATA_PIPELINE §3）、订正/重做链、**"报错"回流队列**（ADR-014 保留的第二项最小投资）都还在待办里。
   5. **`schema_version` 1 → 2，但没有迁移机制**（既存缺陷，独立复核已点过：`ensure_schema` 只在缺行时插版本号，全文无 ALTER / migrate）。新表靠 `CREATE TABLE IF NOT EXISTS` 天然兼容旧库，**所以本期只加表、不加列** —— 这是绕开，不是解决；加列那天必须先补迁移。

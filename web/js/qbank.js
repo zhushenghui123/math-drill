@@ -488,20 +488,25 @@
     }).join('') + '</div>';
 
     if (!d.notes || !d.notes.length) {
-      out += '<div class="qb-nonote">还没有 agent 复盘 —— 复盘要在与 agent 聊过之后由它写入' +
-        '（写权尚未开放，见 ADR-017）。</div>';
+      out += '<div class="qb-nonote">还没有 agent 复盘 —— <b>和 agent 聊过这道题之后</b>，它会把复盘写到这里' +
+        '（写回通道已开：ADR-023；在 DSH 里让它讲讲这道题，或做完后让它评这一次）。</div>';
       return out;
     }
     out += d.notes.map(function (n) {
-      var badge = n.kind === 'review_wrong' ? '<span class="qb-tag qb-tag-bad">错因复盘</span>'
+      // kind 的取值（ADR-023）：`grade` = 评他这一次作答 · `review` = 讲解/下一步。
+      // `review_wrong` / `review_correct` 是更早的离线灌库产物，保留原样展示；
+      // 认不出的 kind 就**照原样印出来**，别硬套一个"讲解"。
+      var badge = n.kind === 'grade' ? '<span class="qb-tag">agent 评</span>'
+        : n.kind === 'review' ? '<span class="qb-tag">复盘</span>'
+        : n.kind === 'review_wrong' ? '<span class="qb-tag qb-tag-bad">错因复盘</span>'
         : n.kind === 'review_correct' ? '<span class="qb-tag qb-tag-ok">对的思路</span>'
-        : '<span class="qb-tag">讲解</span>';
+        : '<span class="qb-tag">' + esc(n.kind || '复盘') + '</span>';
       return '<div class="qb-note">' +
         '<div class="qb-note-head">' + badge +
           '<span class="qb-note-who">' + esc(n.author === 'agent' ? 'agent' : n.author) +
           ' · ' + esc(n.src || '') + (n.day ? ' · ' + esc(n.day) : '') + '</span></div>' +
         '<div class="qb-note-body">' + shell().md(n.summary) + '</div>' +
-        (n.reason ? '<div class="qb-note-reason"><b>错误原因</b>：' + shell().md(n.reason) + '</div>' : '') +
+        (n.reason ? '<div class="qb-note-reason"><b>依据</b>：' + shell().md(n.reason) + '</div>' : '') +
         '</div>';
     }).join('');
     return out;

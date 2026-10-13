@@ -43,7 +43,7 @@ bridge 自有端点集合仍是五个（ARCHITECTURE §11.5 与 refcheck C2b 都
 | 每题一张卡片、可点进去 | `list.items[]` → `#/s/<学科>` 卡片墙 → `#/q/<题号>` | ✅ |
 | 难度系数评级 | `questions.difficulty`（1-4）→ 前端显示 ★ + 文字（数值才是真值） | ✅ |
 | 没做过 → 只展示题目 | 详情页**只有题面**（服务端不回 answer/analysis，见下） | ✅ |
-| 做对 / 做错 → agent 写的复盘 | `agent_notes`（`kind / summary / reason / author / src`） | ✅ 读取；**写入通道未开** |
+| 做对 / 做错 → agent 写的复盘 | `agent_notes`（`kind / summary / reason / author / src`） | ✅ **读写**（写回通道 = `modules/coach` 的 `note`，ADR-023；本模块只读它） |
 | 完成度 / 综合评分小组件 | `subjects[].coverage`（做过的题 ÷ 总题数）/ `.score`（做对过的题 ÷ 总题数）/ `.accuracy` | ✅ 定义写死在 `module.py` 顶部 |
 | 出自哪本书 / 哪一页 | `questions.source` 单列（如 `ocr:tongji-quanjie-1 p27 习题1-6 1(3)`） | 🟡 单列承载；结构化 provenance 待灌库 ADR |
 | "我当时怎么错的"（**作答原文**） | ❌ **没有落点** —— `attempts` 表只有 `verdict/correct/user_ms/device`，**不存输入原文**（本 README 旧版写"输入原文 ✅ 已有"是**错的**，ADR-017 代价 1 已订正） | ❌ 待定 |
@@ -55,8 +55,9 @@ bridge 自有端点集合仍是五个（ARCHITECTURE §11.5 与 refcheck C2b 都
    不要"调用方记得删"。
 2. **只读**：不建表（铁律 3）、不写表、不判定（判定一律 `core.judge`）。
 3. **时间降粒度到天**：与 `/api/attempts` 同口径（不把"你几点在做题"发出去）。
-4. **写权仍关闭**：`Store.record_note()` 目前**没有任何 HTTP 端点调它**（ADR-017 决策 2）。
-   将来给 agent 开写权，必须先按 ADR-015 代价 5 重开 ADR-002（blob 双写者）。
+4. **写权不在本模块**：复盘/评语的唯一写入口是 `modules/coach` 的 `note`（`/m/coach/note`，ADR-023），
+   qbank 自己**永不写表**（只读浏览 + 写难度）。⚠️ 这条曾经的表述是"写权仍关闭"——
+   那是 ADR-017 当时的状态，**2026-10-08 已由 ADR-023 开放**（别再照旧话判断）。
 
 ## 未做 / 已知限制
 

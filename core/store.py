@@ -418,9 +418,11 @@ class Store:
     def record_note(self, *, qid: str, kind: str, summary: str, reason: str | None = None,
                     author: str = "agent", src: str = "offline", attempt_id: int | None = None,
                     ts: float | None = None, user: str = "owner") -> int:
-        """写入一条 agent 复盘。**没有任何 HTTP 端点调它**（ADR-017 决策 2：写权仍关闭）。
+        """写入一条 agent 复盘。**唯一调用方是 `modules/coach` 的 `note` rpc**（`/m/coach/note`，ADR-023）。
 
-        当前唯一调用方是离线灌库/本地演示；将来若给 agent 开写权，必须先按
+        ⚠️ 这句曾经写的是"没有任何 HTTP 端点调它（写权仍关闭）" —— 那是 ADR-017 当时的状态，
+        **2026-10-08 已由 ADR-023 开放**（`kind ∈ {grade, review}`、按人过滤、篇幅上限、归属校验）。
+        若将来再给别的调用方开写权，必须先按
         ADR-015 代价 5 重开 ADR-002（blob 双写者），本方法是那一步的落点。
         """
         if not qid or not summary:
