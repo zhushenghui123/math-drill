@@ -157,6 +157,27 @@ console.log('\n=== web/js/api.js 存储桥 ===');
     ok('loadQuestions() 打到 /api/daily', calls[0].url === '/api/daily' && calls[0].opt.method === 'GET');
     ok('loadQuestions() 返回题目数组', Array.isArray(qs) && qs.length === 1 && qs[0].id === 'q1');
   }
+
+  // ⑥b 服务端段**缺 updated_at** ⇒ 它是"自首推后就没更新过"的陈旧副本（ADR-028 的事故现场）：
+  //     本机缓存反而更可信 —— 不许拿它把本机进度盖掉，要把本机那份推上去
+  {
+    const { win, calls } = makeEnv();
+    win.localStorage.setItem('kaoyan_math_tutor_v1',
+      JSON.stringify({ daily: { date: '2026-10-13', quizDoneIds: ['q1', 'q2'] } }));
+    win.__responses.push({ status: 200, body: { server_version: 9,
+      data: { daily: { date: '2026-09-17', quizDoneIds: [] } } } });   // 服务端那份：陈旧且无时间戳
+    win.__responses.push({ status: 200, body: { server_version: 10 } }); // push 的响应
+    const r = await win.MDStore.bootstrap();
+    ok('陈旧的服务端段没有盖掉本机进度', r.data.daily.quizDoneIds.length === 2,
+       JSON.stringify(r.data.daily));
+    win.__flush();
+    await new Promise(res => setImmediate(res));
+    const put = calls.filter(c => c.opt.method === 'PUT')[0];
+    const sent = put ? JSON.parse(put.opt.body) : {};
+    ok('把本机那份推回服务端并盖上时间戳',
+       sent.data && sent.data.daily && sent.data.daily.updated_at > 0 &&
+       sent.data.daily.quizDoneIds.length === 2);
+  }
   {
     const { win } = makeEnv();
     win.__responses.push({ status: 401, body: { error: 'unauthorized' } });

@@ -187,11 +187,31 @@
         state.version = r.data.server_version;
         var serverData = r.data.data || {};
         if (Object.keys(serverData).length > 0) {
-          writeCache(serverData);
-          state.pending = false;
+          // ADR-028 决策 4：服务端段**缺 `updated_at`** ⇒ 它自"首次推送"之后就没再更新过
+          // （那正是实测冻结 26 天的现场）⇒ 本机缓存反而更可信：保留本机那份、推上去，
+          // 而不是拿陈旧的服务端副本把本机覆盖掉。服务端段**带**时间戳时照旧以它为准。
+          var local = readCache() || {};
+          var merged = {};
+          var resurrect = false;
+          Object.keys(serverData).forEach(function (k) { merged[k] = serverData[k]; });
+          Object.keys(local).forEach(function (k) {
+            var s = serverData[k], l = local[k];
+            if (!s) { merged[k] = l; resurrect = true; return; }
+            var sTs = (s && typeof s === 'object' && typeof s.updated_at === 'number') ? s.updated_at : 0;
+            if (sTs === 0 && l && typeof l === 'object' && !Array.isArray(l)) {
+              merged[k] = l;
+              resurrect = true;
+            }
+          });
+          writeCache(merged);
           state.lastSync = Date.now();
-          notify();
-          return { source: 'server', data: serverData };
+          if (resurrect) {
+            push(merged);            // 把本机那份推上去（push 会给每个段补 updated_at）
+          } else {
+            state.pending = false;
+            notify();
+          }
+          return { source: 'server', data: merged };
         }
         var local = readCache();
         if (local) push(local);      // 服务端还空、本地有 → 首次上云
