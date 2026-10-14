@@ -3,7 +3,7 @@
 ## 一句话
 
 控制台左侧「题库」栏目的数据面：**按学科列出题目卡片**、**进详情看难度与我的复盘**。
-只读聚合 `questions` + `attempts` + `agent_notes` + `kp`；不写表、不判定。
+聚合 `questions` + `attempts` + `agent_notes` + `kp`；**不建表**、不判定（判定一律 `core.judge`）。唯一的写动作 = `set_difficulty`（ADR-018），且**只写 `agent_difficulty` 一张 append-only 表**。
 
 > 规格 = **ADR-017**（2026-09-21）。本模块原来是 `enabled=false` 的 P3 预留窗口，
 > 该 ADR 把**只读浏览子集**提前到 P1；P3 的其余部分（融合去重、订正链、报错回流）仍未做。
@@ -53,18 +53,18 @@ bridge 自有端点集合仍是五个（ARCHITECTURE §11.5 与 refcheck C2b 都
 1. **不回答案**：题目行只从 `Store.list_question_views()` / `get_question_view()` 取 ——
    这两个访问器的**列白名单里没有 answer/analysis**（ADR-017 决策 3）。要"结构上不可能泄露"，
    不要"调用方记得删"。
-2. **只读**：不建表（铁律 3）、不写表、不判定（判定一律 `core.judge`）。
+2. **只有一处写**：不建表（铁律 3）、不判定；**唯一的写动作是 `set_difficulty`**（ADR-018，只写 `agent_difficulty`）—— 别再写成「只读、不写表」，那与代码互相打脸（复核报告 缺陷-33）。
 3. **时间降粒度到天**：与 `/api/attempts` 同口径（不把"你几点在做题"发出去）。
 4. **写权不在本模块**：复盘/评语的唯一写入口是 `modules/coach` 的 `note`（`/m/coach/note`，ADR-023），
-   qbank 自己**永不写表**（只读浏览 + 写难度）。⚠️ 这条曾经的表述是"写权仍关闭"——
+   qbank 自己**只写 `agent_difficulty` 一张表**（浏览是只读的，难度是本模块唯一的写）。⚠️ 这条曾经的表述是"写权仍关闭"——
    那是 ADR-017 当时的状态，**2026-10-08 已由 ADR-023 开放**（别再照旧话判断）。
 
 ## 未做 / 已知限制
 
 - 融合去重（DATA_PIPELINE §3）、订正/重做链、**报错按钮回流**（ADR-014 的第二项最小投资）——都还没做。
-- `agent_notes` 的**写入**目前只有离线灌库/演示：插一条
+- `agent_notes` 的写入通道**已经开了**（`/m/coach/note`，ADR-023）：离线灌库/演示只是另一条路。插一条
   `Store.record_note(qid=…, kind=…, summary=…, reason=…, src='offline')`。
-- 存量库的 `schema_version` 会由 `ensure_schema` 从 1 **前推**到 2（加表幂等）；
+- 存量库的 `schema_version` 由 `ensure_schema` 一路前推到当前版本（现为 **8**；迁移必须幂等，见 ADR-031 与 `core/store.py` 顶部）；
   **加列那天必须先补真正的步进迁移**（ADR-017 代价 5）。
 
 ## 验收

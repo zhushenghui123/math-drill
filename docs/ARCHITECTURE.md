@@ -589,7 +589,7 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │       ├── cordis.patch.yml       #   bundle 补丁：只 `insert` 一行（不放凭据值，只有路径/环境变量名）
 │       ├── src/index.js           #   cordis 插件：name / inject(['tools']) / Config / apply（注册工具 + `/math` 命令）
 │       ├── src/credential.js      #   服务间凭据读取（0600 校验；**永不打印**）
-│       ├── src/math-drill-api.js  #   HTTP 客户端（读四个 + **写两个**：setDifficulty / writeNote，白名单可枚举）
+│       ├── src/math-drill-api.js  #   HTTP 客户端（读五个 + **写三个**：setDifficulty / writeNote / writePlan，白名单可枚举）
 │       ├── src/summarize.js       #   纯函数核（无 harness 依赖 ⇒ 仓库内可直接测）
 │       ├── src/tools.js           #   `defineTool` 接线层
 │       ├── tools/link-dsh-deps.mjs #  把 `@deepseek-ai/*` 链到本机 DSH（`link:` 装的插件必须自带可解析依赖）

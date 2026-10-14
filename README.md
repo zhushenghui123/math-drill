@@ -153,7 +153,7 @@ modules/<name>/
   仓库历史经过全量扫描（无任何真凭据），见 [`docs/OPEN_SOURCE.md`](docs/OPEN_SOURCE.md)
 - **语料不入仓**：教材/真题 OCR 产物与数据库一律 gitignore，对外只放**生成器**与**格式契约**
 - **多用户隔离**：每人一套作答/笔记/标记 + 每人一把 agent 凭据；身份来自边缘鉴权注入的请求头
-- **写面白名单**：agent 只有两个写工具，且都由测试盯着不许扩张
+- **写面白名单**：agent 只有**三个**写工具（`set_difficulty` / `write_review` / `write_plan`），由 `dsh/math-drill-plugin/tests/plugin.test.mjs` 的 `WRITE_METHOD_NAMES` 断言盯着不许扩张；写**落点**共四个（含 `/api/judge` 由判定器独占），见 `docs/ARCHITECTURE.md` §1 的「写面」表
 
 ## ❓ FAQ
 
