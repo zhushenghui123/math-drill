@@ -59,7 +59,9 @@ for DB in "$BACKUP_DIR"/math-drill-*.db; do
     S=$(basename "$DB" .db); S=${S#math-drill-}
     case " $(echo $KEEP_STAMPS) " in
         *" $S "*) ;;                      # 在保留集里
-        *) rm -f "$DB" ;;
+        # 连它的 SQLite 边车文件一起清（`-wal`/`-shm` 不匹配上面的 glob，
+        # 不删就会在备份目录里越积越多 —— 与"孤儿 blob"同一类残渣）
+        *) rm -f "$DB" "$DB-wal" "$DB-shm" ;;
     esac
 done
 for BLOB in "$BACKUP_DIR"/blob-*.json; do
