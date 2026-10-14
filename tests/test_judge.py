@@ -84,6 +84,14 @@ class TestTypeBoundary(unittest.TestCase):
         self.assertEqual(r["verdict"], "self_reported")
         self.assertIsNone(r["correct"])
 
+    def test_15b_symbolic_accepts_a_self_report_value(self) -> None:
+        """symbolic 判不了，但**自评取值要认** —— 否则用户点它就拿到 `correct=None`，
+        而落账侧曾因此抛异常把连接掐断（复核报告 缺陷-10）。"""
+        yes = judge("对", answer_type="symbolic", canonical="x^2")
+        self.assertEqual((yes["verdict"], yes["correct"]), ("self_reported", True))
+        no = judge("错", answer_type="symbolic", canonical="x^2")
+        self.assertEqual((no["verdict"], no["correct"]), ("self_reported", False))
+
     def test_16_unknown_qid(self) -> None:
         def lookup(qid):
             raise JudgeError("unknown_qid", f"题库没有 {qid}")

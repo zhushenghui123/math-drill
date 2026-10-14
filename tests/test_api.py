@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import sqlite3
 import sys
 import threading
 import unittest
@@ -317,6 +318,41 @@ class APITestCase(ServerCase):
         _, body, _ = _req(self.url("/api/daily"), cookie=self.cookie)
         self.assertEqual([q["id"] for q in body["questions"]], [second["id"]],
                          "离开练习池的那道被跳过（不编造、不报错）")
+
+    def test_10g_unexpected_errors_become_5xx_not_disconnects(self) -> None:
+        """ADR-030：路由里没接住的异常必须变成**明确状态码**，不许掐断连接。
+
+        实测事故：库被另一个连接锁住时 `POST /api/judge` 静默等 5 秒后连接被关，
+        客户端只看到网络错误（重试还会叠加重复记账）——"看起来像网络问题、实际是服务端异常"。
+        """
+        original = self.bridge.judge_request
+        try:
+            self.bridge.judge_request = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+            status, body, _ = _req(self.url("/api/judge"), method="POST",
+                                   body={"qid": QUESTION["id"], "raw_answer": "-3"}, cookie=self.cookie)
+            self.assertEqual((status, body.get("error")), (500, "internal"),
+                             "未预期异常 → 500，且正文只有错误码（不回显 payload）")
+
+            self.bridge.judge_request = lambda *a, **k: (_ for _ in ()).throw(
+                sqlite3.OperationalError("database is locked"))
+            status2, body2, _ = _req(self.url("/api/judge"), method="POST",
+                                     body={"qid": QUESTION["id"], "raw_answer": "-3"}, cookie=self.cookie)
+            self.assertEqual((status2, body2.get("error")), (503, "locked"), "库忙 → 503（可重试）")
+        finally:
+            self.bridge.judge_request = original
+
+    def test_10h_symbolic_question_answers_through_http(self) -> None:
+        """symbolic 题走真 HTTP：自评取值 → 200 且落账；仍不许断连（缺陷-10）。"""
+        sym = dict(QUESTION, id="sym.1", answer_type="symbolic", answer="x^2")
+        self.store.load_questions([sym])
+        status, body, _ = _req(self.url("/api/judge"), method="POST",
+                               body={"qid": "sym.1", "raw_answer": "对"}, cookie=self.cookie)
+        self.assertEqual(status, 200, body)
+        self.assertEqual((body["verdict"], body["correct"]), ("self_reported", True))
+        self.assertEqual(len(self.store.list_attempts(qid="sym.1")), 1, "作答要落账")
+
+        _, state, _ = _req(self.url("/api/state"), cookie=self.cookie)
+        self.assertNotIn("attempts", state.get("data", {}), "attempts 仍不进 blob（ADR-007 未破）")
 
     def test_10d_daily_difficulty_uses_effective_value(self) -> None:
         """口径一致：题单的 `difficulty` = **生效值**（agent 判定优先），与题库页同源。

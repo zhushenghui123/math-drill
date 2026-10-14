@@ -15,9 +15,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -33,10 +35,12 @@ __all__ = ["ConflictError", "Store", "SCHEMA_VERSION"]
 #: 6 = 加 `agent_creds` 表（**每人一把 agent 凭据**：服务间请求按凭据解出是"谁"）。
 #: 7 = 加 `question_reports` 表（**报错回流队列**：做题时一键报坏题，ADR-022）。
 #: 8 = 加 `daily_plan` 表（**agent 排的当天题单**：写入即替换，ADR-027）。
-#: **注意迁移现状**：本文件的 schema 变更至今
-#: **全是"加表"**，靠 `CREATE TABLE IF NOT EXISTS` 每次启动幂等地补上；**没有**真正的
-#: 步进迁移（加列/改类型没有机制）。故 `ensure_schema` 允许把已记录的版本号**前推**
-#: （见其 docstring）；哪天要加列，必须先补步进迁移，不许再靠这一手。
+#: **迁移现状（2026-10-14 更正，原话是"没有真正的步进迁移"，已过时）**：
+#: v5/v6/v7 起 `_MIGRATIONS` **就是**步进迁移的落点（含 `ALTER TABLE … ADD COLUMN`）。
+#: 两条纪律（缺陷-08 的教训）：
+#: ① 迁移语句**必须幂等**——`_SCHEMA` 永远是最新形状，会在老库上把新列直接建出来，
+#:    于是 `ALTER … ADD COLUMN` 会撞"duplicate column"⇒ 用 `_apply_migration()` 先查 `PRAGMA table_info`；
+#: ② 加列那天要**同批**改 `_SCHEMA` + `_MIGRATIONS[N]` + `SCHEMA_VERSION`，并用历史形状的夹具库验证（见 tests/test_store.py）。
 SCHEMA_VERSION = 8
 
 #: **步进迁移**：加列/改类型只能写在这里（`CREATE TABLE IF NOT EXISTS` 只能加表）。
@@ -204,6 +208,27 @@ CREATE TABLE IF NOT EXISTS daily_plan (
 """
 
 
+
+_ADD_COLUMN_RE = re.compile(r"^\s*ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(\w+)", re.IGNORECASE)
+
+
+def _apply_migration(conn: sqlite3.Connection, stmt: str) -> None:
+    """幂等执行一条迁移语句（ADR-031）。
+
+    `ALTER TABLE x ADD COLUMN c …` 在列**已存在**时跳过：`_SCHEMA` 永远是最新形状
+    （`CREATE TABLE IF NOT EXISTS` 会把新列**直接建出来**），而 `_MIGRATIONS[N]` 的 ALTER
+    假设"表一定是老形状" ⇒ 两条源在**半新库**（表已新、版本号还老）上打架，
+    实测直接 `duplicate column name: user_id` —— **老库/恢复的备份直接起不来**。
+    其它语句（`CREATE TABLE/INDEX IF NOT EXISTS`）本来就幂等，原样执行。
+    """
+    m = _ADD_COLUMN_RE.match(stmt)
+    if m:
+        table, column = m.group(1), m.group(2)
+        cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if column in cols:
+            return                      # 已经是新形状 ⇒ 跳过（迁移必须幂等）
+    conn.execute(stmt)
+
 class ConflictError(Exception):
     """版本不匹配（§3.5）：携带服务端最新 blob，供客户端重放。"""
 
@@ -244,6 +269,25 @@ class Store:
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.ensure_schema()
 
+    # ------------------------------------------------------------ 写事务（ADR-030）
+
+    @contextlib.contextmanager
+    def _write_tx(self):
+        """**写事务**：多语句写要么整体成功、要么整体回滚。
+
+        为什么必须有这层：`self.conn` 是全进程唯一连接、`isolation_level=""`（语句前自动 BEGIN）⇒
+        一条语句失败后**事务还开着**，半成品会被**后来某个无关的 commit 一起发布**
+        （实测事故：某用户的凭据被全部吊销、新凭据却没入库 —— 肇事操作早已结束，
+        现场与操作分离，极难排查）。`sqlite3` 不会替你回滚：异常时 `in_transaction` 仍为 True。
+        """
+        try:
+            yield self.conn
+        except BaseException:
+            self.conn.rollback()
+            raise
+        else:
+            self.conn.commit()
+
     # ------------------------------------------------------------ 建表
     def ensure_schema(self) -> int:
         """建表 + `schema_version`（本文件的独占职责；模块不得建表）。
@@ -253,7 +297,7 @@ class Store:
         把结构补齐了。**这不是通用迁移机制**——加列/改类型那天必须补步进迁移，
         否则版本号会变成一句假话（ADR-017 代价 5）。
         """
-        with self._lock:
+        with self._lock, self._write_tx():
             self.conn.executescript(_SCHEMA)
             cur = self.conn.execute("SELECT value FROM meta WHERE key='schema_version'")
             row = cur.fetchone()
@@ -265,10 +309,9 @@ class Store:
                 if have < SCHEMA_VERSION:
                     for ver in range(have + 1, SCHEMA_VERSION + 1):
                         for stmt in _MIGRATIONS.get(ver, []):
-                            self.conn.execute(stmt)
+                            _apply_migration(self.conn, stmt)
                     self.conn.execute("UPDATE meta SET value = ? WHERE key='schema_version'",
                                       (str(SCHEMA_VERSION),))
-            self.conn.commit()
             return self.schema_version
 
     @property
@@ -390,20 +433,19 @@ class Store:
         if verdict not in allowed:
             raise ValueError(f"未知 verdict: {verdict!r}")
         if verdict == Verdict.SELF_REPORTED.value:
+            # **允许 `correct=None`**（"延缓自评"）：symbolic 这类题 MVP 判不了，落 NULL 表示
+            # "待自评"，而不是抛异常把整条作答链掐断（复核报告 缺陷-10：调用点不在 try 内 ⇒ 断连）。
             reported = result.get("correct")
-            if reported is None:
-                raise ValueError("self_reported 必须带用户自评 correct（True/False）")
-            correct = 1 if reported else 0
+            correct = None if reported is None else (1 if reported else 0)
         else:
             correct = self._VERDICT_TO_CORRECT[verdict]
 
-        with self._lock:
+        with self._lock, self._write_tx():
             cur = self.conn.execute(
                 "INSERT INTO attempts(ts, qid, kid, verdict, correct, user_ms, device, user_id) "
                 "VALUES(?,?,?,?,?,?,?,?)",
                 (time.time(), qid, kid, verdict, correct, user_ms, device, user or "owner"),
             )
-            self.conn.commit()
             return int(cur.lastrowid)
 
     def list_attempts(self, *, qid: str | None = None, user: str | None = None) -> list[dict]:
@@ -448,14 +490,13 @@ class Store:
         """
         if not qid or not summary:
             raise ValueError("agent_notes 至少要 qid 与 summary")
-        with self._lock:
+        with self._lock, self._write_tx():
             cur = self.conn.execute(
                 "INSERT INTO agent_notes(qid, attempt_id, kind, summary, reason, author, src, ts, user_id) "
                 "VALUES(?,?,?,?,?,?,?,?,?)",
                 (qid, attempt_id, kind, summary, reason, author, src,
                  time.time() if ts is None else ts, user or "owner"),
             )
-            self.conn.commit()
             return int(cur.lastrowid)
 
     def list_notes(self, *, qid: str | None = None, user: str | None = None) -> list[dict]:
@@ -489,13 +530,12 @@ class Store:
     def record_report(self, *, qid: str, kind: str, note: str | None = None,
                       user: str = "owner") -> int:
         """把一条"这题有问题"的记录入队（ADR-022）。**旁表**，不动 `questions`（ADR-019 同纪律）。"""
-        with self._lock:
+        with self._lock, self._write_tx():
             cur = self.conn.execute(
                 "INSERT INTO question_reports(qid, user_id, kind, note, status, created_at)"
                 " VALUES(?,?,?,?,'open',?)",
                 (qid, user or "owner", kind, note, time.time()),
             )
-            self.conn.commit()
             return int(cur.lastrowid)
 
     def list_reports(self, *, status: str = "open", limit: int = 200) -> list[dict]:
@@ -514,14 +554,13 @@ class Store:
         重登即轮换：同一 user 已有的未吊销凭据会被置 `revoked_at`（append-only 表的常规用法）。
         """
         h = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-        with self._lock:
+        with self._lock, self._write_tx():
             self.conn.execute("UPDATE agent_creds SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL",
                               (time.time(), user))
             self.conn.execute(
                 "INSERT INTO agent_creds(user_id, cred_hash, label, created_at) VALUES(?,?,?,?)",
                 (user, h, label, time.time()),
             )
-            self.conn.commit()
 
     def user_of_agent_cred(self, raw: str) -> str | None:
         """凭据原文 → 用户 id（查不到或已吊销 ⇒ None）。
@@ -551,13 +590,12 @@ class Store:
             raise ValueError(f"difficulty 必须是 1-4 的整数，收到 {difficulty!r}")
         if not qid:
             raise ValueError("qid 不能为空")
-        with self._lock:
+        with self._lock, self._write_tx():
             cur = self.conn.execute(
                 "INSERT INTO agent_difficulty(qid, difficulty, reason, author, src, ts) "
                 "VALUES(?,?,?,?,?,?)",
                 (qid, d, reason, author, src, time.time() if ts is None else ts),
             )
-            self.conn.commit()
             return int(cur.lastrowid)
 
     def latest_difficulties(self) -> dict[str, dict]:
@@ -576,7 +614,7 @@ class Store:
     def load_questions(self, rows: list[dict]) -> int:
         """灌库（T6 的 `scripts/db_init.py` 调用）——幂等 upsert。"""
         n = 0
-        with self._lock:
+        with self._lock, self._write_tx():
             for r in rows:
                 self.conn.execute(
                     "INSERT INTO questions(id, bundle_version, kid, type, answer_type, stem, options,"
@@ -590,7 +628,6 @@ class Store:
                      r.get("analysis"), r.get("difficulty"), r.get("gen_params"), r.get("source")),
                 )
                 n += 1
-            self.conn.commit()
             return n
 
     def get_question(self, qid: str) -> tuple[str, str] | None:
@@ -609,7 +646,7 @@ class Store:
     def record_provenance(self, rows: list[dict]) -> int:
         """写入语料题出处（旁表，幂等 upsert）。`questions` 表**不加列**（ADR-019 决策 1）。"""
         n = 0
-        with self._lock:
+        with self._lock, self._write_tx():
             for r in rows:
                 self.conn.execute(
                     "INSERT INTO question_provenance(qid, bank, book_title, page_idx, bbox, blocks,"
@@ -625,7 +662,6 @@ class Store:
                      r["segment_schema"], r.get("whitelist_version"), time.time()),
                 )
                 n += 1
-            self.conn.commit()
             return n
 
     def list_provenance(self, *, qid: str | None = None) -> list[dict]:
@@ -676,7 +712,7 @@ class Store:
         **它认不出题单已经换了**（这正是本表要防的那类两处真值）。
         """
         payload = json.dumps(items or [], ensure_ascii=False)
-        with self._lock:
+        with self._lock, self._write_tx():
             prev = self.conn.execute(
                 "SELECT revision FROM daily_plan WHERE user_id=? AND day=?", (user, day)).fetchone()
             revision = int(prev["revision"]) + 1 if prev else 1
@@ -686,7 +722,6 @@ class Store:
                 " revision=excluded.revision, rationale=excluded.rationale, src=excluded.src,"
                 " ts=excluded.ts, items=excluded.items",
                 (user, day, revision, rationale, src, time.time(), payload))
-            self.conn.commit()
         return {"revision": revision, "cleared": not items, "count": len(items or [])}
 
     def get_daily_plan(self, *, day: str, user: str = "owner") -> dict | None:
@@ -735,7 +770,7 @@ class Store:
 
     def load_kp(self, rows: list[dict]) -> int:
         n = 0
-        with self._lock:
+        with self._lock, self._write_tx():
             for r in rows:
                 self.conn.execute(
                     "INSERT INTO kp(id, title, chapter, subject, exam, related) VALUES(?,?,?,?,?,?) "
@@ -745,7 +780,6 @@ class Store:
                      r.get("exam"), r.get("related")),
                 )
                 n += 1
-            self.conn.commit()
             return n
 
     def list_kp(self) -> list[dict]:

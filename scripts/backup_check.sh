@@ -37,13 +37,24 @@ if check != "ok":
     sys.exit(1)
 ' "$DB" "$TARGET"
 
-# 轮转：按时间倒序，保留最近 $KEEP 份，其余删除
-INDEX=0
-for OLD in $(ls -1t "$BACKUP_DIR"/math-drill-*.db 2>/dev/null || true); do
-    INDEX=$((INDEX + 1))
-    if [ "$INDEX" -gt "$KEEP" ]; then
-        rm -f "$OLD"
-    fi
+# 用户**进度面**也要备（`blob*.json`：卡片 / 打卡 / 每日练 / 成就 / 设置 / 自定义题）——
+# 它们和库在同一个数据目录里，却是**最不可再生**的那部分；旧脚本只备 `.db`，
+# 等于把用户的学习史排除在备份面之外（复核报告 缺陷-06）。同一 STAMP ⇒ 与库同一时刻。
+for SRC in "$DATA_DIR"/blob*.json; do
+    [ -f "$SRC" ] || continue
+    BASE=$(basename "$SRC" .json)
+    cp -p "$SRC" "$BACKUP_DIR/$BASE-$STAMP.json"
 done
 
-echo "backup_check: ok → $TARGET（保留最近 $KEEP 份）"
+# 轮转：按时间倒序，保留最近 $KEEP 份；**库与 blob 各按自己的文件名模式轮**（互不牵连）
+for PATTERN in "$BACKUP_DIR/math-drill-*.db" "$BACKUP_DIR/blob-*.json"; do
+    INDEX=0
+    for OLD in $(ls -1t $PATTERN 2>/dev/null || true); do
+        INDEX=$((INDEX + 1))
+        if [ "$INDEX" -gt "$KEEP" ]; then
+            rm -f "$OLD"
+        fi
+    done
+done
+
+echo "backup_check: ok → $TARGET（含 blob*.json；各保留最近 $KEEP 份）"

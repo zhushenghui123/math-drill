@@ -235,12 +235,18 @@ def judge(raw_answer: str, *, answer_type, canonical: str, q_type: str | None = 
                     "detail": {"reason": "self-report", "accepted_forms": []}}
         raise JudgeError(ErrorCode.MALFORMED_REQUEST, f"自评取值无法识别: {raw_answer!r}")
 
-    # symbolic：MVP 强制走自评（§2 表 / §7）
+    # symbolic：MVP 不支持自动判分 —— **但有自评取值时按自评落账**（与 self_report 同一条通道）。
+    # ⚠️ 旧行为是无条件返回 `correct=None`，而 `record_attempt` 见到 self_reported+None 会抛
+    # ValueError、调用点又不在 try 内 ⇒ 用户点到这类题时**连接被直接掐断**（复核报告 缺陷-10 实测）。
     if atype is AnswerType.SYMBOLIC:
+        s = norm(raw_answer)
+        if s in _SELF_TRUE or s in _SELF_FALSE:
+            return {**base, "verdict": Verdict.SELF_REPORTED.value, "correct": s in _SELF_TRUE,
+                    "detail": {"reason": "self-report", "accepted_forms": []}}
         return {**base, "verdict": Verdict.SELF_REPORTED.value, "correct": None,
                 "detail": {"reason": "symbolic-deferred",
                            "accepted_forms": [],
-                           "note": "本题考查符号表达式，MVP 不支持自动判分，请对照标准答案自评"}}
+                           "note": "本题考查符号表达式，MVP 不支持自动判分，请对照标准答案自评（传 对/错）"}}
 
     # interval / set：枚举里有、MVP 未实现 → fail-closed
     if atype in DEFERRED:

@@ -29,9 +29,11 @@ import hmac
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 import tomllib
+import traceback
 from datetime import date
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -503,6 +505,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- 公共
     def _send(self, status: int, body: dict, *, extra_headers: list[tuple[str, str]] | None = None):
+        self._responded = True          # 兜底层据此避免"发第二遍响应"（ADR-030）
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -519,6 +522,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _send_file(self, path: Path):
+        self._responded = True
         ctype = {
             ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
             ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8",
@@ -538,7 +542,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             return json.loads(self.rfile.read(n).decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
-            return {}
+            # **不许静默当空对象**（旧行为会把"客户端发错格式"变成"服务端说缺参数"，两边都糊涂）。
+            # 抬成 ValueError ⇒ 模块路由与 `_safe_dispatch` 都映射 400。
+            raise ValueError("请求体不是合法 JSON") from None
 
     # ---- 引导端点（唯一不过 token 门）
     def _handle_setup(self, query: dict) -> None:
@@ -679,13 +685,46 @@ class Handler(BaseHTTPRequestHandler):
         self._send_file(fp)
 
     def do_GET(self) -> None:
-        self._dispatch("GET")
+        self._safe_dispatch("GET")
 
     def do_POST(self) -> None:
-        self._dispatch("POST")
+        self._safe_dispatch("POST")
 
     def do_PUT(self) -> None:
-        self._dispatch("PUT")
+        self._safe_dispatch("PUT")
+
+    def _safe_dispatch(self, method: str) -> None:
+        """**统一异常兜底**（ADR-030）：路由里任何没被接住的异常，都不许变成"连接被掐掉"。
+
+        为什么必须有：`socketserver` 的兜底行为是**直接关连接**，客户端只看到网络错误
+        （实测：库被另一个连接锁住时，`POST /api/judge` 等了 5 秒后被掐断 ——
+        用户视角是"网络问题"，实际是服务端 `sqlite3.OperationalError: database is locked`，
+        而且 attempts 不落账、重试还会叠加重复记账）。
+        ⇒ 这里把三类收成明确状态码：库忙 **503**、入参/契约 **400**、其它未预期 **500**（都留日志）。
+        ⚠️ 回给客户端的正文**只有错误码**，绝不带 payload / 凭据 / SQL。
+        """
+        try:
+            self._dispatch(method)
+        except sqlite3.OperationalError as exc:
+            self.log_error("db_busy %s %s: %s", method, urlparse(self.path).path, exc)
+            self._send_if_not_sent(HTTPStatus.SERVICE_UNAVAILABLE,
+                                   {"error": "locked", "message": "数据库忙（写锁未释放）—— 稍后重试"})
+        except ValueError as exc:
+            # 模块路由已经自己接 ValueError → 400；这条兜住**端点侧**的同类（例如请求体不是 JSON）
+            self._send_if_not_sent(HTTPStatus.BAD_REQUEST,
+                                   {"error": ErrorCode.MALFORMED_REQUEST.value, "message": str(exc)})
+        except Exception:                       # noqa: BLE001 —— 兜底就是它的职责
+            # ⚠️ 用 `traceback` 自己打：`BaseHTTPRequestHandler.log_error(fmt, *args)` **不收 kwargs**
+            #（曾经写成 `exc_info=True` ⇒ 兜底自己抛 TypeError，连接照样被掐断 —— 兜底必须比被兜的东西更结实）。
+            self.log_error("unhandled %s %s", method, urlparse(self.path).path)
+            traceback.print_exc()
+            self._send_if_not_sent(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal"})
+
+    def _send_if_not_sent(self, status: int, body: dict) -> None:
+        """已经回过响应就别再发第二遍（HTTP 一次响应，重复 `_send` 会污染连接）。"""
+        if getattr(self, "_responded", False):
+            return
+        self._send(status, body)
 
 
 def make_server(cfg: Config, bridge: Bridge) -> ThreadingHTTPServer:

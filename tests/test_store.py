@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 import threading
 import time
@@ -163,7 +164,116 @@ class TestBlob(unittest.TestCase):
             s.close()
 
 
+LEGACY_V1_DDL = """
+CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE attempts(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, qid TEXT NOT NULL,
+                      kid TEXT, verdict TEXT NOT NULL, correct INTEGER, user_ms INTEGER, device TEXT);
+CREATE TABLE agent_notes(id INTEGER PRIMARY KEY AUTOINCREMENT, qid TEXT NOT NULL, attempt_id INTEGER,
+                         kind TEXT NOT NULL, summary TEXT NOT NULL, reason TEXT, author TEXT NOT NULL,
+                         src TEXT NOT NULL, ts REAL NOT NULL);
+"""
+
+
+class TestMigrations(unittest.TestCase):
+    """ADR-031：迁移必须**幂等** —— 老库 / 半新库 / 恢复来的备份都要能起来（复核报告 缺陷-08）。"""
+
+    def _cols(self, s, table: str) -> set:
+        return {r["name"] for r in s.conn.execute(f"PRAGMA table_info({table})")}
+
+    def test_half_new_db_opens(self) -> None:
+        """**实测的崩法**：表已由新 `_SCHEMA` 建出（含 user_id），meta 却记着老版本号 ⇒
+        迁移里的 `ALTER TABLE … ADD COLUMN user_id` 撞 duplicate column ⇒ 启动即崩。"""
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            s.conn.execute("UPDATE meta SET value='1' WHERE key='schema_version'")
+            s.conn.commit()
+            s.close()
+            s2 = Store(d)                      # ← 旧代码在这一行 CRASH
+            self.addCleanup(s2.close)
+            self.assertEqual(s2.schema_version, SCHEMA_VERSION)
+            self.assertIn("user_id", self._cols(s2, "attempts"))
+
+    def test_true_v1_db_gets_columns_and_tables(self) -> None:
+        """真·老形状（没有 user_id 的 attempts/agent_notes）⇒ 迁移要把列与后续表都补出来。"""
+        with TemporaryDirectory() as d:
+            conn = sqlite3.connect(Path(d) / "math-drill.db")
+            conn.executescript(LEGACY_V1_DDL)
+            conn.execute("INSERT INTO meta(key, value) VALUES('schema_version','1')")
+            conn.commit()
+            conn.close()
+            s = Store(d)
+            self.addCleanup(s.close)
+            self.assertEqual(s.schema_version, SCHEMA_VERSION)
+            self.assertIn("user_id", self._cols(s, "attempts"))
+            self.assertIn("user_id", self._cols(s, "agent_notes"))
+            for t in ("agent_creds", "question_reports", "daily_plan", "question_provenance"):
+                self.assertTrue(self._cols(s, t), f"{t} 表要建出来（迁移一路补到当前版本）")
+
+    def test_migration_statement_is_reentrant(self) -> None:
+        """同一条 ALTER 再跑一遍不许炸（迁移可以重入 —— 这正是幂等的可执行定义）。"""
+        from core.store import _MIGRATIONS, _apply_migration
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            for stmt in _MIGRATIONS[5]:
+                _apply_migration(s.conn, stmt)
+            s.conn.commit()
+            self.assertIn("user_id", self._cols(s, "attempts"))
+
+
+class TestWriteTransaction(unittest.TestCase):
+    """ADR-030：多语句写要么整体成功、要么整体回滚（复核报告 缺陷-04 的回归）。"""
+
+    def test_failed_multi_statement_write_rolls_back(self) -> None:
+        """实测过的现场：`set_agent_cred` 先吊销旧凭据、再插新凭据；
+        第二步撞 UNIQUE 失败后**第一步没回滚** ⇒ 半成品被后来某个无关的 commit 一起发布
+        ⇒ 该用户凭据被全部吊销、新凭据却没入库（从此 401），而肇事操作早已结束。
+        """
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            s.set_agent_cred(user="u", raw="R1")
+            self.assertEqual(s.user_of_agent_cred("R1"), "u")
+
+            with self.assertRaises(sqlite3.IntegrityError):
+                s.set_agent_cred(user="u", raw="R1")     # 同一个 raw 再登记 ⇒ 第二步必然失败
+
+            self.assertEqual(s.user_of_agent_cred("R1"), "u", "旧凭据不许被吊销在半路上")
+            self.assertFalse(s.conn.in_transaction, "失败后不许留下开着的事务")
+            # 之后一次无关的写不应把半成品带出去
+            s.record_attempt(qid="q1", kid="c1n1",
+                             result={"verdict": "server_true", "correct": True})
+            self.assertEqual(s.user_of_agent_cred("R1"), "u")
+            s.close()
+
+    def test_bulk_load_failure_leaves_no_half_rows(self) -> None:
+        """灌库同理：一条坏行不许把前面的行留在库里（否则"半个题库"静默登场）。"""
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            good = {"id": "q.good", "kid": "c1n1", "type": "blank", "answer_type": "rational",
+                    "stem": "题面", "answer": "1", "analysis": None, "difficulty": 1,
+                    "source": "t"}
+            bad = {"id": "q.bad", "kid": "c1n1", "type": "blank"}      # 缺 answer_type ⇒ 取值时就炸
+            with self.assertRaises((KeyError, sqlite3.IntegrityError)):
+                s.load_questions([good, bad])
+            self.assertEqual(s.list_questions(), [], "整体回滚：good 也不许留在库里")
+            self.assertFalse(s.conn.in_transaction)
+            s.close()
+
+
 class TestAttempts(unittest.TestCase):
+    def test_self_reported_without_verdict_correct_lands_as_null(self) -> None:
+        """`correct=None`（"待自评"）**要能落账**，不是抛异常 ——
+        旧行为抛 ValueError 而调用点不在 try 内 ⇒ 用户点 symbolic 题时连接被掐断（缺陷-10）。"""
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            rid = s.record_attempt(qid="q-sym", kid="c1n1",
+                                   result={"verdict": "self_reported", "correct": None})
+            self.assertIsInstance(rid, int)
+            row = s.list_attempts(qid="q-sym")[0]
+            self.assertEqual(row["verdict"], "self_reported")
+            self.assertIsNone(row["correct"], "待自评 = NULL，不是 0（不能算错）")
+            s.close()
+
     def _result(self, verdict: str, correct=None) -> dict:
         return {"verdict": verdict, "correct": correct, "canonical": "1", "answer_type": "rational",
                 "detail": {"reason": "test", "accepted_forms": []}}
@@ -187,14 +297,22 @@ class TestAttempts(unittest.TestCase):
                              ["server_true", "server_false", "undecidable"])
             s.close()
 
-    def test_self_report_needs_user_verdict(self) -> None:
+    def test_self_report_records_the_user_verdict(self) -> None:
+        """自评带用户判定 ⇒ 落 1/0。
+
+        ⚠️ 这里原先是 `assertRaises(ValueError)`（"self_reported 必须带 correct"）——
+        2026-10-14 按复核报告 缺陷-10 放开：**`correct=None` = "待自评"**（symbolic 这类 MVP 判不了的题），
+        落 NULL 而不是抛异常（旧行为会把整条作答链掐断）。新契约见 ADR-030。
+        """
         with TemporaryDirectory() as d:
             s = Store(d)
-            with self.assertRaises(ValueError):
-                s.record_attempt(qid="q1", kid=None, result={"verdict": "self_reported"})
-            s.record_attempt(qid="q1", kid=None,
-                             result=self._result("self_reported", True))
-            self.assertEqual(s.list_attempts()[0]["correct"], 1)
+            s.record_attempt(qid="q1", kid=None, result=self._result("self_reported", True))
+            self.assertEqual([r for r in s.list_attempts() if r["qid"] == "q1"][0]["correct"], 1)
+            s.record_attempt(qid="q2", kid=None, result=self._result("self_reported", False))
+            self.assertEqual([r for r in s.list_attempts() if r["qid"] == "q2"][0]["correct"], 0)
+            s.record_attempt(qid="q3", kid=None, result={"verdict": "self_reported"})
+            row = [r for r in s.list_attempts() if r["qid"] == "q3"][0]
+            self.assertIsNone(row["correct"], "缺自评 = 待自评（NULL），不是 0")
             s.close()
 
     def test_server_side_timestamp_and_durability(self) -> None:

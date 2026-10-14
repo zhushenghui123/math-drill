@@ -11,5 +11,12 @@
 	compress
 	delaycompress
 	copytruncate
-	su math-drill math-drill
 }
+
+# ⚠️ **不要加 `su math-drill`**（2026-10-14 删除，缺陷-09 的连带）：
+# `/var/log` 是 `drwxr-xr-x root:syslog` —— math-drill **没有目录写权限**，
+# 而轮转要在那里**创建** `.1` ⇒ `su` 式轮转必然失败（实测：
+# `error creating output file /var/log/math-drill.log.1: Permission denied`，
+# 而 logrotate 的失败会让**同一轮里它后面的日志也不轮转**）。
+# `copytruncate` 不需要 `su`：root 把内容拷到 `.1`、再原地 truncate 原文件
+# ⇒ 原文件**属主与权限不变**（仍是 math-drill:math-drill 0640），服务那边无感。

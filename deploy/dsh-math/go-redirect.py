@@ -17,7 +17,9 @@ curl 的 cookie jar **不会**把那个 cookie 落盘（实测：链末 200，�
 纪律：**不打访问日志**（Location 头里带 token）。
 """
 
+import gzip
 import re
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOG_PATH = "/root/dsh-math.log"
@@ -48,17 +50,40 @@ PAGE = """<!doctype html>
 
 
 def latest_token() -> str:
-    """读日志里最后一条 `token=…`。读不到就返回空串（调用方回 503）。"""
-    last = ""
+    """读日志里最后一条 `token=…`。读不到就返回空串（调用方回 503）。
+
+    ⚠️ **轮转容忍**（2026-10-14，缺陷-09 的连带）：这个日志现在每天被 `copytruncate` 轮走一次，
+    而轮转后**当前文件里就没有 token 行了**（它在 `.1` 里）⇒ 只读当前文件会让"一键入口"在轮转后
+    503，一直等到下次 dsh-math 重启写下新 token 行。所以：当前文件读不到就按"新 → 旧"翻轮转件。
+    """
+    for path in _candidate_logs():
+        text = _read_text(path)
+        if not text:
+            continue
+        found = TOKEN_RE.findall(text)
+        if found:
+            return found[-1]          # 取该文件里最后一条（与旧行为同口径）
+    return ""
+
+
+def _candidate_logs() -> list[Path]:
+    """当前日志 → 轮转件（`.1` 未压缩优先，其余 `.N.gz`）。顺序即"新 → 旧"。"""
+    base = Path(LOG_PATH)
+    out = [base, Path(str(base) + ".1")]
+    out.extend(Path(f"{base}.{n}.gz") for n in range(1, 8))
+    return out
+
+
+def _read_text(path: Path) -> str:
     try:
-        with open(LOG_PATH, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                found = TOKEN_RE.findall(line)
-                if found:
-                    last = found[-1]
+        if path.suffix == ".gz":
+            with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+        if path.exists():
+            return path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
-    return last
+    return ""
 
 
 class Handler(BaseHTTPRequestHandler):
