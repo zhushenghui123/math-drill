@@ -478,7 +478,7 @@ math-drill/
 | 项 | 定案 |
 |---|---|
 | §2 双真相源 | 已加 SUPERSEDED 横幅（见 §2 顶部） |
-| 模块自测位置互斥 | 定案：**`modules/<name>/tests/`**（同目录法）；registry 扫描时跳过 tests/ 与 docs/；`tests/` 顶层只放跨块契约测试 |
+| 模块自测位置 | 定案（**2026-10-14 更正，采纳复核报告选项 A**）：**模块测试放顶层 `tests/test_<模块>_module.py`**。原定案「`modules/<name>/tests/`（同目录法）」**从未被执行** —— 实测 10 个 `modules/*/tests/*.py` 全是 **0 用例的空壳**（已删），真测试全部在顶层（`test_qbank_module.py` / `test_coach_module.py` / `test_feedback_module.py` / `test_daily_plan.py` / `test_picker.py` …）⇒ 纪律按**实况**改写；registry 仍跳过 `tests/` 与 `docs/`（防将来有人再建，是**防御**不是死代码） |
 | events 执法挂点 | 定案：`contracts/events.py`（枚举）为唯一真值 + `events.md` 仅人话注解；事件改名走 `test_dep_rules.py` 红灯（拼错=导入点不存在=红） |
 | 日期 | 统一纠正为 2026-09-17（v2/v2.1/v2.2） |
 | 解释器矩阵 | **目标**：服务器 3.12.3（部署面）；**开发**：3.12.13 / 3.14.7（CI 面）。骨架要求所有测试在两栏解释器下双绿（质检官已在 3.12.13 首证，我方补 3.14.7 存量真值 = 30 断言） |
@@ -575,6 +575,7 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │                                  #     · rate_practiceable.py（④.b 可练性判定 ⇒ verify=agent_rated，ADR-020）· import_candidates.py（灌库：questions + question_provenance 旁表）
 ├── deploy/                        # math-drill.service / caddy.block / backup.timer + backup.service（timer 必须配对 oneshot）/ logrotate.d/math-drill（**必须 copytruncate**，见 §12.1 注①）
 │   ├── authelia/                  # ★ 边缘鉴权（ADR-021）：服务器文件布局 / docker run 命令 / 开户改密 / 回滚（README 只有模板，密钥与用户文件永不入仓）
+│   ├── tmpfiles.d/                # 日志与状态文件的权限位（§13.3⑤ 的脱敏配套）：math-drill.conf
 │   └── dsh-math/                  # ★ 服务器上的「数学 DSH」实例：README（形态表 · 已知缺口更正 · 复验命令）+ dsh-math.service + setup.sh（幂等脚本）
 ├── docs/                          # ARCHITECTURE / JUDGE_CONTRACT / BOUNDARY / DATA_PIPELINE / OPEN_SOURCE
 │                                  #   / MODULE_TEMPLATE / IMPLEMENTATION_BRIEF / DECISIONS
@@ -798,13 +799,17 @@ tau_days = 10                     # 回应复核 M/D5：τ 的落点在此，非
 
 > 触发：四轮复核下来抓到的问题**没有一条是设计错**，全部是「改了 A 没回扫 B」——v2.6 两次、v2.7 两次、v2.8 两次，v2.9 这次是账本本身的数目自相矛盾。这类核对不该靠人眼，它是机械活。
 
-### 14.1 三类检查（缺一即不算完成）
+### 14.1 五类检查（缺一即不算完成）
+
+> ⚠️ **本表标题与行数（v2.9 立项时写「三类」）已于 2026-10-14 更正为五类**：C2b（端点集合，v2.28 前加）与 C4（部署件入树，v2.36 加）是后来加的，加检查时**没回写本表** —— 这正是本节要防的「改了 A 没回扫 B」发生在护栏自己身上（复核报告 缺陷-30）。
 
 | 类 | 检查内容 | 抓什么 | 已知命中 |
 |---|---|---|---|
 | **C1 树 ↔ 契约双向映射** | **路径 token 的语法（v2.10 定死）**：反引号包裹 **且** 满足其一 —— (a) 以已知顶层域开头（`core/ bridge/ modules/ generators/ contracts/ config/ web/ tests/ scripts/ deploy/ docs/ data/ references/ patches/`，见 §11.9 纪律 1）(b) 仓库根文件（`README.md` / `LICENSE` / `ATTRIBUTION` / `THIRD_PARTY_NOTICES.md` / `.gitignore`）。每命中一条 ⇒ 必须在 §11.9 树里出现；反向：树里每个条目至少被引用一次 | 悬空引用 / 树外文件 | v2.6 `config/server.toml`；v2.8 `patches/`、`tests/test_registry.py` |
-| **C2 同值多定义** | **单源清单**（`bind_host` / `port` / `data_dir` / token 路径 / `cookie_name` / `cookie_ttl_days` / 限速参数 / 表名 / `schema_version` / 上游 pin sha / **`tau_days`** / `/api/*` 端点集合 = **12 组**）的**合法定义域只有 3 处**：① §13.1 的表 ② §11.9 树的注释 ③ `config/server.toml` / `server.example.toml` 样本。域外出现 → 红；域内两处**数值不一致** → 红；toml 样本行必须带可正则标记 `# 单源：<key>`（把"优先级声明"变成能 grep 到的短语）。⚠️ **机械校验覆盖面（v2.28 如实标注）**：`scripts/refcheck.py` 的 `SINGLE_SOURCE_KEYS` 覆盖 **7 组**（`bind_host` / `port` / `data_dir` / `cookie_name` / `cookie_ttl_days` / 限速参数 / `tau_days`）；**另 5 组目前无机械校验**（**token 路径** / 表名 / `schema_version` / 上游 pin sha / **`/api/*` 端点集合**）—— **这 5 组全靠人工与 ADR 纪律**，其中端点集合另受 §14 的"两类检查"清单约束 | 双真源 | v2.6 `data_dir`；v2.8 端口；**v2.28 清单补 `tau_days`（11 → 12 组）并如实标注 5 组无校验**（原表声明与实现不符：`tau_days` 在 `SINGLE_SOURCE_KEYS` 里却不在本表） |
+| **C2 同值多定义** | **单源清单**（`bind_host` / `port` / `data_dir` / token 路径 / `cookie_name` / `cookie_ttl_days` / 限速参数 / 表名 / `schema_version` / 上游 pin sha / **`tau_days`** / `/api/*` 端点集合 = **12 组**）的**合法定义域只有 3 处**：① §13.1 的表 ② §11.9 树的注释 ③ `config/server.toml` / `server.example.toml` 样本。域外出现 → 红；域内两处**数值不一致** → 红；toml 样本行必须带可正则标记 `# 单源：<key>`（把"优先级声明"变成能 grep 到的短语）。⚠️ **机械校验覆盖面（v2.28 如实标注）**：`scripts/refcheck.py` 的 `SINGLE_SOURCE_KEYS` 覆盖 **7 组**（`bind_host` / `port` / `data_dir` / `cookie_name` / `cookie_ttl_days` / 限速参数 / `tau_days`）；**另 3 组目前无机械校验**（**token 路径** / 表名 / `schema_version`）—— 这 3 组全靠人工与 ADR 纪律。⚠️ 原写「另 5 组」里，**上游 pin sha 由 C3 查**（本表 C3 行④）、**`/api/*` 端点集合由 C2b 查**（`ENDPOINT_SET_EXPECTED`）—— 那两条不是「无校验」，是「校验在别的类里」（复核报告 缺陷-30） | 双真源 | v2.6 `data_dir`；v2.8 端口；**v2.28 清单补 `tau_days`（11 → 12 组）并如实标注 5 组无校验**（原表声明与实现不符：`tau_days` 在 `SINGLE_SOURCE_KEYS` 里却不在本表） |
 | **C3 文档自陈数字** | **声明式清单（v2.10 定死真值来源）**：① 「共 N 行」→ `wc -l docs/*.md` 合计 ② 「N 条清单 / N 项」→ 同批次 ADR 编号项计数（`DECISIONS.md` 对应小节）③ 测试基线 `511` → 在 fork 里实跑 `node web/tests/run-all.js` ④ 上游 pin sha → 在 fork 里 `git rev-parse HEAD` ⑤ 验收项数（§12.4 的 ①..⑫/⑪b）→ 逐条计数。任一不符 → 红 | 账本漂移 | v2.8「6 清单 vs 13 清单」；行数自陈 1724 vs 1744 |
+| **C2b 端点集合与计数短语** | `ENDPOINT_SET_EXPECTED`（`/api/attempts` `/api/daily` `/api/judge` `/api/kp` `/api/state` 五个）与文档里「恰好五个」类**计数短语**必须一致；绿的输出必须自报这一类（漏报 == 该类「不存在」） | 端点集合漂移（加/删端点却漏改活载体） | v2.28 加；⚠️ v2.29 实测**漏抓**一处陈旧计数（§11.9 的「挂载 /m/* 与三个 /api/*」），因为计数短语正则只认「恰好」那一路 —— 见复核报告 缺陷-30 |
+| **C4 部署件入树** | `deploy/` 下的**顶层条目**必须在 §11.9 树里被点名（内部文件由 C1 的反向检查兜） | 磁盘上新增了部署件、树里没写（C1 的两个方向都扫不到） | v2.36 加；⚠️ 判据目前是**子串匹配**（复核报告 缺陷-30④：`deploy/tmpfiles.d/` 靠变更行里的宿主路径 `/etc/tmpfiles.d/math-drill.conf` 蒙混过关） |
 
 **豁免表（C1 必须内置）**：§2、§10.B、§9 变更记录、ADR 背景段里的历史旧名（`qa` 表名、`server/config.py`、`web/pages`、`core/server.py`、`config/modules.yaml`）；**规划期路径 `linalg-drill/**`**（`IMPLEMENTATION_BRIEF` §0.6/§1 用它指代"现行位置"，T0 迁移后即不存在——v2.10 加入，否则首跑当天报红）；以及**宿主态路径白名单**——`/etc/math-drill/**`、`/opt/math-drill`、`/var/lib/math-drill`、`/var/log/math-drill.log`、`/var/backups/math-drill/`、`/root/obsidian-livesync/Caddyfile`（这些本就不在仓库树里，不豁免首跑会被几十条假红淹没，第二次就没人跑了）。
 

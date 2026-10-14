@@ -580,7 +580,7 @@ def main(argv: list[str] | None = None) -> int:
         for p in problems:
             print("  -", p)
         return 1
-    print("✅ refcheck 全绿：C1 树↔契约 · C2 单源值 · C3 自陈数字 · C4 部署件入树")
+    print("✅ refcheck 全绿：C1 树↔契约 · C2 单源值 · C2b 端点集合 · C3 自陈数字 · C4 部署件入树")
     return 0
 
 

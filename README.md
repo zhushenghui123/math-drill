@@ -79,9 +79,9 @@ python3 scripts/db_init.py --repo "$PWD" --data-dir "$PWD/data" --load-bundle "$
 
 ```bash
 python3 scripts/refcheck.py                      # 文档自洽（C1–C4）
-python3 -m unittest discover -s tests            # 后端 155 项
-node web/tests/run-all.js                        # 前端 578 项
-cd dsh/math-drill-plugin && node --test tests/*.test.mjs   # 插件 23 项
+python3 -m unittest discover -s tests            # 后端 231 项
+node web/tests/run-all.js                        # 前端 613 项
+cd dsh/math-drill-plugin && node --test tests/*.test.mjs   # 插件 30 项
 ```
 
 ## 🧠 判分与选题
@@ -103,8 +103,12 @@ cd dsh/math-drill-plugin && node --test tests/*.test.mjs   # 插件 23 项
 | `math_drill_progress` | 进度、目标考试与剩余天数、今日完成度、打卡 |
 | `math_drill_today` | 今天该练什么（题数/考点分布/难度分布/题型/题号，**不回题面**） |
 | `math_drill_review` | 最近对错与正确率、最该复习的考点（kid→人话）、最近错题 |
+| `math_drill_pick` | 按学科/章/难度/学过与否**筛题**（只给候选；落账在 `write_plan`） |
 | `math_drill_set_difficulty` | 把 agent 判定的难度写回题库（`reason` 会显示在题目详情） |
 | `math_drill_write_review` | 把 agent 的评语写回控制台（`kind=grade|review`） |
+| `math_drill_write_plan` | 排**当天**题单（`/api/daily` 以它为准；`items: []` = 清空） |
+
+（**4 读 3 写，共 7 个**；以 `dsh/math-drill-plugin/src/tools.js` 的 `defineTool` 登记为准，条数可能随版本变。）
 
 两条红线写在代码里：**答案不进上下文**（进模型前剥掉 `answer/analysis`）、
 **写面白名单**（`WRITE_METHOD_NAMES` 由测试盯着，不许长大）。
