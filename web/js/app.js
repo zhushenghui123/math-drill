@@ -1216,7 +1216,7 @@
       var ok = await runAgentTurn(sess, text, area);
       if (ok) return;
     }
-    idleRespond(sess, text, area);
+    await idleRespond(sess, text, area);
   };
 
   /* ----- Agent 回合：模型带着工具自主作答 ----- */
@@ -1317,8 +1317,9 @@
       area.scrollTop = area.scrollHeight;
     }
   }
-  function idleRespond(sess, text, area) {
-    var r = AIEngine.builtinRespond(sess, text);
+  async function idleRespond(sess, text, area) {
+    // 内置引擎的判定是异步的（要走服务端）—— 见 engine.js 的注释（复核报告 缺陷-17）
+    var r = await AIEngine.builtinRespond(sess, text);
     sess.history.push({ role: 'assistant', content: r.text });
     if (r.attempt) {
       var q = QDATA.filter(function (x) { return x.id === r.attempt.qid; })[0];

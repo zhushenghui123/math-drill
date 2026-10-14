@@ -18,4 +18,4 @@ setup_max_failures = 3       # /setup：窗口内允许的失败次数（只计�
 setup_window_seconds = 3600
 
 [picker]
-tau_days = 10
+tau_days = 10   # ⚠️ 预留：core/picker.py 当前未使用（死参数，缺陷-23）

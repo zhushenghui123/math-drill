@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import sys
 import threading
@@ -172,6 +173,45 @@ CREATE TABLE agent_notes(id INTEGER PRIMARY KEY AUTOINCREMENT, qid TEXT NOT NULL
                          kind TEXT NOT NULL, summary TEXT NOT NULL, reason TEXT, author TEXT NOT NULL,
                          src TEXT NOT NULL, ts REAL NOT NULL);
 """
+
+
+class TestBlobTmpAndOrdering(unittest.TestCase):
+    """两条「小但会咬人」的回归：临时名唯一（缺陷-14）· 难度取最新按 ts（缺陷-26）。"""
+
+    def test_blob_tmp_name_is_unique_per_write(self) -> None:
+        """`_write_blob` 的临时名必须唯一 —— 两个写者共用 `blob.json.tmp` 时，
+        先 `os.replace` 的把文件移走、后一个就抛 `FileNotFoundError`（写丢 + 断连，缺陷-14）。"""
+        import core.store as cs
+        seen: list[str] = []
+        real_replace = os.replace
+
+        def spy(src, dst):                       # noqa: ANN001
+            seen.append(str(src))
+            return real_replace(src, dst)
+
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            cs.os.replace = spy
+            try:
+                s.put_blob(0, {"daily": {"updated_at": 1}})
+                s.put_blob(1, {"daily": {"updated_at": 2}})
+            finally:
+                cs.os.replace = real_replace
+
+        self.assertEqual(len(seen), 2)
+        self.assertNotEqual(seen[0], seen[1], "两次写的临时名不许相同（这是本条的判据）")
+        self.assertIn(str(os.getpid()), seen[0], "名字里要带 pid —— 跨进程也不能撞")
+
+    def test_latest_difficulty_follows_ts_not_id(self) -> None:
+        """「最新一条难度」按 **ts** 排（id 只做同刻兜底）—— 回填历史数据（ts 与 id 不同序）也要取对。"""
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            s.record_difficulty(qid="q1", difficulty=2, ts=200.0)   # ts 较新、id 较小
+            s.record_difficulty(qid="q1", difficulty=4, ts=100.0)   # ts 较旧、id 较大
+            self.assertEqual(s.latest_difficulties()["q1"]["difficulty"], 2,
+                             "按 id 排会取到 4（错）—— 这条就是缺陷-26 的回归")
 
 
 class TestMigrations(unittest.TestCase):

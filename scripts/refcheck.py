@@ -76,7 +76,9 @@ HISTORICAL_SECTION_MARKERS = ("## 2.", "### 10.B", "## 9. 变更记录", "### 11
 # C2 单源清单（key 名 → 允许出现的文件）
 SINGLE_SOURCE_KEYS = (
     "bind_host", "port", "data_dir", "cookie_name", "cookie_ttl_days",
-    "api_per_minute", "setup_max_failures", "setup_window_seconds", "tau_days",
+    "api_per_minute", "setup_max_failures", "setup_window_seconds",
+    # ⚠️ `tau_days` 已移出（复核报告 缺陷-23）：它是**死参数** —— `core/picker.py` 的签名有它、
+    # 函数体一次都没用。挂在单源清单里会给它"有人在用"的假象；接上之后再放回来。
 )
 SINGLE_SOURCE_FILES = ("docs/ARCHITECTURE.md", "config/server.toml", "config/server.example.toml")
 ASSIGN_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^#\n]+?)\s*$")

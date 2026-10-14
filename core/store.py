@@ -23,6 +23,7 @@ import re
 import sqlite3
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from contracts.answer_types import Verdict
@@ -353,7 +354,10 @@ class Store:
         """原子替换 + fsync（断电不产生半个文件）。**按用户落到各自的文件**。"""
         path = self._blob_path_of(user)
         with self._lock:
-            tmp = path.with_suffix(".json.tmp")
+            # ⚠️ 临时名**必须唯一**（复核报告 缺陷-14）：两个写者（服务 + 运维脚本 / 两个实例）
+            # 用同一个 `blob.json.tmp` 时，先 `os.replace` 的那个会把文件移走，
+            # 后一个就抛 `FileNotFoundError` ⇒ 写丢 + 连接被掐断。带 pid + 随机后缀即可。
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(blob, f, ensure_ascii=False, sort_keys=True)
                 f.flush()
@@ -618,12 +622,16 @@ class Store:
             return int(cur.lastrowid)
 
     def latest_difficulties(self) -> dict[str, dict]:
-        """qid → **最新一条** agent 难度（一次取全，题量级小；读取面按 id 递增覆盖）。"""
+        """qid → **最新一条** agent 难度。
+
+        ⚠️ 「最新」按 **`ts`** 排、`id` 只在 ts 相同时兜底（复核报告 缺陷-26：原实现只按 `id`，
+        一旦回填历史数据（ts 与 id 不同序）就会取到"错的最后一条"）。
+        """
         out: dict[str, dict] = {}
         with self._lock:
             rows = self.conn.execute(
                 "SELECT id, qid, difficulty, reason, author, src, ts "
-                "FROM agent_difficulty ORDER BY id"
+                "FROM agent_difficulty ORDER BY ts, id"     # 后写覆盖前者 ⇒ 最后一条 = 最新
             ).fetchall()
         for r in rows:
             out[r["qid"]] = dict(r)

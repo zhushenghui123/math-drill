@@ -158,14 +158,17 @@ norm: function (s) {
     var n = nodes[sess.kid];
     return { text: buildExplain(n), opts: null };
   }
-  function builtinRespond(sess, text) {
+  /* ⚠️ **async**：判定必须等服务端（`Judge.check` 返回 Promise）。
+     旧写法 `var ok = Judge.check(...)` 把 Promise 当布尔用 ⇒ **恒为真** ⇒ 答错也显示「答对啦」，
+     而且 `attempt.correct` 永远是 true（复核报告 缺陷-17）。 */
+  async function builtinRespond(sess, text) {
     var n = nodes[sess.kid];
     var msg = String(text || '').trim();
     // ---------- 验收进行中 ----------
     if (sess.stage === 'quiz' && sess.acceptQueue.length) {
       var qid = sess.acceptQueue[sess.acceptIndex];
       var q = QDATA.filter(function (x) { return x.id === qid; })[0];
-      var ok = Judge.check(q, msg);
+      var ok = await Judge.check(q, msg);
       if (ok) sess.acceptCorrect++;
       var feedback = ok
         ? '答对啦！解析：' + q.analysis
@@ -189,7 +192,7 @@ norm: function (s) {
     if (sess.practiceQ) {
       var pq = sess.practiceQ;
       sess.practiceQ = null;
-      var pok = Judge.check(pq, msg);
+      var pok = await Judge.check(pq, msg);
       return pok
         ? { text: '挺好，答对了！思路对的话注意总结题型。解析：' + pq.analysis, opts: null, attempt: { qid: pq.id, answer: msg, correct: true } }
         : { text: '错了没关系，看看解析：' + Judge.answerText(pq) + '\n\n错题已进错题本，回头在"错题本"里重练。', opts: null, attempt: { qid: pq.id, answer: msg, correct: false } };

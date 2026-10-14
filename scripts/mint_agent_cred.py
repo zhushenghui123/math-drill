@@ -57,7 +57,9 @@ def main(argv: list[str] | None = None) -> int:
         out.write_text(raw + "\n", encoding="utf-8")
         print(f"✅ 已为 {args.user} 下发凭据 → {out}（600，值未回显）")
     else:
-        print(f"✅ 已为 {args.user} 登记凭据（sha256 前缀 {raw[:8]}…，值未回显）")
+        # ⚠️ 不打印任何原文片段（复核报告 缺陷-27：旧版打 `raw[:8]` 且自称"值未回显" —— 自相矛盾，
+        # 8 个字符对 32 字节随机串是可枚举的削弱）。要核对就比 sha256 前缀。
+        print(f"✅ 已为 {args.user} 登记凭据（sha256={h[:12]}…，原文未回显、未落盘）")
     return 0
 
 
