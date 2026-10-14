@@ -209,7 +209,15 @@ CREATE TABLE IF NOT EXISTS daily_plan (
 
 
 
-_ADD_COLUMN_RE = re.compile(r"^\s*ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(\w+)", re.IGNORECASE)
+#: ⚠️ 形态覆盖要**宽于**它要防的风险（复核报告 缺陷-08 的缝）：
+#: `ADD COLUMN` 与 `ADD`（省词）、带引号的表名/列名都要命中 ——
+#: 否则将来有人换个拼法，`ALTER` 就会在半新库上抛 `duplicate column name`，
+#: 而**那是同一个启动崩溃**。`RENAME/DROP COLUMN` 不在覆盖内：它们本身就不幂等，
+#: 真要写必须自己保证（本助手只覆盖"加列"这类最常见的迁移）。
+_ADD_COLUMN_RE = re.compile(
+    r"""^\s*ALTER\s+TABLE\s+["'`]?(\w+)["'`]?\s+ADD\s+(?:COLUMN\s+)?["'`]?(\w+)""",
+    re.IGNORECASE,
+)
 
 
 def _apply_migration(conn: sqlite3.Connection, stmt: str) -> None:
@@ -262,7 +270,11 @@ class Store:
         self.blob_path = self.data_dir / blob_name
         # HTTP 是每请求一线程（ThreadingHTTPServer），故连接跨线程共享 + 自己加锁串行化
         self._lock = threading.RLock()
-        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        # `timeout` 是**忙等预算**（sqlite3 的 busy_timeout）：显式写出来 ——
+        # 它此前是 stdlib 的隐式默认值（5.0s），全仓 `grep timeout` 找不到，
+        # C2（单源清单）也就看不见它（复核报告 §4 的建议：显式 + 有据可依）。
+        # 5 秒之后抛 `OperationalError: database is locked` ⇒ 由 `_safe_dispatch` 映射成 **503**（可重试）。
+        self.conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
@@ -463,14 +475,21 @@ class Store:
             return [dict(r) for r in self.conn.execute(sql, tuple(args)).fetchall()]
 
     def list_attempt_stats(self, *, user: str | None = None) -> list[dict]:
-        """按题聚合的只读视图：`[{qid, n, correct, first_ts, last_ts}, …]`。
+        """按题聚合的只读视图：`[{qid, n, correct, wrong, pending, first_ts, last_ts}, …]`。
 
         为什么在 SQL 里聚合：题库视图要回答"这题做了没有 / 对几次错几次"，
         而 `list_attempts()` 会把**全部**行搬进内存——题量上去后这是 O(全部历史)。
+
+        ⚠️ **`correct` 有三种取值**：`1` 对 · `0` 错 · `NULL` **待自评**（判不了的类型，ADR-030）。
+        所以"错几次"必须**显式数 `correct = 0`**，不能用 `n - correct` ——
+        后者会把 NULL 归进"错"（复核报告 缺陷-10 的缝：同一道题 qbank 列表说"做错"、详情说"待自评"）。
         """
         with self._lock:
             rows = self.conn.execute(
-                "SELECT qid, COUNT(*) AS n, SUM(CASE WHEN correct = 1 THEN 1 ELSE 0 END) AS correct,"
+                "SELECT qid, COUNT(*) AS n,"
+                " SUM(CASE WHEN correct = 1 THEN 1 ELSE 0 END) AS correct,"
+                " SUM(CASE WHEN correct = 0 THEN 1 ELSE 0 END) AS wrong,"
+                " SUM(CASE WHEN correct IS NULL THEN 1 ELSE 0 END) AS pending,"
                 " MIN(ts) AS first_ts, MAX(ts) AS last_ts FROM attempts"
                 + (" WHERE user_id = ?" if user else "") + " GROUP BY qid",
                 ((user,) if user else ()),

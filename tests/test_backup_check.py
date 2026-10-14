@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -48,21 +49,37 @@ class BackupCoverageCase(unittest.TestCase):
             sample = next(Path(backup_dir) / f for f in blobs if "alice" not in f)
             self.assertEqual(json.loads(sample.read_text())["data"]["daily"]["date"], "2026-10-14")
 
-    def test_rotation_covers_blob_too(self) -> None:
-        """轮转不能只轮库：把 KEEP 设成 2，跑三次 ⇒ 三个模式的留存数各自 ≤ 2。"""
+    def test_rotation_keeps_pairs_together(self) -> None:
+        """轮转要**按 STAMP 成对**保留（复核报告 缺陷-06 的旁支 / 假绿面 M9）。
+
+        ⚠️ 旧用例在同一秒里连跑三次脚本 —— 只产生一个 STAMP ⇒ 目录里只有 1 个 `.db` 和 1 个 blob
+        ⇒ `assertLessEqual(len(...), 2)` 是**空泛断言**（1 ≤ 2 永真），**从来没有执行过轮转**。
+        正确做法：**预置**几组不同 STAMP 的配对，再跑脚本，断言"库与 blob 的保留集合一致"。
+        """
         with TemporaryDirectory() as data_dir, TemporaryDirectory() as backup_dir:
             store = Store(data_dir)
             store.put_blob(0, {"daily": {"updated_at": 1}}, user="owner")
             store.close()
+            # 预置三组旧备份（.db + blob 成对），STAMP 各不相同且旧于今天
+            for stamp in ("20260101-000001", "20260102-000002", "20260103-000003"):
+                (Path(backup_dir) / f"math-drill-{stamp}.db").write_bytes(b"")
+                (Path(backup_dir) / f"blob-{stamp}.json").write_text("{}", encoding="utf-8")
+
             env = dict(os.environ, MATH_DRILL_DATA_DIR=data_dir,
                        MATH_DRILL_BACKUP_DIR=backup_dir, MATH_DRILL_BACKUP_KEEP="2")
-            for _ in range(3):
-                proc = subprocess.run(["/bin/sh", str(SCRIPT)], env=env,
-                                      capture_output=True, text=True)
-                self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            proc = subprocess.run(["/bin/sh", str(SCRIPT)], env=env,
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
             files = sorted(p.name for p in Path(backup_dir).iterdir())
-            self.assertLessEqual(len([f for f in files if f.endswith(".db")]), 2, files)
-            self.assertLessEqual(len([f for f in files if f.startswith("blob-")]), 2, files)
+            db_stamps = {f[len("math-drill-"):-len(".db")] for f in files
+                         if f.startswith("math-drill-") and f.endswith(".db")}
+            # STAMP 自带一个连字符（`YYYYmmdd-HHMMSS`），用模式提而不是按 `-` 切
+            blob_stamps = {m.group(1) for f in files if f.startswith("blob-")
+                           for m in [re.search(r"(\d{8}-\d{6})", f)] if m}
+            self.assertLessEqual(len(db_stamps), 2, files)
+            self.assertEqual(blob_stamps, db_stamps,
+                             f"库与 blob 的保留集合必须成对（实测被拆散过）：{files}")
 
 
 if __name__ == "__main__":

@@ -220,6 +220,26 @@ class TestMigrations(unittest.TestCase):
             s.conn.commit()
             self.assertIn("user_id", self._cols(s, "attempts"))
 
+    def test_add_column_spellings_are_all_idempotent(self) -> None:
+        """`ADD COLUMN` 的**各种拼法**都要幂等：省 `COLUMN`、带引号也要（复核报告 缺陷-08 的缝）。
+
+        旧正则要求 `ADD COLUMN` 字面量 ⇒ 换成省词的写法就漏检，一条 `ALTER` 会在半新库上抛
+        `duplicate column name` —— 与缺陷-08 是**同一个启动崩溃**，只是换了个拼法。
+        """
+        from core.store import _apply_migration
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            for stmt in (
+                "ALTER TABLE attempts ADD COLUMN user_id TEXT NOT NULL DEFAULT 'owner'",
+                "ALTER TABLE attempts ADD user_id TEXT NOT NULL DEFAULT 'owner'",
+                'ALTER TABLE "attempts" ADD COLUMN "user_id" TEXT',
+                "ALTER TABLE attempts ADD COLUMN user_id TEXT",
+            ):
+                _apply_migration(s.conn, stmt)     # 列已在 ⇒ 每一步都必须静默跳过
+            s.conn.commit()
+            self.assertIn("user_id", self._cols(s, "attempts"))
+
 
 class TestWriteTransaction(unittest.TestCase):
     """ADR-030：多语句写要么整体成功、要么整体回滚（复核报告 缺陷-04 的回归）。"""

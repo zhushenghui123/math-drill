@@ -2213,11 +2213,13 @@
         '<span class="ans">' + md(AIEngine.Judge.answerText(q)) + '</span></div>';
       return;
     }
-    // 语料题（`answer_type = self_report`）：书上的"解答"是给人读的过程、不是可判的值
-    // （ADR-019 决策 3）⇒ **自评是一等公民通道**（JUDGE_CONTRACT I6）。
-    // ⚠️ 没有这个入口时，用户按上一版占位符提示输入真实答案只会拿到 400、且不落账 ——
-    // 而这类题占练习池的 98%（实测 2730/2779），等于"每日一练"整条路是堵的（ADR-029）。
-    if (q.answerType === 'self_report') {
+    // 语料题（`self_report`）与**机器判不了的类型**（`symbolic` / `interval` / `set`）都走自评：
+    // 书上的"解答"是给人读的过程、不是可判的值（ADR-019 决策 3 / JUDGE_CONTRACT I6），
+    // 而 symbolic/interval/set 在 MVP 里没有自动判定（`contracts/answer_types.py` 的 DEFERRED）。
+    // ⚠️ 少了这条：用户输入真实答案会拿到 `correct=null`，而客户端 `check()` 把 null 当 false
+    // ⇒ 本地记成"做错"（与服务端那处统计缝同源 —— 复核报告 缺陷-10 的缝）。
+    var SELF_ASSESSED = { self_report: 1, symbolic: 1, interval: 1, set: 1 };
+    if (SELF_ASSESSED[q.answerType]) {
       slot.innerHTML = '<div class="fill-row" style="flex-wrap:wrap;gap:8px">' +
         '<button class="btn" onclick="App.revealSelfAnswer(\'' + q.id + '\')">看答案 / 解析</button>' +
         '<button class="btn primary" onclick="App.selfReport(\'' + q.id + '\',\'对\')">做对了</button>' +

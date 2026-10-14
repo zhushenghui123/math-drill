@@ -22,13 +22,14 @@ import unittest
 import urllib.error
 import urllib.request
 from datetime import date
+from http import HTTPStatus
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from bridge.api import (Bridge, agent_value, load_config, make_server,  # noqa: E402
+from bridge.api import (Bridge, Handler, agent_value, load_config, make_server,  # noqa: E402
                         session_value)
 from core.registry import Registry  # noqa: E402
 from core.store import Store  # noqa: E402
@@ -353,6 +354,82 @@ class APITestCase(ServerCase):
 
         _, state, _ = _req(self.url("/api/state"), cookie=self.cookie)
         self.assertNotIn("attempts", state.get("data", {}), "attempts 仍不进 blob（ADR-007 未破）")
+
+    def test_10j_null_correct_is_pending_not_wrong(self) -> None:
+        """三态口径（复核报告 缺陷-10 的缝）：`correct=NULL` = **待自评**，四处消费者都不许算成"错"。
+
+        实测过的现场：同一道题、同一时刻，qbank 列表说"做错了"、详情说"待自评"；
+        再自评一次后一次真实作答被计两次、其中一次算错。
+        """
+        sym = dict(QUESTION, id="sym.pending", answer_type="symbolic", answer="x^2")
+        self.store.load_questions([sym])
+
+        # ① 判不了的答案 ⇒ correct=None（待自评）
+        status, body, _ = _req(self.url("/api/judge"), method="POST",
+                               body={"qid": "sym.pending", "raw_answer": "x^2"}, cookie=self.cookie)
+        self.assertEqual(status, 200, body)
+        self.assertIsNone(body["correct"])
+
+        # ② store 聚合：pending 单列，wrong **不许**含它
+        st = [r for r in self.store.list_attempt_stats(user="owner") if r["qid"] == "sym.pending"][0]
+        self.assertEqual((st["n"], st["correct"], st["wrong"], st["pending"]), (1, 0, 0, 1))
+
+        # ③ /api/attempts：totals 有 pending、accuracy 不按它算；recent 如实给 null
+        _, att, _ = _req(self.url("/api/attempts"), bearer=self.bearer)
+        self.assertEqual((att["totals"]["n"], att["totals"]["wrong"], att["totals"]["pending"]),
+                         (1, 0, 1))
+        self.assertIsNone(att["totals"]["accuracy"], "一次都没判过 ⇒ 正确率是「没有」，不是 0")
+        rec = [r for r in att["recent"] if r["qid"] == "sym.pending"][0]
+        self.assertIsNone(rec["correct"], "recent 也要如实给 null（前端据此显示「待自评」）")
+
+        # ④ 题库列表：只有 pending ⇒ **不是**"做错"
+        _, qb, _ = _req(self.url("/m/qbank/list"), bearer=self.bearer)
+        item = [i for i in qb["items"] if i["qid"] == "sym.pending"][0]
+        self.assertTrue(item["done"])
+        self.assertFalse(item["wrong"], "待自评 ≠ 做错（这正是那条缝）")
+
+        # ⑤ 再自评「对」⇒ 两次作答 = 一次对 + 一次待自评，**不许**出现"错"
+        status2, body2, _ = _req(self.url("/api/judge"), method="POST",
+                                 body={"qid": "sym.pending", "raw_answer": "对"}, cookie=self.cookie)
+        self.assertEqual((status2, body2["correct"]), (200, True))
+        _, att2, _ = _req(self.url("/api/attempts"), bearer=self.bearer)
+        self.assertEqual((att2["totals"]["n"], att2["totals"]["correct"],
+                          att2["totals"]["wrong"], att2["totals"]["pending"]), (2, 1, 0, 1))
+        self.assertEqual(att2["totals"]["accuracy"], 1.0, "正确率只按**判过的**算")
+
+    def test_10k_bad_json_body_is_400_not_silent_empty(self) -> None:
+        """假绿面 M6 的补钉：坏 JSON 必须 400（旧行为静默当 `{}` ⇒ 变成"服务端说缺参数"）。"""
+        req = urllib.request.Request(self.url("/api/judge"), method="POST",
+                                     data=b"{bad json")
+        req.add_header("Content-Type", "application/json")
+        req.add_header("Cookie", self.cookie)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                status, payload = r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            status, payload = e.code, json.loads(e.read() or b"{}")
+        self.assertEqual(status, 400, payload)
+        self.assertIn("error", payload)
+
+    def test_10l_double_response_is_prevented(self) -> None:
+        """假绿面 M7 的补钉：「响应已发出、随后又抛异常」时，不许写第二个响应污染连接。
+
+        构造法：把 `Handler._dispatch` 换成"先发 200、再抛 OperationalError" ⇒
+        `_safe_dispatch` 的 `_send_if_not_sent` 必须拦住第二个响应，客户端拿到的还是那第一个 200。
+        """
+        original = Handler._dispatch
+
+        def naughty(self, method):          # noqa: ANN001
+            self._send(HTTPStatus.OK, {"first": True})
+            raise sqlite3.OperationalError("database is locked")
+
+        Handler._dispatch = naughty
+        try:
+            status, body, _ = _req(self.url("/api/state"), cookie=self.cookie)
+            self.assertEqual((status, body.get("first")), (200, True),
+                             "已发出的响应不许被第二个响应覆盖/污染")
+        finally:
+            Handler._dispatch = original
 
     def test_10d_daily_difficulty_uses_effective_value(self) -> None:
         """口径一致：题单的 `difficulty` = **生效值**（agent 判定优先），与题库页同源。

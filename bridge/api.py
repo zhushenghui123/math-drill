@@ -314,35 +314,54 @@ class Bridge:
         rows = [r for r in self.store.list_attempts(user=user)
                 if float(r.get("ts") or 0) >= since]
         by_qid = {q["id"]: q for q in self.store.list_questions()}
-        totals = {"n": len(rows), "correct": 0, "wrong": 0, "accuracy": None}
+        # ⚠️ `correct` 是**三态**：`1` 对 / `0` 错 / `None` **待自评**（ADR-030）。
+        # 旧写法 `bool(r.get("correct"))` 把 None 归进"错"⇒ 同一道题 qbank 列表说"做错了"、
+        # 详情说"待自评"；再自评一次还会变成"一次作答计两次、其中一次算错"
+        # —— 复核报告 缺陷-10 的缝。`pending` 单独计数，正确率只按**判过的**算。
+        totals = {"n": len(rows), "correct": 0, "wrong": 0, "pending": 0, "accuracy": None}
         kids: dict[str, dict] = {}
         diffs: dict[str, dict] = {}
         for r in rows:
-            ok = bool(r.get("correct"))
-            totals["correct" if ok else "wrong"] += 1
+            raw = r.get("correct")
+            ok = raw == 1
+            pending = raw is None
+            if pending:
+                totals["pending"] += 1
+            else:
+                totals["correct" if ok else "wrong"] += 1
             for bucket, key in ((kids, str(r.get("kid") or "?")), (None, None)):
                 if bucket is None:
                     break
-                slot = bucket.setdefault(key, {"kid": key, "n": 0, "wrong": 0})
+                slot = bucket.setdefault(key, {"kid": key, "n": 0, "wrong": 0, "pending": 0})
                 slot["n"] += 1
-                slot["wrong"] += 0 if ok else 1
+                if pending:
+                    slot["pending"] += 1
+                elif not ok:
+                    slot["wrong"] += 1
             q = by_qid.get(r.get("qid")) or {}
             dk = str(q.get("difficulty", "?"))
-            slot = diffs.setdefault(dk, {"difficulty": dk, "n": 0, "wrong": 0})
+            slot = diffs.setdefault(dk, {"difficulty": dk, "n": 0, "wrong": 0, "pending": 0})
             slot["n"] += 1
-            slot["wrong"] += 0 if ok else 1
-        if totals["n"]:
-            totals["accuracy"] = round(totals["correct"] / totals["n"], 4)
+            if pending:
+                slot["pending"] += 1
+            elif not ok:
+                slot["wrong"] += 1
+        judged = totals["n"] - totals["pending"]
+        if judged:
+            totals["accuracy"] = round(totals["correct"] / judged, 4)
         recent = [{
             "day": time.strftime("%Y-%m-%d", time.localtime(float(r.get("ts") or 0))),
             "qid": r.get("qid"), "kid": r.get("kid"),
-            "correct": bool(r.get("correct")), "verdict": r.get("verdict"),
+            # 三态如实下发（前端据此显示「待自评」而不是"做错"）
+            "correct": None if r.get("correct") is None else (r.get("correct") == 1),
+            "verdict": r.get("verdict"),
             "user_ms": r.get("user_ms"),
             "type": (by_qid.get(r.get("qid")) or {}).get("type"),
             "difficulty": (by_qid.get(r.get("qid")) or {}).get("difficulty"),
         } for r in rows[-limit:]]
         for slot in list(kids.values()) + list(diffs.values()):
-            slot["accuracy"] = round((slot["n"] - slot["wrong"]) / slot["n"], 4) if slot["n"] else None
+            judged_slot = slot["n"] - slot["pending"]
+            slot["accuracy"] = round((judged_slot - slot["wrong"]) / judged_slot, 4) if judged_slot else None
         return {"schemaVersion": 1, "window": {"days": days, "since": since},
                 "totals": totals,
                 "byKid": sorted(kids.values(), key=lambda x: (-x["wrong"], x["kid"])),
@@ -702,13 +721,31 @@ class Handler(BaseHTTPRequestHandler):
         而且 attempts 不落账、重试还会叠加重复记账）。
         ⇒ 这里把三类收成明确状态码：库忙 **503**、入参/契约 **400**、其它未预期 **500**（都留日志）。
         ⚠️ 回给客户端的正文**只有错误码**，绝不带 payload / 凭据 / SQL。
+
+        ⚠️ 两条自查（复核报告 缺陷-05 的两个缝）：
+        · **503 只给"忙/锁"**：`OperationalError` 的文案不含 busy/locked 时说明是**结构性故障**
+          （表没了 / 库坏了 / schema 没迁上）——那种情况给 503 会让客户端按"可重试"契约
+          **永远重试一个不会好的错误**，所以一律 500。
+        · **`_responded` 每请求复位**：它是实例属性，而 `BaseHTTPRequestHandler` 一连接一个实例；
+          今天 `protocol_version` 是默认的 HTTP/1.0（一连接一请求）所以不会串，
+          但将来谁把它改成 HTTP/1.1（看起来像性能优化、不会有测试变红），残留标记就会吞掉
+          后续请求的响应 ⇒ 在这里复位，把这个雷拆掉。
+        · 新增 `do_*`（如 `do_DELETE`/`do_HEAD`）**必须**也走本方法（现在只有 GET/POST/PUT）。
         """
+        self._responded = False
         try:
             self._dispatch(method)
         except sqlite3.OperationalError as exc:
-            self.log_error("db_busy %s %s: %s", method, urlparse(self.path).path, exc)
-            self._send_if_not_sent(HTTPStatus.SERVICE_UNAVAILABLE,
-                                   {"error": "locked", "message": "数据库忙（写锁未释放）—— 稍后重试"})
+            busy = "busy" in str(exc).lower() or "locked" in str(exc).lower()
+            self.log_error("%s %s %s: %s", "db_busy" if busy else "db_error",
+                           method, urlparse(self.path).path, exc)
+            if busy:
+                self._send_if_not_sent(HTTPStatus.SERVICE_UNAVAILABLE,
+                                       {"error": "locked", "message": "数据库忙（写锁未释放）—— 稍后重试"})
+            else:
+                # 结构性故障（表缺失/库损坏/迁移没跑）：**不是**"稍后重试"能好的事
+                traceback.print_exc()
+                self._send_if_not_sent(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal"})
         except ValueError as exc:
             # 模块路由已经自己接 ValueError → 400；这条兜住**端点侧**的同类（例如请求体不是 JSON）
             self._send_if_not_sent(HTTPStatus.BAD_REQUEST,

@@ -45,8 +45,9 @@ console.log('\napp.js：渲染转义（缺陷-07）');
 }
 
 console.log('\napp.js：语料题的自评入口（ADR-029，占练习池 98%）');
-ok('renderQBody 里有 self_report 分支',
-   src.indexOf("q.answerType === 'self_report'") >= 0);
+ok('renderQBody 里四种「机器判不了」的类型都走自评分支（含 symbolic/interval/set）',
+   src.indexOf('SELF_ASSESSED = { self_report: 1, symbolic: 1, interval: 1, set: 1 }') >= 0 &&
+   src.indexOf('if (SELF_ASSESSED[q.answerType])') >= 0);
 ok('自评提交传的是「对 / 错」（判定器只认这几个词）',
    src.indexOf("App.selfReport(\\'' + q.id + '\\',\\'对\\')") >= 0 ||
    src.indexOf("App.selfReport('\\'' + q.id + '\\',\\'对\\')") >= 0 ||

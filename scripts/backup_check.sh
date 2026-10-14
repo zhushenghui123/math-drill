@@ -43,18 +43,35 @@ if check != "ok":
 for SRC in "$DATA_DIR"/blob*.json; do
     [ -f "$SRC" ] || continue
     BASE=$(basename "$SRC" .json)
-    cp -p "$SRC" "$BACKUP_DIR/$BASE-$STAMP.json"
+    # ⚠️ **不用 `cp -p`**：保留源 mtime 会让"按 mtime 轮转"把配对拆散
+    # （源文件可能几天没改过，而它的 STAMP 是今天 —— 复核报告 缺陷-06 的旁支实测）。
+    cp "$SRC" "$BACKUP_DIR/$BASE-$STAMP.json"
 done
 
-# 轮转：按时间倒序，保留最近 $KEEP 份；**库与 blob 各按自己的文件名模式轮**（互不牵连）
-for PATTERN in "$BACKUP_DIR/math-drill-*.db" "$BACKUP_DIR/blob-*.json"; do
-    INDEX=0
-    for OLD in $(ls -1t $PATTERN 2>/dev/null || true); do
-        INDEX=$((INDEX + 1))
-        if [ "$INDEX" -gt "$KEEP" ]; then
-            rm -f "$OLD"
-        fi
-    done
+# 轮转：**按文件名里的 STAMP 倒序**保留最近 $KEEP **组**，且库与 blob **成对**留/删。
+# 为什么不用 `ls -1t`（按 mtime）：`cp -p` 保留源 mtime 时，blob 的 mtime 是"内容时间"、
+# 而库的是"备份时间"；mtime 相同时 GNU `ls -1t` 按**名字升序** ⇒ 会删掉名字最新的那个，
+# 把同一 STAMP 的配对拆散（复核报告 缺陷-06 旁支，三个对照实验实测）。
+KEEP_STAMPS=$(ls -1 "$BACKUP_DIR"/math-drill-*.db 2>/dev/null \
+    | sed 's/.*math-drill-//; s/\.db$//' | sort -r | head -n "$KEEP")
+for DB in "$BACKUP_DIR"/math-drill-*.db; do
+    [ -f "$DB" ] || continue
+    S=$(basename "$DB" .db); S=${S#math-drill-}
+    case " $(echo $KEEP_STAMPS) " in
+        *" $S "*) ;;                      # 在保留集里
+        *) rm -f "$DB" ;;
+    esac
+done
+for BLOB in "$BACKUP_DIR"/blob-*.json; do
+    [ -f "$BLOB" ] || continue
+    # STAMP 形态是 `YYYYmmdd-HHMMSS`（**自带一个连字符**）⇒ 不能按 `##*-` 切，
+    # 要按模式提（`blob-<STAMP>.json` 与 `blob-<user>-<STAMP>.json` 都适用）。
+    S=$(basename "$BLOB" .json | sed -n 's/.*\([0-9]\{8\}-[0-9]\{6\}\).*/\1/p')
+    [ -n "$S" ] || continue
+    case " $(echo $KEEP_STAMPS) " in
+        *" $S "*) ;;
+        *) rm -f "$BLOB" ;;                # 孤儿 blob（对应库已不在保留集）也一并清
+    esac
 done
 
 echo "backup_check: ok → $TARGET（含 blob*.json；各保留最近 $KEEP 份）"

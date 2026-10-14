@@ -263,11 +263,16 @@ def _list(store, payload: dict) -> dict:
         st = stats.get(q["id"])
         n_att = int(st["n"]) if st else 0
         n_ok = int(st["correct"] or 0) if st else 0
+        n_wrong = int(st["wrong"] or 0) if st else 0      # ← **显式数"错"**，见下
         done = n_att > 0
         # 「做错」= 做过但**从没做对过**（有过错题记录）。注意 attempts 只存判定结果，
         # 不存作答原文（ADR-017 代价 1），所以这里只能按"对/错计数"判，不能按最后一次的对错判
         # —— 后者要新列，属架构级改动，本期不做。
-        wrong = n_att > 0 and n_ok == 0
+        # ⚠️ 用 `st["wrong"]`（`correct = 0` 的条数）而**不是** `n_att - n_ok`：
+        # `correct` 有三种取值（1 / 0 / NULL=待自评，ADR-030），"没做对" ≠ "做错了"
+        # —— 拿 `n_att - n_ok` 会把"待自评"算成错（复核报告 缺陷-10 的缝：
+        # 同一道题 qbank 列表说"做错了"、详情说"待自评"）。
+        wrong = n_wrong > 0 and n_ok == 0
         diff = _difficulty_fields(q["id"], q.get("difficulty"), adiff)   # 生效难度（agent 优先）
 
         b = buckets.setdefault(subj, {"id": subj, "total": 0, "done": 0, "mastered": 0, "attempts": 0, "correct": 0})
