@@ -253,6 +253,7 @@ describe('插件接线（ADR-015 决策 1/5）', () => {
       math_drill_today: {},
       math_drill_review: { days: 30 },
       math_drill_pick: { subject: 'linear', limit: 3 },
+      math_drill_stem: { qid: 'lin.det.05ea473736a6' },
       math_drill_set_difficulty: { qid: 'lin.det.05ea473736a6', difficulty: 4, reason: '接缝测试' },
       math_drill_write_review: { qid: 'imp.x.s0001', kind: 'grade', summary: '接缝测试用小结' },
       math_drill_write_plan: { items: ['lin.det.05ea473736a6'], rationale: '接缝测试' },

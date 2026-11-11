@@ -73,7 +73,7 @@ class QBankCase(unittest.TestCase):
         # 两个只读 + **一个写**（set_difficulty，ADR-018）—— 写动作只有这一个，
         # 将来再加写 rpc 必须先在 ADR 里过一遍（这里是"别偷偷加"的机械闸门）。
         self.assertEqual(sorted(self.registry.rpcs()["modules/qbank"]),
-                         ["detail", "list", "set_difficulty"])
+                         ["detail", "list", "set_difficulty", "stem"])
 
     # ---- 2. 不回答案（结构保证）
     def test_list_carries_no_answer(self) -> None:
@@ -95,6 +95,48 @@ class QBankCase(unittest.TestCase):
         self.assertNotIn('"answer"', blob)
         self.assertNotIn('"analysis"', blob)
         self.assertNotIn(Q1["answer"], blob)
+
+    # ---- 2b. ADR-032：给 agent 的**单题题面**
+    def test_stem_returns_one_question_text_without_answer(self) -> None:
+        out = self.call("stem", {"qid": Q1["id"]})
+        # 题面**原样**：LaTeX 源码不预渲染、不转义（换成图片 agent 就读不了条件）
+        self.assertEqual(out["stem"], Q1["stem"])
+        self.assertIn("$", out["stem"], "题库源码是 $...$ 行内公式，接口必须原样给")
+        self.assertEqual(out["qid"], Q1["id"])
+        self.assertEqual(out["chapter"], "第一章 函数、极限与连续")
+        self.assertEqual(out["kidTitle"], "两个重要极限（一）")
+        blob = json.dumps(out, ensure_ascii=False)
+        self.assertNotIn('"answer"', blob)
+        self.assertNotIn('"analysis"', blob)
+        self.assertNotIn(Q1["answer"], blob)
+        self.assertNotIn(Q1["analysis"], blob)
+
+    def test_stem_is_single_question_by_shape(self) -> None:
+        """形状即纪律：批量在**接口层**被拒，不靠调用方自律（ADR-032 决策 2）。"""
+        with self.assertRaises(ValueError):
+            self.call("stem", {"qids": [Q1["id"], Q2["id"]]})
+        with self.assertRaises(ValueError):
+            self.call("stem", {"qid": f"{Q1['id']},{Q2['id']}"})
+        with self.assertRaises(ValueError):
+            self.call("stem", {"qid": f"{Q1['id']} {Q2['id']}"})
+        with self.assertRaises(ValueError):
+            self.call("stem", {})
+
+    def test_stem_unknown_qid_is_404(self) -> None:
+        with self.assertRaises(KeyError):
+            self.call("stem", {"qid": "no.such.question"})
+
+    def test_stem_carries_attempt_state_per_user(self) -> None:
+        """`done`/`wrong` 是**按人**的（与今日题单同口径）：做过没、做错过没决定讲法。"""
+        pre = self.call_as("owner", "stem", {"qid": Q1["id"]})
+        self.assertEqual((pre["done"], pre["wrong"]), (False, False))
+        self.store.record_attempt(qid=Q1["id"], kid="c1n2",
+                                  result={"verdict": "server_false", "correct": False})
+        after = self.call_as("owner", "stem", {"qid": Q1["id"]})
+        self.assertEqual((after["done"], after["wrong"]), (True, True))
+        other = self.call_as("someone-else", "stem", {"qid": Q1["id"]})
+        self.assertEqual((other["done"], other["wrong"]), (False, False),
+                         "作答状态必须按调用者隔离")
 
     # ---- 3. 指标定义（做过的题 / 做对过的题 ÷ 总题数）
     def test_metrics_definition(self) -> None:

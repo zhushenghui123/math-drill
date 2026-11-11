@@ -29,9 +29,15 @@ GET /m/qbank/list?subject=linear&chapter=第八章 行列式&kid=l1n1&done=false
 #     ⇒ 刷新页面或分享链接会回到"全部"。要保状态可用 sessionStorage（零路由改动）；挂 hash 会
 #     逼着改 app.js 的两参调用与测试里的路由正则，收益不值。
 GET /m/qbank/detail?qid=<qid>                                   # 详情页（题面 + 作答史 + agent 复盘）
+GET /m/qbank/stem?qid=<一个题号>                                 # **给 agent 的单题题面**（ADR-032）
+#   · 只回题面（`stem` 原样 LaTeX + `options`）+ 章/考点/难度/作答状态；
+#     **结构上没有 answer/analysis**（列白名单在 `Store._VIEW_COLS`）。
+#   · **一次一题**：传 `qids`、或用逗号/分号/空白拼一串 ⇒ 400。形状即纪律：
+#     agent 承诺"单次最多讲五道"，批量口子会让承诺当场失效。
+#   · 不预渲染：给图片/HTML 等于把结构化文本毁掉（模型要读条件原文、还要能引用某一行）。
 ```
 
-两条都过 bridge 的**凭据门 + 限速**（`/m/*` 与 `/api/*` 同待遇），且**不加端点** ——
+三条都过 bridge 的**凭据门 + 限速**（`/m/*` 与 `/api/*` 同待遇），且**不加端点** ——
 bridge 自有端点集合仍是五个（ARCHITECTURE §11.5 与 refcheck C2b 都不受影响）。
 入参 = JSON body ⊕ 查询串（查询串优先，ADR-017 决策 6：原实现只读 body，查询串会被**静默丢弃**）。
 

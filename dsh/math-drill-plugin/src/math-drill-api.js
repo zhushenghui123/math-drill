@@ -125,6 +125,16 @@ export function createMathDrillClient({ baseUrl, credential, timeoutMs = 10_000,
       })
     },
     /**
+     * `GET /m/qbank/stem?qid=…` —— **单题题面**（ADR-032）。只读。
+     *
+     * 形状即纪律：服务端只接受**一个** qid，传列表/逗号串会 400 ⇒ 这里也不提供批量入口。
+     * 响应里没有 `answer` / `analysis`（列白名单在 `Store._VIEW_COLS`），别指望"顺手"能拿到。
+     */
+    qbankStem: (qid) => send(`/m/qbank/stem?qid=${encodeURIComponent(String(qid ?? ''))}`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${credential}`, Accept: 'application/json' },
+    }),
+    /**
      * `POST /m/qbank/set_difficulty` —— **唯一的写方法**（ADR-018）：记一条 agent 判定的难度。
      * 服务端 append-only、取最新生效；题库原生难度不被覆盖。
      */

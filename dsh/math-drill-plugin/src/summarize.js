@@ -206,3 +206,43 @@ export function summarizePick(payload, filters = {}) {
     + '控制台当天的题单仍由控制台自己排（写题单接口尚未立项）。')
   return lines.join('\n')
 }
+
+/**
+ * ADR-032：**单题题面**。agent 讲题的眼睛 —— 只有题干，没有答案。
+ *
+ * 三条不变式（与 `modules/qbank/module.py` 的 `_stem` 一一对应，改一边就要想另一边）：
+ *   ① 一次一题：接口形状只收一个 qid（批量在服务端就 400），这里也不拼循环；
+ *   ② 不含答案：`answer`/`analysis` 在服务端的列白名单里**根本不存在**；本函数也**逐字段取**、
+ *      不做 `{...payload}` 展开 —— 万一上游哪天塞进来，这里也不会把它带进模型上下文；
+ *   ③ 原样输出 `stem`：不转义、不截断、不包代码围栏 —— 题库源码本身就是 `$...$` 行内 /
+ *      `$$...$$` 块级 LaTeX，模型要读的是条件原文。
+ *
+ * @param {object} payload - `GET /m/qbank/stem` 的响应。
+ * @returns {string} 给模型看的短文本（题面全文 + 一行元数据）。
+ */
+export function summarizeStem(payload) {
+  const q = payload ?? {}
+  if (!q.qid) {
+    return '没拿到题面（响应里没有 qid）—— 先用 math_drill_pick / math_drill_today 确认题号再取。'
+  }
+  const difficulty = q.difficulty === null || q.difficulty === undefined
+    ? '难度没标'
+    : `难度 ${q.difficulty}（${DIFF_SOURCE[q.difficultySource] ?? q.difficultySource}）`
+  const state = [q.done ? '做过' : '未做', q.wrong ? '从没做对过' : null].filter(Boolean).join('、')
+  const lines = [
+    `题面｜${SUBJECT_NAMES[q.subject] ?? q.subject ?? '未知科目'} · ${q.chapter ?? '未归类'} ｜ `
+      + `${q.kidTitle ?? q.kid ?? '考点未知'} ｜ ${difficulty} ｜ ${state}`,
+    `题号 ${q.qid} ｜ 题型 ${q.type ?? '未知'}${q.answerType ? `（${q.answerType}）` : ''}`,
+    '',
+    '— 题干（LaTeX 源码原样；行内 $…$ / 块级 $$…$$）—',
+    String(q.stem ?? ''),
+  ]
+  const options = q.options
+  const hasOptions = options !== undefined && options !== null && options !== ''
+    && !(Array.isArray(options) && options.length === 0)
+  if (hasOptions) {
+    lines.push('', '— 选项 —', typeof options === 'string' ? options : JSON.stringify(options))
+  }
+  lines.push('', '只给了题面：**没有答案、没有解析**（设计如此）。讲题按用户的步骤走，别猜结果。')
+  return lines.join('\n')
+}

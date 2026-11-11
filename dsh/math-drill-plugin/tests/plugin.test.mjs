@@ -19,7 +19,7 @@ import { join } from 'node:path'
 import { after, before, describe, it } from 'node:test'
 
 import { createMathDrillClient, MathDrillError, WRITE_METHOD_NAMES } from '../src/math-drill-api.js'
-import { daysUntil, stripQuestionAnswers, summarizeDaily, summarizePick, summarizeProgress } from '../src/summarize.js'
+import { daysUntil, stripQuestionAnswers, summarizeDaily, summarizePick, summarizeProgress, summarizeStem } from '../src/summarize.js'
 import { CredentialError, readCredential } from '../src/credential.js'
 
 const CREDENTIAL = 'agent-credential-value-for-tests-0123456789'
@@ -182,6 +182,31 @@ function startFakeUpstream({ onWrite } = {}) {
       }))
       return
     }
+    if (req.url.startsWith('/m/qbank/stem')) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        schemaVersion: 1,
+        query: req.url.split('?')[1] ?? '',
+        qid: 'lin.det.a',
+        subject: 'linear',
+        chapter: '第一章 行列式',
+        kid: 'l1n1',
+        kidTitle: '行列式的性质与计算',
+        type: 'blank',
+        answerType: 'rational',
+        difficulty: 3,
+        difficultyBase: 2,
+        difficultySource: 'agent',
+        stem: String.raw`计算 $\begin{vmatrix}1&2\\3&4\end{vmatrix}$`,
+        options: null,
+        done: false,
+        wrong: false,
+        // ⚠️ 服务端结构上不会给这两个字段；这里**故意塞**，验插件不把它们带进模型上下文
+        answer: '82',
+        analysis: '这行解析绝不该出现在工具输出里',
+      }))
+      return
+    }
     if (req.url === '/boom') {
       res.writeHead(500, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'boom' }))
@@ -259,10 +284,33 @@ describe('客户端：读方法若干 + **一个**写方法（ADR-015 决策 5 �
 
   it('写方法集合 = 白名单（想加写方法必须先立 ADR，这里会当场红）', () => {
     const methods = Object.keys(client()).sort()
-    assert.deepEqual(methods, ['attempts', 'daily', 'kp', 'qbankList', 'setDifficulty', 'state',
-                               'writeNote', 'writePlan'])
+    assert.deepEqual(methods, ['attempts', 'daily', 'kp', 'qbankList', 'qbankStem', 'setDifficulty',
+                               'state', 'writeNote', 'writePlan'])
     assert.deepEqual(WRITE_METHOD_NAMES, ['setDifficulty', 'writeNote', 'writePlan'],
                      'ADR-018/023/027：写面从"结构性没有"降级为"可枚举"，这个常量就是新护栏')
+  })
+
+  it('qbankStem 逐题取：一次一个 qid，只走 GET /m/qbank/stem（ADR-032）', async () => {
+    const out = await client().qbankStem('lin.det.a')
+    assert.equal(out.query, 'qid=lin.det.a', '题号必须原样进查询串（且只有它）')
+    assert.equal(out.qid, 'lin.det.a')
+  })
+
+  it('summarizeStem 把题面原样给出，但**上游硬塞的 answer/analysis 一个字都不带**', () => {
+    const payload = {
+      qid: 'lin.det.a', subject: 'linear', chapter: '第一章 行列式',
+      kidTitle: '行列式的性质与计算', type: 'blank', answerType: 'rational',
+      difficulty: 3, difficultySource: 'agent',
+      stem: String.raw`计算 $\begin{vmatrix}1&2\\3&4\end{vmatrix}$`,
+      done: false, wrong: false,
+      answer: '82', analysis: '这行解析绝不该出现在工具输出里',
+    }
+    const text = summarizeStem(payload)
+    assert.match(text, /\\begin\{vmatrix\}/, '题面必须原样（LaTeX 源码，不转义不截断）')
+    assert.doesNotMatch(text, /82/, '答案不能出现')
+    assert.doesNotMatch(text, /这行解析绝不该出现/, '解析不能出现')
+    assert.match(text, /没有答案、没有解析/)
+    assert.equal(summarizeStem({}), '没拿到题面（响应里没有 qid）—— 先用 math_drill_pick / math_drill_today 确认题号再取。')
   })
 
   it('qbankList 走 GET + Bearer，筛选项拼进查询串（空值不传，ADR-025）', async () => {

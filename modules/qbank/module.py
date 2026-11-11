@@ -65,6 +65,9 @@ def on_request(rpc: str, payload: dict, ctx):
         return _list(store, payload)
     if rpc == "detail":
         return _detail(store, payload)
+    if rpc == "stem":
+        # ADR-032：给 agent 的**单题题面**（只读、不含答案、不接受批量）
+        return _stem(store, payload)
     if rpc == "set_difficulty":
         return _set_difficulty(store, payload)
     raise KeyError(f"qbank 未声明 rpc {rpc!r}")     # bridge 会转成 404 no_such_rpc
@@ -461,6 +464,63 @@ def _detail(store, payload: dict) -> dict:
             }
             for n in notes
         ],
+    }
+
+
+# ------------------------------------------------------ 读：单题题面（ADR-032，给 agent）
+
+def _stem(store, payload: dict) -> dict:
+    """**只回一道题的题面**（ADR-032）：LaTeX 源码原样，结构上不含 `answer` / `analysis`。
+
+    为什么开这个口子：agent 要讲题就必须看得见题面，而在此之前它只有"该练什么"的元数据
+    （ADR-025 的 `pick` 只有题号）。用户明确划了边界 —— **只给题面，不给答案**：
+    教练看你的步骤比看标准答案有用，眼前摆着答案就会退化成"对答案工具"。
+
+    形状即纪律（三条，改之前先看 ADR-032）：
+
+      ① **一次一题**：只认 `qid`；传 `qids`、或用逗号/分号/空白拼一串 ⇒ `ValueError`（bridge 转 400）。
+         "单次最多讲五道"是 agent 给用户的承诺，**接口形状本身就该让它做不到批量**，
+         而不是靠调用方自律。
+      ② **不含答案**：走 `store.get_question_view()`，它的列白名单 `_VIEW_COLS` 里
+         根本没有 answer/analysis（ADR-017 决策 3）—— 结构保证，不靠"这里记得删"。
+      ③ **不预渲染**：`stem` 原样返回（题库源码本来就是 `$...$` 行内 / `$$...$$` 块级）。
+         换成图片或 HTML 就等于把结构化文本毁掉，agent 读不了条件、也引用不了某一行。
+    """
+    if payload.get("qids") is not None:
+        raise ValueError("stem 一次只接受一个 qid —— 要批量请在调用方逐题发（形状即纪律）")
+    raw = payload.get("qid")
+    qid = (raw if isinstance(raw, str) else "").strip()
+    if not qid:
+        raise ValueError("stem 需要 qid")
+    if any(ch in qid for ch in ",;，； \t\n"):
+        raise ValueError("stem 的 qid 必须是**单个**题号：不接受逗号/分号/空白分隔的列表")
+    q = store.get_question_view(qid)
+    if q is None:
+        raise KeyError(f"未知题目 {qid!r}")
+
+    node = _kp_index(store).get(q.get("kid") or "", {})
+    st = _attempt_index(store).get(qid, {})
+    n_all = int(st.get("n") or 0)
+    n_ok = int(st.get("correct") or 0)
+    # 显式数"错"（`correct = 0` 的条数），**不是** `n_all - n_ok`：`correct` 有三种取值
+    # （1 / 0 / NULL=待自评，ADR-030），"没做对" ≠ "做错了"（与 `_list` 同口径，缺陷-10 的教训）。
+    n_wrong = int(st.get("wrong") or 0)
+    return {
+        "schemaVersion": 1,
+        "qid": q["id"],
+        "subject": node.get("subject") or "unknown",
+        "chapter": node.get("chapter"),
+        "kid": q.get("kid"),
+        "kidTitle": node.get("title"),
+        "type": q.get("type"),
+        "answerType": q.get("answer_type"),
+        **_difficulty_fields(q["id"], q.get("difficulty"), _difficulty_index(store)),
+        # ---- 题面本体：原样吐出，不加工、不裁剪、不转义 ----
+        "stem": q.get("stem"),
+        "options": q.get("options"),
+        # ---- 作答状态（与 list / 今日题单同口径）：讲法要按"做过没、做错过没"调整 ----
+        "done": n_all > 0,
+        "wrong": n_wrong > 0 and n_ok == 0,
     }
 
 

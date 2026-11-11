@@ -13,11 +13,13 @@
  */
 
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { summarizeDaily, summarizePick, summarizeProgress, summarizeReview } from './summarize.js'
+import { summarizeDaily, summarizePick, summarizeProgress, summarizeReview, summarizeStem } from './summarize.js'
 
 /** 本插件注册的工具名（顺序即呈现顺序）。 */
 export const MATH_DRILL_TOOL_NAMES = [
   'math_drill_progress', 'math_drill_today', 'math_drill_review', 'math_drill_pick',
+  // ADR-032：讲题的眼睛 —— 单题题面（只读、一次一题、结构上没有答案）
+  'math_drill_stem',
   'math_drill_set_difficulty', 'math_drill_write_review', 'math_drill_write_plan',
 ]
 
@@ -139,6 +141,28 @@ export function createMathDrillTools({ client }) {
     presentCall: () => ({ title: '筛选研数题库', kind: 'read' }),
   })
 
+  // ADR-032：agent 讲题真正的"眼睛" —— **单题题面**（只读、一次一题、结构上没有答案）。
+  const stem = defineTool({
+    name: 'math_drill_stem',
+    description:
+      '取**一道题**的题面（`stem` 是 LaTeX 源码：行内 `$...$`、块级 `$$...$$`；选择题另带 `options`）。'
+      + '**没有答案、没有解析** —— 服务端的列白名单里根本没有这两个字段，设计上就不给，不要试图绕过或让我猜结果。'
+      + '**一次只能取一道**：接口形状如此（传一串题号会被服务端 400 拒掉），'
+      + '要讲多道就一道一道取、讲完一道再取下一道。'
+      + '**什么时候用**：用户让你讲某道题、或者你在复盘里点出某题要重点看的时候。'
+      + '取到的题面**不要写进长期记忆、不要整段复述**给用户 —— 只引用这次要讲的那一行条件。',
+    parameters: {
+      qid: { type: 'string', required: true, description: '题号（如 lin.det.05ea473736a6）；只接受一个。' },
+    },
+    output: TEXT_OUTPUT,
+    async execute(args) {
+      const qid = String(args?.qid ?? '').trim()
+      if (!qid) throw new Error('math_drill_stem 需要 qid（题号）')
+      return { text: summarizeStem(await client.qbankStem(qid)) }
+    },
+    presentCall: () => ({ title: '取题目题面', kind: 'read' }),
+  })
+
   // ⚠️ 会改服务端状态的工具之一（另两个见 `MATH_DRILL_WRITE_TOOL_NAMES`；加一个必须先立 ADR）。
   const setDifficulty = defineTool({
     name: 'math_drill_set_difficulty',
@@ -234,5 +258,5 @@ export function createMathDrillTools({ client }) {
     presentCall: () => ({ title: '写入今日题单', kind: 'edit' }),
   })
 
-  return [progress, today, review, pick, setDifficulty, writeReview, writePlan]
+  return [progress, today, review, pick, stem, setDifficulty, writeReview, writePlan]
 }
