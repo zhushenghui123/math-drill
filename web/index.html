@@ -9,9 +9,10 @@
 <!-- KaTeX 本地化（0.16.9，MIT）：不再依赖 cdn.jsdelivr.net —— 移动端/受限网络取不到 CDN 时
      公式会全部退化成 LaTeX 原文（app.js 的 katexOK() 降级路径）。见 assets/vendor/katex/LICENSE。 -->
 <link rel="stylesheet" href="assets/vendor/katex/katex.min.css">
-<link rel="stylesheet" href="assets/style.css">
+<!-- ?v= 变更戳：/assets/* 是 immutable 长缓存（Caddy），改了 CSS 必须换戳，否则客户端拿旧文件 -->
+<link rel="stylesheet" href="assets/style.css?v=20261111a">
 <!-- 手机版样式层：全部规则锁在 html[data-layout="mobile"] 下，电脑端一次都不命中 -->
-<link rel="stylesheet" href="assets/mobile.css">
+<link rel="stylesheet" href="assets/mobile.css?v=20261111a">
 </head>
 <body>
 <div id="app">
