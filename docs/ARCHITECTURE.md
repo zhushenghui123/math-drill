@@ -558,7 +558,8 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │   ├── index.html                 # ★ 入口页（fork 的 index.html；T4 在此加同步状态、隐藏 classroom 入口）
 │   ├── js/                        # fork 的 js（app.js/engine.js/…）+ ★ api.js（唯一新增接线：存储桥 + judge 客户端 + qbank 客户端）
 │   │                              #   + ★ qbank.js（题库栏目/题卡/详情页；渲染借 app.js 的 MDShell，不许自己发 HTTP；ADR-017）
-│   ├── assets/                    # css / 图标 / 字体
+│   ├── assets/                    # style.css（正文排版）/ mobile.css / katex/（本地化的 KaTeX 与字体）/ 图标
+│                                  #   ⚠️ 任何规则**不许**给 .katex 设 font-family（会压掉 KaTeX 字体栈，符号静默消失；ADR-033）
 │   └── tests/                     # node 测试落点（D6；run-all.js 按 __dirname 扫描 test-*.js）
 │                                  #   ⚠️ bridge 必须拒绝暴露 web/tests/** 与 dotfile
 ├── tests/                         # 跨域与内核测试（unittest）

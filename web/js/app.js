@@ -100,30 +100,44 @@
      （`.rlap` 覆盖层）。**字体没加载时那个私有区字形什么都不画** ⇒ 屏幕上只剩「=」，
      数学含义被静默改掉（`f(x)≠0` 变成 `f(x)=0`）——比排版丑严重得多。
      判据：字体没到位就不让 KaTeX 上，退回原文（宁可看到 `\neq 0`，也不许看到 `=0`）。 */
+  var katexFontState = 'pending';   // pending | ok | failed
   var katexFontWarned = false;
-  function katexFontsReady() {
+  function warnKatexFonts() {
+    if (katexFontWarned) return;
+    katexFontWarned = true;
+    try { console.warn('[math-drill] KaTeX 字体没加载上：公式退回原文（避免 ≠ 静默退化成 =）'); } catch (e) {}
+    try { toast('公式字体没加载上，符号可能失真 —— 强制刷新一下（Ctrl+Shift+R）', 'no'); } catch (e) {}
+  }
+  /* **主动探一次**，不要只信 document.fonts.check()。
+     第一版就栽在这儿：全新页面上「字体还没被用过」⇒ check 恒为 false ⇒ 闸拦住第一次渲染
+     ⇒ 字体永远不被请求 ⇒ check 永远 false —— 自我锁死，整页退化成 LaTeX 原文。
+     正解：先用 fonts.load() 把字体真正拉下来，按结果落定 ok/failed；pending 期间一律放行。 */
+  function probeKatexFonts(afterFail) {
     try {
       var f = document.fonts;
-      if (!f || !f.check) return true;           // 没有 Font Loading API（老浏览器 / jsdom）→ 保持原行为
-      if (f.status === 'loading') return true;    // 首屏还在下载：先按可用处理，免得闪一片原文
-      return !!f.check('16px KaTeX_Main');
-    } catch (e) { return true; }
+      if (!f || !f.load) { katexFontState = 'ok'; return; }
+      Promise.all([f.load('16px KaTeX_Main'), f.load('16px KaTeX_Math')]).then(function (lists) {
+        /* ⚠️ fonts.load() 各自 resolve 成**数组**，Promise.all 会把它们再套一层 ⇒ 必须摊平。
+           不摊平就永远判不出 loaded（第一版写成 faces.every(...)，结果是"永远 failed"，
+           整站退化成 LaTeX 原文）。 */
+        var faces = [].concat.apply([], lists || []);
+        var ok = faces.length > 0 && !faces.some(function (x) { return x && x.status === 'error'; });
+        katexFontState = ok ? 'ok' : 'failed';
+        if (!ok) { warnKatexFonts(); if (afterFail) { try { afterFail(); } catch (e) {} } }
+      }).catch(function () {
+        katexFontState = 'failed';
+        warnKatexFonts();
+        if (afterFail) { try { afterFail(); } catch (e) {} }
+      });
+    } catch (e) { katexFontState = 'ok'; }
   }
   function katexOK() {
     if (!(typeof window.katex !== 'undefined' && window.katex.renderToString)) return false;
-    if (katexFontsReady()) return true;
-    if (!katexFontWarned) {
-      katexFontWarned = true;
-      try { console.warn('[math-drill] KaTeX 字体未加载：公式退回原文显示（避免 ≠ 静默退化成 =）'); } catch (e) {}
-      try { toast('公式字体没加载上，符号可能失真 —— 强制刷新一下（Ctrl+Shift+R）', 'no'); } catch (e) {}
-    }
-    return false;
+    if (katexFontState === 'failed') { warnKatexFonts(); return false; }
+    return true;                                  // pending / ok 都放行：不能因为"还没下完"就整页降级
   }
-  /* 字体下载失败是在首屏渲染之后才知道的（那时页面已经画错了）⇒ 字体一落定就复核一次，
-     好让用户当场看到「去刷新」的提示，而不是带着一个假的「=0」做题。 */
-  if (typeof document !== 'undefined' && document.fonts && document.fonts.ready && document.fonts.ready.then) {
-    document.fonts.ready.then(function () { katexOK(); }).catch(function () {});
-  }
+  /* 探测失败时页面已经画过一次（可能是错的）⇒ 重渲染一次，让原文顶上去。 */
+  probeKatexFonts(function () { try { if (document.getElementById('main')) route(); } catch (e) {} });
   function renderFormula(tex, display) {
     if (katexOK()) {
       try {
@@ -2228,7 +2242,11 @@
         '<div class="q-stem">' + md(q.stem) + '</div>' +
         '<div id="qbody-' + qid + '"></div>';
       list.appendChild(box);
-      renderQBody(q, box.querySelector('#qbody-' + qid));
+      // ⚠️ 别用 querySelector('#qbody-' + qid)：语料题号带点（imp.jmdw-gaoshu.q391），
+      // 选择器会把它读成类名 ⇒ 查不到 ⇒ slot 为 null ⇒ 整个「每日一练」崩在
+      // "Cannot set properties of null (setting 'innerHTML')"（2026-11-11 实测）。
+      // 直接用刚拼好的最后一个子节点，绕开选择器。
+      renderQBody(q, box.lastElementChild);
     });
     // 进度条
     var doneN = quizState.qids.filter(function (id) { return quizState.done[id]; }).length;

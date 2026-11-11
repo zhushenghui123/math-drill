@@ -78,8 +78,14 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* 数学内容走衬线 —— 学术排版惯例，也把公式和 UI 文字拉开层次 */
-.math, .q-stem, .rc-q, .pk-front, .kh-title, .katex { font-family: var(--serif); }
+/* 数学内容走衬线 —— 学术排版惯例，也把公式和 UI 文字拉开层次。
+   ⚠️ **绝不要把这个 font-family 加到 `.katex` 上**（2026-11-11 事故，ADR-033）：
+   KaTeX 的字体栈写在它自己的 `.katex{font:...KaTeX_Main...}`，两边都是单类选择器、
+   而本文件在 katex.min.css 之后加载 ⇒ 这里赢。后果不是"字难看"，是**符号消失**：
+   KaTeX 用字体私有区字形拼特殊符号（≠ 的斜线 = U+E020 叠在 = 上），
+   换成 Georgia/宋体后私有区没有对应字形 ⇒ 屏幕上静默少画一笔，
+   `f(x) ≠ 0` 就变成了 `f(x) = 0`。 */
+.math, .q-stem, .rc-q, .pk-front, .kh-title { font-family: var(--serif); }
 
 /* ============================================================
    侧边栏 —— 浅色 + 1px 右边框（对齐 Obsidian / Linear 的导航做法）
