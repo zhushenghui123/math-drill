@@ -21,6 +21,7 @@ import { after, before, describe, it } from 'node:test'
 import { createMathDrillClient, MathDrillError, WRITE_METHOD_NAMES } from '../src/math-drill-api.js'
 import { daysUntil, stripQuestionAnswers, summarizeDaily, summarizePick, summarizeProgress, summarizeStem } from '../src/summarize.js'
 import { CredentialError, readCredential } from '../src/credential.js'
+import { createToolClient } from '../src/index.js'
 
 const CREDENTIAL = 'agent-credential-value-for-tests-0123456789'
 /** 专门用来触发"慢上游"的第二个凭据（假上游据此延迟响应）。 */
@@ -472,5 +473,35 @@ describe('红线：答案不进模型上下文（ADR-013 定位 / ADR-015 决策
     assert.equal(daysUntil('', new Date()), null)
     assert.equal(daysUntil('not-a-date', new Date()), null)
     assert.equal(daysUntil('2026-09-20', new Date('2026-09-19T23:59:00')), 1)
+  })
+})
+
+// ---------------------------------------------------------------- ⑥ 门面接缝（护栏）
+
+/**
+ * 「工厂有、门面没有」是本仓库**复发过两次**的缺陷（2026-10-11 的
+ * `attempts`/`writeNote` 出生即坏 20 天；2026-11-11 的 `qbankStem` 又是一次，
+ * 表现是运行期 `client.qbankStem is not a function`）。
+ *
+ * 成因是结构性的：`createToolClient()` 是**手写**门面（明文禁止改成生成式，
+ * 为的是保住 ADR 注释），所以每加一个工厂方法就得记得手抄一行。
+ * 这个用例把「记得手抄」变成机器守着的条件 —— 少一个方法，这里当场红。
+ */
+describe('门面接缝：createToolClient 必须与 createMathDrillClient 同形', () => {
+  it('工厂的每个方法，门面都得有（少一个 = 那个工具出生即坏）', () => {
+    const factory = Object.keys(createMathDrillClient({
+      baseUrl: 'http://127.0.0.1:1', credential: CREDENTIAL, timeoutMs: 1,
+    })).sort()
+    const facade = Object.keys(createToolClient({
+      baseUrl: 'http://127.0.0.1:1',
+      credentialPath: '/nonexistent/agent-credential',
+      credentialEnv: '',
+      timeoutMs: 1,
+    })).sort()
+    const missing = factory.filter((name) => !facade.includes(name))
+    assert.deepEqual(missing, [],
+                     '门面缺方法：工具会注册成功、一调用就 "is not a function"（ADR-032 事故原样）')
+    assert.deepEqual(facade.filter((name) => !factory.includes(name)), [],
+                     '门面多出工厂没有的方法 = 另一半的同型缺陷')
   })
 })

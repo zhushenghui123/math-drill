@@ -21,7 +21,7 @@ import { createMathDrillTools, MATH_DRILL_TOOL_NAMES, MATH_DRILL_WRITE_TOOL_NAME
 export { stripQuestionAnswers, summarizeDaily, summarizeProgress, summarizeReview } from './summarize.js'
 
 /**
- * 造「交给工具的那个客户端门面」——必须是**与 API 工厂同形**的一层（5 读 3 写）。
+ * 造「交给工具的那个客户端门面」——必须是**与 API 工厂同形**的一层（6 读 3 写）。
  *
  * 为什么要单独具名导出（2026-10-11，接缝修复）：这个 wrapper 以前只活在 `apply()` 内部，
  * 测试拿不到它的键 ⇒ 「工厂有、wrapper 没有」这类**接缝缺陷**从两侧都被绕过：
@@ -34,7 +34,7 @@ export { stripQuestionAnswers, summarizeDaily, summarizeProgress, summarizeRevie
  *    与本仓库的审计文化不符；新增方法请**手写**并注明出处 ADR。
  *
  * @param {{baseUrl: string, credentialPath: string, credentialEnv: string, timeoutMs: number}} resolved
- * @returns {object} 与 `createMathDrillClient` 同形的门面（读 5 + 写 3）
+ * @returns {object} 与 `createMathDrillClient` 同形的门面（读 6 + 写 3）
  */
 export function createToolClient(resolved) {
   /** 每次调用现取凭据（轮换后无需重启；文件权限每次校验）。 */
@@ -44,7 +44,7 @@ export function createToolClient(resolved) {
   }
 
   return {
-    // ── 读方法（5）────────────────────────────────────────────
+    // ── 读方法（6）────────────────────────────────────────────
     state: async () => {
       try {
         return await client().state()
@@ -77,6 +77,17 @@ export function createToolClient(resolved) {
     qbankList: async (params) => {
       try {
         return await client().qbankList(params)
+      } catch (error) {
+        throw explain(error, resolved)
+      }
+    },
+    // ADR-032：**单题题面**（"眼睛"的第二格）。不是新端点：模块路由 `/m/qbank/stem`。
+    // 2026-11-11 首测事故：工厂加了 qbankStem，这个手写门面漏了 ⇒ 工具注册成功、调用就
+    //   "client.qbankStem is not a function"。护栏见 tests 的「门面接缝」用例。
+    // 形状即纪律：服务端只收一个 qid，批量会被 400 ⇒ 这里也不给批量入口。
+    qbankStem: async (qid) => {
+      try {
+        return await client().qbankStem(qid)
       } catch (error) {
         throw explain(error, resolved)
       }
