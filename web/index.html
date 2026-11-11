@@ -6,7 +6,9 @@
 <title>研数 · 考研数学 AI 自学系统</title>
 <!-- 界面模式：尽早给 <html> 打上 data-layout（自动识别手机/电脑，也可手动切换） -->
 <script src="js/layout.js"></script>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
+<!-- KaTeX 本地化（0.16.9，MIT）：不再依赖 cdn.jsdelivr.net —— 移动端/受限网络取不到 CDN 时
+     公式会全部退化成 LaTeX 原文（app.js 的 katexOK() 降级路径）。见 assets/vendor/katex/LICENSE。 -->
+<link rel="stylesheet" href="assets/vendor/katex/katex.min.css">
 <link rel="stylesheet" href="assets/style.css">
 <!-- 手机版样式层：全部规则锁在 html[data-layout="mobile"] 下，电脑端一次都不命中 -->
 <link rel="stylesheet" href="assets/mobile.css">
@@ -65,7 +67,7 @@
 <div id="toast-root"></div>
 <!-- 打印专用容器：屏幕上 display:none，打印时只显示它。放在 body 直接子级是为了能用 body > *:not(#print-root) 一刀切。 -->
 <div id="print-root"></div>
-<script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
+<script src="assets/vendor/katex/katex.min.js"></script>
 <!-- 唯一存储桥：必须在其它脚本之前（app.js 启动时会用它读缓存与对账） -->
 <script src="js/api.js"></script>
 <script src="js/sm2.js"></script>

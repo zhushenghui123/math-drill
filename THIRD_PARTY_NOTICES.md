@@ -5,7 +5,7 @@
 | 组件 | 来源 | 许可 | 处置 |
 |---|---|---|---|
 | kaoyan-math-tutor（fork 基线） | 111wukong | MIT | 继承，见 `ATTRIBUTION`（含 commit pin） |
-| KaTeX（前端公式渲染） | 上游随附 | MIT | 随 fork 继承 |
+| KaTeX（前端公式渲染） | 上游随附 | MIT | **0.16.9 已入仓内置**：`web/assets/vendor/katex/`（`katex.min.js` + `katex.min.css` + 20 个 `*.woff2` 字体 + `LICENSE`）。不再走 `cdn.jsdelivr.net` —— 移动端/受限网络取不到 CDN 时公式会全部退化成 LaTeX 原文 |
 
 ## 明确排除
 

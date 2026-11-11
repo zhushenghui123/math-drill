@@ -59,16 +59,18 @@ let html = fs.readFileSync(path.join(REPO, 'index.html'), 'utf8');
 html = html.replace(/ data-page-node-id="[^"]*"/g, '');                       // 去掉预览工具注入的噪声
 html = html.replace(/(src|href)="(?!https?:|#)([^"]+)"/g, '$1="../$2"');      // 相对路径上跳一层
 
-// 掐掉 KaTeX 的 CDN 依赖：没网时那个请求会一直挂着，页面永远停在 loading，
+// 掐掉 KaTeX 的依赖：没网时那个请求会一直挂着，页面永远停在 loading，
 // 测试就成了在测网络而不是测代码。给个本地 stub 顶上。
+// 0.16.9 起 KaTeX 已本地化（assets/vendor/katex/），这里仍按"任何带 katex 的 script"
+// 匹配 —— CDN 与本地路径都能命中，免得 index.html 换个引用方式就把测试打红。
 html = html.replace(/<link[^>]*katex[^>]*>\s*/gi, '');
-html = html.replace(/<script src="https:\/\/cdn\.jsdelivr\.net[^"]*katex[^"]*"><\/script>/gi,
+html = html.replace(/<script src="[^"]*katex[^"]*"><\/script>/gi,
   `<script>
 window.katex = {
   renderToString: function (tex) { return '<span class="katex-stub">' + String(tex) + '</span>'; }
 };
 </script>`);
-if (!/katex-stub/.test(html)) throw new Error('没能替换掉 KaTeX CDN —— index.html 结构变了？');
+if (!/katex-stub/.test(html)) throw new Error('没能替换掉 KaTeX 引用 —— index.html 结构变了？');
 
 const collector = `<script>
 window.__errors = [];
