@@ -214,8 +214,10 @@ export function summarizePick(payload, filters = {}) {
  *   ① 一次一题：接口形状只收一个 qid（批量在服务端就 400），这里也不拼循环；
  *   ② 不含答案：`answer`/`analysis` 在服务端的列白名单里**根本不存在**；本函数也**逐字段取**、
  *      不做 `{...payload}` 展开 —— 万一上游哪天塞进来，这里也不会把它带进模型上下文；
- *   ③ 原样输出 `stem`：不转义、不截断、不包代码围栏 —— 题库源码本身就是 `$...$` 行内 /
- *      `$$...$$` 块级 LaTeX，模型要读的是条件原文。
+ *   ③ 原样输出 `stem`：不转义、不截断、不包代码围栏 —— 模型要读的是条件原文。
+ *      ⚠️ **但别假设带定界符**（2026-11-12 实测更正）：语料 6120 题里只有 70 题（1.1%）含 `$`，
+ *      907 题（15%）含 LaTeX 反斜杠命令，绝大多数是**裸源码与中文混排**（`F_{1}(x)`、`\begin{vmatrix}`）。
+ *      源头解析器（ADR-021 前的 OCR/解析产物）没做定界，本接口也不替它猜 —— 边界判断留给读者。
  *
  * @param {object} payload - `GET /m/qbank/stem` 的响应。
  * @returns {string} 给模型看的短文本（题面全文 + 一行元数据）。
@@ -234,7 +236,7 @@ export function summarizeStem(payload) {
       + `${q.kidTitle ?? q.kid ?? '考点未知'} ｜ ${difficulty} ｜ ${state}`,
     `题号 ${q.qid} ｜ 题型 ${q.type ?? '未知'}${q.answerType ? `（${q.answerType}）` : ''}`,
     '',
-    '— 题干（LaTeX 源码原样；行内 $…$ / 块级 $$…$$）—',
+    '— 题干（LaTeX 源码原样；**多数不带定界符**，公式与中文混排，边界要自己判断）—',
     String(q.stem ?? ''),
   ]
   const options = q.options
