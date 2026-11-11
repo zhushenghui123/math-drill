@@ -94,8 +94,36 @@
   }
   function confirmDialog(msg) { return window.confirm(msg); }
 
-  /* ============ 数学渲染（KaTeX CDN，失败则降级原文） ============ */
-  function katexOK() { return typeof window.katex !== 'undefined' && window.katex.renderToString; }
+  /* ============ 数学渲染（KaTeX 本地化，失败则降级原文） ============ */
+  /* 字体闸（2026-11-12 实测事故 · ADR-033）：
+     KaTeX 画「≠」不是画一个字，而是把字体私有区的斜线字形 U+E020 叠在「=」上
+     （`.rlap` 覆盖层）。**字体没加载时那个私有区字形什么都不画** ⇒ 屏幕上只剩「=」，
+     数学含义被静默改掉（`f(x)≠0` 变成 `f(x)=0`）——比排版丑严重得多。
+     判据：字体没到位就不让 KaTeX 上，退回原文（宁可看到 `\neq 0`，也不许看到 `=0`）。 */
+  var katexFontWarned = false;
+  function katexFontsReady() {
+    try {
+      var f = document.fonts;
+      if (!f || !f.check) return true;           // 没有 Font Loading API（老浏览器 / jsdom）→ 保持原行为
+      if (f.status === 'loading') return true;    // 首屏还在下载：先按可用处理，免得闪一片原文
+      return !!f.check('16px KaTeX_Main');
+    } catch (e) { return true; }
+  }
+  function katexOK() {
+    if (!(typeof window.katex !== 'undefined' && window.katex.renderToString)) return false;
+    if (katexFontsReady()) return true;
+    if (!katexFontWarned) {
+      katexFontWarned = true;
+      try { console.warn('[math-drill] KaTeX 字体未加载：公式退回原文显示（避免 ≠ 静默退化成 =）'); } catch (e) {}
+      try { toast('公式字体没加载上，符号可能失真 —— 强制刷新一下（Ctrl+Shift+R）', 'no'); } catch (e) {}
+    }
+    return false;
+  }
+  /* 字体下载失败是在首屏渲染之后才知道的（那时页面已经画错了）⇒ 字体一落定就复核一次，
+     好让用户当场看到「去刷新」的提示，而不是带着一个假的「=0」做题。 */
+  if (typeof document !== 'undefined' && document.fonts && document.fonts.ready && document.fonts.ready.then) {
+    document.fonts.ready.then(function () { katexOK(); }).catch(function () {});
+  }
   function renderFormula(tex, display) {
     if (katexOK()) {
       try {
