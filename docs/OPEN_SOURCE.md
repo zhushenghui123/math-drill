@@ -27,7 +27,7 @@
 > README 结构 = 顶部图 + `# emoji 标题 · 中文副标题` + 一行 pitch（含英文关键词行）+ 徽章行
 > + 目录 + ✨特性/🖼️形态/🚀快速开始/🏗️架构/🧩开发/🔒安全/❓FAQ/🗺️路线图/📜致谢与许可。
 > **账号**：`zhushenghui123`（他公开项目用的身份就是这个 handle，不露真名）。
-> ✅ 已按此风格重写 `README.md`（本轮提交）；⏳ 待补 `README_EN.md` 与 `docs/screenshots/*.png`。
+> ✅ 已按此风格重写 `README.md`（本轮提交）；✅ 2026-12-16 补三张 **fixture 实例**截图（`docs/screenshots/01-today.png` · `02-qbank.png` · `03-detail.png`：`generators/` 固定 seed 产物 + 独立 data 目录，画面无真题原文 / 凭据 / IP / 真名）；⏳ 仍待补 `README_EN.md`。
 
 1. **GitHub 账号与仓库名**：发布到哪个账号（个人 / 组织）？仓库名 `math-drill` 还是别的（如 `yanshu`）？
 2. **基础设施标识**：

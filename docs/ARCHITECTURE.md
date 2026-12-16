@@ -725,6 +725,10 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │   ├── tmpfiles.d/                # 日志与状态文件的权限位（§13.3⑤ 的脱敏配套）：math-drill.conf
 │   └── dsh-math/                  # ★ 服务器上的「数学 DSH」实例：README（形态表 · 已知缺口更正 · 复验命令）+ dsh-math.service + setup.sh（幂等脚本）
 ├── docs/                          # ARCHITECTURE / DECISIONS / JUDGE_CONTRACT / BOUNDARY / CORPUS_PLAN / CORPUS_REPAIR_METHOD / DATA_PIPELINE / IMPLEMENTATION_BRIEF / MODULE_TEMPLATE / OPEN_SOURCE（10 篇，全）
+│   └── screenshots/               # README 的三张 fixture 实例截图：`generators/` 固定 seed 产物 + 独立 data 目录；画面无真题原文 / 凭据 / IP / 真名
+│       ├── 01-today.png           #   今日题单
+│       ├── 02-qbank.png           #   题库（三维筛选）
+│       └── 03-detail.png          #   题目详情（题面 + 作答与 Agent 复盘）
 ├── data/                          # 运行时数据（.gitignore：data/、*.db、*.db-wal）
 ├── references/                    # 调研/对拍留档（含版权样本）——**.gitignore 排除，不入版本控制**（与 data/ 同待遇，v2.8 消解与 H8「版权数据零入仓」的冲突；不进仓库即不进远端）
 ├── patches/                       # fork 上游补丁留痕（ADR-006 / §10.1；Phase 1 为空占位目录）
