@@ -255,6 +255,7 @@ math-drill/                    ← 工作名（命名开放：可换 kanm-drill 
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| **v2.73** | 2026-12-16 | **Caddy 鉴权追平（K1 · P0 线上洞）**：仓内 `deploy/caddy.block` 的 3 处 `@browser { not header Authorization * }` 条件豁免（`math.*` 主 handle / `math-dsh.*` / `dsh.*`）全部删掉 → 无条件 `forward_auth`。该 matcher **只判断头存在、不校验有效性**，带 `Authorization: x` 即绕过 Authelia；`dsh.*` 下游 `go-redirect.py` 零鉴权、直接回含明文 launch token 的跳转页。线上 **2026-12-03** 已修（10 站点块 × 443/8443），仓内模板是**漂移**的旧版 —— 本轮对齐。同时重启 `dsh-math`（11-11 起未换）与 `dsh-eng`（10-30 起未换）**轮换 launch token**；线上复测 443/8443 假头全 401、无 token 泄露；片段用 `caddy validate` 验过（Valid configuration）。§12.2 示例同步去掉 `@browser` |
 | **v2.72** | 2026-12-16 | **教练顶栏承接会话：撤掉 240px 常驻会话侧栏（段 6）** —— 根因：整站是浅色 token 体系，浏览器一开强制暗色，导航那种 token 玻璃被整体反色，而 `bg-white/60 + backdrop-blur-xl` 这层**硬写**的半透明白被单独反色 ⇒ 一整条 `#494d4e` 中灰孤岛（**换色号无解**：暗色号在浅色模式下又成黑条）。改法：会话选择收进顶栏 `CoachSessionMenu`（base-ui Popover：当前会话带 `aria-current` 的圆角块、行内重命名/删除、↑↓ 行间移动、Esc 收起回焦、打开时焦点落在当前会话行、窄屏图标常显因为触屏没有 hover、列表 `max-h-[min(56vh,420px)]` 可滚）+「＋ 新建对话」进顶栏（窄屏只留图标）；删掉 `aside` / `sidebarCollapsed` / `PanelLeft` / 窄屏 `Dialog` 抽屉 / `coach-drawer-trigger`（净减 1 个组件文件 + 约 90 行）；窄屏把统计糖丸让位给「新建」。测试：`CoachPage.test.tsx` 7 处适配（4 处用 `openSessionMenu` 助手先开下拉再点行、3 处改等 `coach-session-trigger` 当 gate-ready 信号）+ 新增 `CoachSessionMenu.test.tsx`（6 条：默认无行/aria-current/↑↓ 焦点/点选即收/行内改名/409 就地提示）⇒ vitest **615** 项 / 38 文件；反向验证：强制暗色截图整屏只剩一种深色面，1255px 与 390px 两档实拍通过 |
 | **v2.71** | 2026-12-16 | **教练（agent-v2）并入控制台：前并后分（ADR-057）**：第 6 个侧栏入口 `#/coach`（懒加载 `CoachPage` chunk）+ `CoachProvider` 顶层保活 + 站内深链（`coachRoute`，只预填不发送）+ 反代身份闸（`--require-proxy-user`，缺失 401 / 不符 403）+ Caddy `/coach-api/*` 段（`request_header -Remote-*` → Authelia `forward_auth` → `uri strip_prefix` → 8770、`flush_interval -1`）；vitest **609** 项 / 37 文件；`katex` 单份 0.16.47、仍唯一 `vendor-katex` chunk |
 | **v2.70** | 2026-12-16 | **教材三本：L2 + 跨书融合 + 部分判定（ADR-056，按 YG 指示止步）**：三本全量 L2（结构/分轨）+ `fuse_textbook` 匹配 351/287/246（补 884 条 analysis，`cross_book`）· 可练性 16 批里跑了 7 批 → jiaocai-1 **158** / jiaocai-2 **62** agent_rated · 未跑 9 批（已切好）· 练池 **3661** · quanjie-2 盲抽 clean 26/minor 24/fatal 0 |
@@ -816,12 +817,11 @@ math.zhu2006.xyz {
         }
     }
 
-    # 研数（math-drill）主应用：浏览器走登录页；带 Authorization 头的服务间请求（DSH 插件）绕过（ADR-021）
+    # 研数（math-drill）主应用：**无条件** forward_auth
+    # （2026-12-03 线上安全修复：原 `@browser { not header Authorization * }` 只判断"有没有这个头"、
+    #   不校验有效性 ⇒ 任何 `Authorization: x` 都能绕过 Authelia。线上已改，本示例同步）
     handle {
-        @browser {
-            not header Authorization *
-        }
-        forward_auth @browser 127.0.0.1:9091 {
+        forward_auth 127.0.0.1:9091 {
             uri /api/authz/forward-auth
             copy_headers Remote-User Remote-Groups Remote-Email Remote-Name
         }
@@ -837,6 +837,14 @@ math.zhu2006.xyz {
 >    `uri strip_prefix` 与 `rewrite` 必须在 `forward_auth` **之后**（否则 Authelia 校验的路径就不对了）；
 > ③ `flush_interval -1` 是 SSE 的必要条件 —— 少了它教练的流式输出会攒成一坨再吐。
 > 改完照 §12.x 的操作纪律走：先 `caddy validate` 再 `caddy reload`，**不碰** `docker compose up -d`。
+>
+> **v2.73（2026-12-16）· 安全追平**：仓内 `deploy/caddy.block` 一直留着 3 处 `@browser` 条件豁免
+> （`math.*` 主应用 handle / `math-dsh.*` / `dsh.*`），而线上 **2026-12-03 已全部改成无条件 `forward_auth`**
+> （10 个站点块 × 443/8443 两块全改；`dsh.*` 曾是最高危的那个 —— 下游 `go-redirect.py` 零鉴权，
+> 带任意 `Authorization` 头即可拿到含明文 launch token 的跳转页）。本轮把仓内片段与线上对齐，
+> 并把 `dsh-math` / `dsh-eng` 重启以**轮换**自 11-11 / 10-30 起就没换过的 launch token（事故现场与处置见 `deploy/caddy.block` 的 `dsh.zhu2006.xyz` 块注释）。
+> 教训：**一个域名有 N 个站点块**（443 + 8443），改鉴权按块改、按块验；仓内模板与线上配置**会漂移**，
+> 每次动鉴权都要顺手核对 `deploy/caddy.block` 与线上真身。
 
 **操作纪律**：① 改前 `cp Caddyfile Caddyfile.bak-<date>` **并记录原文件 `sha256sum`**（用于回滚校验，见 §12.4⑩）（该目录已 git 化，改动可回滚）② 只追加，不动 `obsidian.*` / `reader.*` 两块 ③ **先 validate 再 reload**：`docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile` 绿了，才执行 `docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile` ④ **只准**上面的 `caddy reload` 或 `docker restart <caddy 容器名>`；**禁止 `docker compose up -d` / `docker compose restart` 一类全栈操作**（可能连带重建 CouchDB / dsh-web 容器，直接违反「不得改动既有服务」）⑤ 失败立刻回滚备份。
 **DNS（决策人手动）**：Cloudflare 加 `math.zhu2006.xyz` A 记录 → `<your-server>`，**DNS only（灰云）**（与既有规范一致，避免 CF 代理干扰）。

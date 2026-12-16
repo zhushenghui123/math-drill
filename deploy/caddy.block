@@ -6,6 +6,11 @@
 #
 # 操作纪律（§12.2）：改前备份 + 记 sha256 → caddy validate 绿 → caddy reload → 失败即回滚；
 # **禁止** docker compose up -d（会连带重建 CouchDB / dsh-web）。
+#
+# ⚠️ 本文件是**片段**（4 个站点块），线上 /root/obsidian-livesync/Caddyfile 现有 16 块
+#    （上述 4 块的 443 版 + 全部 8443 版等）。2026-12-16 把 3 处 `@browser` 条件豁免同步为
+#    线上的无条件 forward_auth —— 见 dsh.zhu2006.xyz 块里的 K1 说明。
+#    线上还有 `@static` 长缓存、`encode zstd gzip`、8443 站点块等**未纳入本片段**（另单追平）。
 
 math.zhu2006.xyz {
 	tls {
@@ -34,13 +39,13 @@ math.zhu2006.xyz {
 		}
 	}
 
-	# 研数（math-drill）主应用：保持原样
+	# 研数（math-drill）主应用
+	# ⚠️ 2026-12-03 线上安全修复：此处原为 `@browser { not header Authorization * }` 条件豁免
+	#    （ADR-021 想给"带 Authorization 的服务间请求"放行），但该 matcher 只判断「有没有这个头」、
+	#    **不校验其有效性** ⇒ 任何客户端带 `Authorization: x` 就绕过 Authelia。
+	#    线上已改为**无条件** forward_auth；本片段同步（2026-12-16）。
 	handle {
-		# 浏览器走登录页；带 Authorization 头的**服务间请求（DSH 插件）绕过它**（ADR-021）
-		@browser {
-			not header Authorization *
-		}
-		forward_auth @browser 127.0.0.1:9091 {
+		forward_auth 127.0.0.1:9091 {
 			uri /api/authz/forward-auth
 			copy_headers Remote-User Remote-Groups Remote-Email Remote-Name
 		}
@@ -62,11 +67,8 @@ math-dsh.zhu2006.xyz {
 	tls {
 		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
 	}
-	# 浏览器走登录页；带 Authorization 头的服务间请求绕过（ADR-021 同款）
-	@browser {
-		not header Authorization *
-	}
-	forward_auth @browser 127.0.0.1:9091 {
+	# ⚠️ 同上：原 `@browser` 条件豁免已去掉（2026-12-03 线上修复 / 2026-12-16 同步进本片段）
+	forward_auth 127.0.0.1:9091 {
 		uri /api/authz/forward-auth
 		copy_headers Remote-User Remote-Groups Remote-Email Remote-Name
 	}
@@ -82,10 +84,13 @@ dsh.zhu2006.xyz {
 	tls {
 		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
 	}
-	@browser {
-		not header Authorization *
-	}
-	forward_auth @browser 127.0.0.1:9091 {
+	# ⚠️ **本块是 K1（P0）事故现场**：原 `@browser { not header Authorization * }` 让
+	#    «带任意 Authorization 头» 的请求绕过 Authelia，直达 39196 拿到**含明文 launch token**
+	#    的自跳转页面（go-redirect.py 自身零鉴权）。线上 2026-12-03 已改为无条件 forward_auth
+	#    （443 + 8443 两块都改），2026-12-16 同步进本片段。
+	#    一键入口只给人用、从不需要服务间调用 ⇒ 没有任何理由保留豁免。
+	# ⚠️ 一个域名有 N 个站点块（443 / 8443 各一份），改鉴权必须**按块改、按块验**。
+	forward_auth 127.0.0.1:9091 {
 		uri /api/authz/forward-auth
 		copy_headers Remote-User Remote-Groups Remote-Email Remote-Name
 	}
