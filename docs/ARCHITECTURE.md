@@ -255,6 +255,7 @@ math-drill/                    ← 工作名（命名开放：可换 kanm-drill 
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| **v2.74** | 2026-12-16 | **语料矫正方法论 v2 入仓（ADR-059）**：`docs/CORPUS_REPAIR_METHOD.md` 从「线代 676 题复盘」重写为**跨书通用版**（八本跑完后的账）—— 五层模型（新增 **L0 书契约** 与 **L4 审计**）· RUBRIC2 四条硬判据 + **追加口径表**（编号残字/水印/终式单处 OCR/尾挂尺度）· **回扫纪律**（`agent_rated` ⇔ 三栏 0 KaTeX 错 + 结构硬不变量全过）· **净退率 >10% 触发根因排查** · §0 收工快照（6072 题 / 池 **3661**）· 反模式与挂账；`docs/` 树行补齐 2 篇未入树的文档（CORPUS_PLAN / CORPUS_REPAIR_METHOD；原两行共列 8 篇，并成一行后 10 篇全） |
 | **v2.73** | 2026-12-16 | **Caddy 鉴权追平（K1 · P0 线上洞）**：仓内 `deploy/caddy.block` 的 3 处 `@browser { not header Authorization * }` 条件豁免（`math.*` 主 handle / `math-dsh.*` / `dsh.*`）全部删掉 → 无条件 `forward_auth`。该 matcher **只判断头存在、不校验有效性**，带 `Authorization: x` 即绕过 Authelia；`dsh.*` 下游 `go-redirect.py` 零鉴权、直接回含明文 launch token 的跳转页。线上 **2026-12-03** 已修（10 站点块 × 443/8443），仓内模板是**漂移**的旧版 —— 本轮对齐。同时重启 `dsh-math`（11-11 起未换）与 `dsh-eng`（10-30 起未换）**轮换 launch token**；线上复测 443/8443 假头全 401、无 token 泄露；片段用 `caddy validate` 验过（Valid configuration）。§12.2 示例同步去掉 `@browser` |
 | **v2.72** | 2026-12-16 | **教练顶栏承接会话：撤掉 240px 常驻会话侧栏（段 6）** —— 根因：整站是浅色 token 体系，浏览器一开强制暗色，导航那种 token 玻璃被整体反色，而 `bg-white/60 + backdrop-blur-xl` 这层**硬写**的半透明白被单独反色 ⇒ 一整条 `#494d4e` 中灰孤岛（**换色号无解**：暗色号在浅色模式下又成黑条）。改法：会话选择收进顶栏 `CoachSessionMenu`（base-ui Popover：当前会话带 `aria-current` 的圆角块、行内重命名/删除、↑↓ 行间移动、Esc 收起回焦、打开时焦点落在当前会话行、窄屏图标常显因为触屏没有 hover、列表 `max-h-[min(56vh,420px)]` 可滚）+「＋ 新建对话」进顶栏（窄屏只留图标）；删掉 `aside` / `sidebarCollapsed` / `PanelLeft` / 窄屏 `Dialog` 抽屉 / `coach-drawer-trigger`（净减 1 个组件文件 + 约 90 行）；窄屏把统计糖丸让位给「新建」。测试：`CoachPage.test.tsx` 7 处适配（4 处用 `openSessionMenu` 助手先开下拉再点行、3 处改等 `coach-session-trigger` 当 gate-ready 信号）+ 新增 `CoachSessionMenu.test.tsx`（6 条：默认无行/aria-current/↑↓ 焦点/点选即收/行内改名/409 就地提示）⇒ vitest **615** 项 / 38 文件；反向验证：强制暗色截图整屏只剩一种深色面，1255px 与 390px 两档实拍通过 |
 | **v2.71** | 2026-12-16 | **教练（agent-v2）并入控制台：前并后分（ADR-057）**：第 6 个侧栏入口 `#/coach`（懒加载 `CoachPage` chunk）+ `CoachProvider` 顶层保活 + 站内深链（`coachRoute`，只预填不发送）+ 反代身份闸（`--require-proxy-user`，缺失 401 / 不符 403）+ Caddy `/coach-api/*` 段（`request_header -Remote-*` → Authelia `forward_auth` → `uri strip_prefix` → 8770、`flush_interval -1`）；vitest **609** 项 / 37 文件；`katex` 单份 0.16.47、仍唯一 `vendor-katex` chunk |
@@ -723,8 +724,7 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │   ├── authelia/                  # ★ 边缘鉴权（ADR-021）：服务器文件布局 / docker run 命令 / 开户改密 / 回滚（README 只有模板，密钥与用户文件永不入仓）
 │   ├── tmpfiles.d/                # 日志与状态文件的权限位（§13.3⑤ 的脱敏配套）：math-drill.conf
 │   └── dsh-math/                  # ★ 服务器上的「数学 DSH」实例：README（形态表 · 已知缺口更正 · 复验命令）+ dsh-math.service + setup.sh（幂等脚本）
-├── docs/                          # ARCHITECTURE / JUDGE_CONTRACT / BOUNDARY / DATA_PIPELINE / OPEN_SOURCE
-│                                  #   / MODULE_TEMPLATE / IMPLEMENTATION_BRIEF / DECISIONS
+├── docs/                          # ARCHITECTURE / DECISIONS / JUDGE_CONTRACT / BOUNDARY / CORPUS_PLAN / CORPUS_REPAIR_METHOD / DATA_PIPELINE / IMPLEMENTATION_BRIEF / MODULE_TEMPLATE / OPEN_SOURCE（10 篇，全）
 ├── data/                          # 运行时数据（.gitignore：data/、*.db、*.db-wal）
 ├── references/                    # 调研/对拍留档（含版权样本）——**.gitignore 排除，不入版本控制**（与 data/ 同待遇，v2.8 消解与 H8「版权数据零入仓」的冲突；不进仓库即不进远端）
 ├── patches/                       # fork 上游补丁留痕（ADR-006 / §10.1；Phase 1 为空占位目录）
