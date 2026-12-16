@@ -34,7 +34,7 @@
 
 **题库与练题**
 - 自建语料：教材/习题集/真题经 OCR → 切题 → 知识点映射 → 入库（**语料本身不入仓**，入仓的是生成器与格式契约）；**入库后的矫正方法论**（乱码噪声 / 错切错标 / 错判 / 假绿闸）见 [`docs/CORPUS_REPAIR_METHOD.md`](docs/CORPUS_REPAIR_METHOD.md)
-- 题库 **6072 题**（截至 2026-12），其中**可练池 3661 题**（练习池 = 经过结构 / 渲染 / 可练性三道闸的那部分）；难度分 1（入门）/ 2（基础）/ 3（进阶）/ 4（挑战）
+- 题库 **6072 题**（截至 2026-12），其中**可练池 3661 题**（练习池 = 经过结构 / 渲染 / 可练性三道闸的那部分）；难度分 **D1 基础 / D2 常规 / D3 进阶 / D4 压轴**（界面上就是这么标的）
 - 题库页三维筛选：**章 / 状态 / 按考点**；每题一张卡，点进详情看难度系数与复盘
 - 没做过只给题面；做过的题给「agent 评」——判分依据（题面/答案/题库难度）一个字都不动
 - **错题按 SM-2 排期**：做错的题进复习队列，按到期时间排序，不靠「凭感觉回头翻」
@@ -45,9 +45,9 @@
 - 每道题可点「报错」，进反馈队列（人工/agent 都看得到）
 
 **控制台**
-- 六个入口：**今日 / 刷题 / 题库 / 错题与复习 / 知识树 / 教练**（教练受构建开关控制，见下）
+- 入口：**今日 / 刷题 / 题库 / 错题与复习 / 知识树**（五项）+ **教练**（第六项，受构建开关 `VITE_COACH_ENABLED=1` 控制，**默认关**）
 - React 19 + Vite + TypeScript + Tailwind 4，macOS 材质语汇（磨砂侧栏 / 发丝线 / 四层微阴影）；`KaTeX` 渲染公式
-- 移动端按 390px 视口设计过（底部 Tab 六项），桌面端是侧栏 + 画布的 Split View
+- 移动端按 390px 视口设计过（底部 Tab：默认五项；开了教练是六项），桌面端是侧栏 + 画布的 Split View
 
 **多用户与 agent**
 - 邀请制开户 + 边缘鉴权（Authelia）；**每人一套**作答、笔记、题库标记，互不可见
@@ -76,20 +76,26 @@
 
 只依赖 **Python 3.12+**（服务端）与 **Node 22+**（构建前端 / 跑测试）。
 
-```bash
-# 1) 起服务（绑定与数据目录只读 config/server.toml，没有 env/CLI 覆盖）
-cp config/server.example.toml config/server.toml   # 改 data_dir / 端口
-MATH_DRILL_TOKEN_FILE=/path/to/token python3 -m bridge.api
+**顺序不能换**：`bridge` 是 **fail-closed** 的 —— 静态根里没有 `index.html` 就拒绝启动，
+所以「先建库、再构建前端、最后起服务」。
 
-# 2) 建库（本地开发：--repo 必须指向本仓，否则会写生产路径）
+```bash
+# 1) 改配置：config/server.toml 已在仓里，只需改这一行（`data_dir`；端口同文件）
+#    ⚠️ 不要 `cp config/server.example.toml config/server.toml` —— 那个 example 只有两行注释，抄了会把配置写空
+#    data_dir = "/var/lib/math-drill"   →   data_dir = "$PWD/data"
+
+# 2) 建库（--repo 必须指向本仓，否则会写到生产路径）
 python3 scripts/db_init.py --repo "$PWD" --data-dir "$PWD/data" --load-kp-js web/js/data-knowledge.js
 python3 scripts/gen_bundles.py --repo "$PWD" --out "$PWD/data/bundle-v1.json"
 python3 scripts/db_init.py --repo "$PWD" --data-dir "$PWD/data" --load-bundle "$PWD/data/bundle-v1.json"
 
-# 3) 构建控制台（`config/server.toml` 的 static_root 指向 frontend/dist，必须先构建）
+# 3) 构建控制台（`static_root` 指向 frontend/dist，不构建起不来）
 cd frontend && npm ci && npm run build && cd ..
 
-# 4) 打开 http://127.0.0.1:8081/ （手机浏览器同网段也能用）
+# 4) 起服务（token 只从文件读；`MATH_DRILL_TOKEN_FILE` 未设/为空 → 拒绝启动）
+MATH_DRILL_TOKEN_FILE=/path/to/token python3 -m bridge.api
+
+# 5) 打开 http://127.0.0.1:8081/ （手机浏览器同网段也能用）
 ```
 
 > 只想看旧版零构建界面？把 `config/server.toml` 的 `static_root` 改回 `"web"` 即可 ——
@@ -100,7 +106,7 @@ cd frontend && npm ci && npm run build && cd ..
 ```bash
 python3 scripts/refcheck.py                      # 文档自洽（C1–C4）
 python3 scripts/refcheck.py --selftest           # 护栏自己的负例自测
-python3 scripts/corpus_audit.py                  # 语料审计（24 条断言）
+python3 scripts/corpus_audit.py --db "$PWD/data/math-drill.db"   # 语料审计（24 条断言；--db 必给，默认值是作者本机路径）
 python3 -m unittest discover -s tests            # 后端 276 项
 node web/tests/run-all.js                        # 旧版前端 647 项
 cd frontend && npm run typecheck && npm test     # 新控制台 615 项 / 38 文件
@@ -140,14 +146,14 @@ cd dsh/math-drill-plugin && node --test tests/*.test.mjs   # 插件 33 项
 
 ## 🎓 教练（可选的下一层）
 
-控制台里有第 6 个入口 **教练**（`/coach`）——一个把「讲题 / 排题 / 写回」串成对话的 agent 前端：
+控制台里有第 6 个入口 **教练**（`#/coach`）——一个把「讲题 / 排题 / 写回」串成对话的 agent 前端：
 
 - **可选、且默认关**：构建期开关 `VITE_COACH_ENABLED=1` 才出现。没开就没有这个入口、路由也不注册（fail-closed）
 - **前并后分**：前端在 `frontend/src/coach/`（与其它页面同一套壳、同一个路由）；**后端是独立进程**，
   经同源前缀 `/coach-api/*` 反代过去（见 `deploy/caddy.block`），本仓不放它的代码
 - **流式对话**：SSE 逐帧渲染（思考块 / 工具卡片 / 正文），公式走 KaTeX；切到别的页面不中断
 - **写操作要人批**：agent 想写难度 / 评语 / 题单时，先弹审批条（「批准本次」/「拒绝」）；拒绝会明确显示「已拒绝」而不是「失败」
-- **站内深链**：题库详情页点「请教练讲这题」→ 跳到 `/coach?qid=…`，**只预填不自动发送**
+- **站内深链**：题库详情页点「请教练讲这题」→ 跳到 `#/coach?qid=…`，**只预填不自动发送**
   （GET 参数不许触发模型调用 —— 那是计费型 CSRF）
 - **鉴权同源**：随控制台一起过边缘鉴权；后端侧还有一层「代理身份」闸（缺头 401 / 不符 403）
 
@@ -219,7 +225,7 @@ Node 只在**构建期**用（`npm run build` 出静态产物）。跑起来的�
 而不是判定侧；这也是它能长时间稳定跑的原因。
 
 **手机能用吗？**
-能，控制台按 390px 视口设计过（底部六项 Tab；窄屏下公式块可横向滚动）。
+能，控制台按 390px 视口设计过（底部 Tab 默认五项、开教练六项；窄屏下公式块可横向滚动）。
 
 **能不用 DSH 吗？**
 能。DSH 插件只是**一个客户端**；控制台本身自带 HTTP API（Bearer 鉴权），谁都能接。
