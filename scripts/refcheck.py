@@ -33,7 +33,8 @@ from pathlib import Path
 
 TOP_DOMAINS = (
     "core", "bridge", "modules", "generators", "contracts", "config",
-    "web", "dsh", "tests", "scripts", "deploy", "docs", "data", "references", "patches",
+    "web", "frontend", "dsh", "tests", "scripts", "deploy", "docs", "data", "references",
+    "patches",
 )
 ROOT_FILES = ("README.md", "LICENSE", "ATTRIBUTION", "THIRD_PARTY_NOTICES.md", ".gitignore")
 
@@ -55,8 +56,12 @@ FORK_RELATIVE_PREFIXES = ("js/", "css/")
 FORK_RELATIVE_TOKENS = ("index.html",)
 # C1 豁免：别的项目（whale-moe 参照）的文件名
 OTHER_PROJECT_TOKENS = ("bridge/control_api.py",)
-# C1 豁免：gitignore 的运行时目录（内容刻意不入仓，如 data/bundle-v1.json）
-GITIGNORED_PREFIXES = ("data/", "references/")
+# C1 豁免：gitignore 里的**运行时 / 依赖目录**（内容刻意不入仓）
+#   · `data/` `references/` —— 数据集与参考文献（文档里会点名，但不在仓里）
+#   · `frontend/dist/` `frontend/node_modules/` —— 前端构建产物与依赖树（Stage 4.5 补）
+#     ⚠️ 少了 `frontend/dist/` 时，文档里任何一句"产物在 frontend/dist/"都会被判成
+#     "引用了树里没有的路径"，而那是**设计上就不该入仓**的目录。
+GITIGNORED_PREFIXES = ("data/", "references/", "frontend/dist/", "frontend/node_modules/")
 # C1b 豁免：上游继承面文件（BOUNDARY §0 清单；T4/T5 落位，T0 时不存在是正常的）
 PENDING_FORK_FILES = (
     "app.js", "engine.js", "game.js", "cards.js", "classroom.js", "tools.js",
@@ -77,11 +82,14 @@ HISTORICAL_SECTION_MARKERS = ("## 2.", "### 10.B", "## 9. 变更记录", "### 11
 SINGLE_SOURCE_KEYS = (
     "bind_host", "port", "data_dir", "cookie_name", "cookie_ttl_days",
     "api_per_minute", "setup_max_failures", "setup_window_seconds",
+    # Stage 4.5：静态根也是**单源值** —— 它决定"线上跑的是哪套前端"，
+    # 多写一处就是"文档说 A、配置跑 B"（ADR-038 切流时最容易漂的那一格）。
+    "static_root",
     # ⚠️ `tau_days` 已移出（复核报告 缺陷-23）：它是**死参数** —— `core/picker.py` 的签名有它、
     # 函数体一次都没用。挂在单源清单里会给它"有人在用"的假象；接上之后再放回来。
 )
 SINGLE_SOURCE_FILES = ("docs/ARCHITECTURE.md", "config/server.toml", "config/server.example.toml")
-ASSIGN_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^#\n]+?)\s*$")
+ASSIGN_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^#\n]+?)\s*(?:#.*)?$")
 
 # C3
 SHA40_RE = re.compile(r"\b[0-9a-f]{40}\b")
@@ -134,7 +142,9 @@ def _is_ignored(tok: str) -> bool:
         return True
     if tok.startswith(HOST_PATH_PREFIXES) or tok.startswith(PLANNING_PREFIXES):
         return True
-    if tok.startswith(GITIGNORED_PREFIXES):
+    # ⚠️ `_norm_token` 会先 `rstrip("/")`，所以"文档里直接点名目录本身"
+    # （`frontend/node_modules`）永远 startswith 不到带斜杠的前缀 —— 两种形态都认。
+    if any(tok == prefix.rstrip("/") or tok.startswith(prefix) for prefix in GITIGNORED_PREFIXES):
         return True
     if tok in OTHER_PROJECT_TOKENS:
         return True
@@ -248,7 +258,15 @@ def check_c1(repo: Path, docs: Path) -> list[str]:
                 )
 
     # 反向：树里点名的文件必须在磁盘上存在
-    on_disk = {p.name for p in repo.rglob("*") if p.is_file() and ".git" not in p.parts}
+    # ⚠️ 必须排除 `node_modules`（Stage 4.5 审计 P1-6）：
+    #   · 正确性：第三方包里有一堆同名文件（`index.js`、`README.md`…），
+    #     它们会把"树里点名的文件是否存在"这条判据**变成恒真**（假阴性悄悄变多）；
+    #   · 速度：`frontend/node_modules` 动辄几万文件，每次跑护栏都要遍历一遍。
+    on_disk = {
+        p.name
+        for p in repo.rglob("*")
+        if p.is_file() and ".git" not in p.parts and "node_modules" not in p.parts
+    }
     for f in sorted(tree_files):
         if f in PENDING_FORK_FILES:
             continue

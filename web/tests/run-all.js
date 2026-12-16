@@ -41,12 +41,14 @@ for (const f of files) {
   else if (okMatch) { p = parseInt(okMatch[1], 10); fa = 0; }
   else { fa = 1; }                       // 脚本崩了，没输出汇总行
 
+  const zero = (fa === 0 && p === 0);    // 0 项 = 恒绿，不该以 ✓ 混在全绿里
   totalPass += p; totalFail += fa;
   rows.push({ name: f, pass: p, fail: fa, crashed: !okMatch && !badMatch });
 
-  const tag = fa === 0 ? '✓' : '✗';
+  const tag = fa === 0 ? (zero ? '⚠' : '✓') : '✗';
   console.log(tag + ' ' + f.replace(/\.js$/, '').padEnd(18) +
-    (fa === 0 ? p + ' 项' : p + ' 项，失败 ' + fa));
+    (fa === 0 ? p + ' 项' : p + ' 项，失败 ' + fa) +
+    (zero ? '（0 项：跳过或未做任何断言）' : ''));
 
   if (fa !== 0) {
     // 把失败行和崩溃堆栈带出来，不然只看到一个数字没法排查

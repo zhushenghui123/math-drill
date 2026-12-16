@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <!-- `viewport-fit=cover` 是 `env(safe-area-inset-*)` 生效的前提（ADR-038）：
+         不加它，iPhone 的 Home 指示条与刘海区域拿不到安全区数值，底栏会被压住。 -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light" />
+    <title>研数 · 控制台</title>
+    <!--
+      并行前端入口（ADR-034）。两条纪律写在入口里，因为它就是"顺序"的落点：
+
+      ① 路由一律 Hash（`#/drill` 这类）。`bridge/api.py` 的 static_path() 只做
+         「路径 → 文件」，**不做 SPA history fallback** —— HistoryRouter 的深链
+         在刷新时必然 404。这不是风格选择，是静态托管方式决定的。
+      ② KaTeX 的样式与字体**由 npm 包本地打包**（`katex/dist/katex.min.css` 在
+         main.tsx 里 import），**没有**任何 <link href="https://cdn...">。
+         内网/离线必须能跑；而且 ADR-033 的字体闸正是为"字体没到位"准备的。
+    -->
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

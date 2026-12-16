@@ -50,6 +50,7 @@ from core.picker import pick as pick_daily
 REPO = Path(__file__).resolve().parent.parent
 SESSION_MSG = b"md-session-v1"
 AGENT_MSG = b"md-agent-v1"          # 服务间凭据的域分离常量（ADR-015 决策 3；≠ SESSION_MSG）
+MAX_BODY_BYTES = 1 * 1024 * 1024     # 请求体上限：鉴权后防内存读穿（Content-Length 超限即 400）
 
 
 # ---------------------------------------------------------------- 配置与凭据
@@ -177,6 +178,16 @@ class Bridge:
                                    cfg.setup_window_seconds)
         self.static_root = (REPO / cfg.static_root).resolve() if not Path(cfg.static_root).is_absolute() \
             else Path(cfg.static_root).resolve()
+        # **fail-closed 启动校验**（Stage 4.5 审计 P0-2）：静态根里没有 index.html ⇒ 拒绝启动。
+        # 为什么要在**启动时**炸：`static_root` 指向一个还没构建/拷过来的目录时，服务会"起来了但
+        # 首页 404"——线上表现是整站打不开，而 systemd 说 active、日志说"起在 …"，排查方向被带偏。
+        # 早炸晚炸只能选早炸：运维在 `systemctl restart` 当场就能看到原因。
+        if not (self.static_root / "index.html").is_file():
+            raise RuntimeError(
+                f"静态根 {self.static_root} 里没有 index.html —— 拒绝启动。"
+                f"构建产物没拷上去（前端 `npm run build` → rsync `frontend/dist/`），"
+                f"或 config/server.toml 的 static_root 写错了。"
+            )
 
     # ---- 工具
     def cookie_header(self) -> str:
@@ -271,8 +282,13 @@ class Bridge:
         if parts and parts[0] == "tests":              # web/tests/** 一律 403
             return None, HTTPStatus.FORBIDDEN
         candidate = (self.static_root / rel).resolve()
-        if not str(candidate).startswith(str(self.static_root)):
-            return None, HTTPStatus.FORBIDDEN          # 目录穿越
+        # 目录穿越 / **兄弟目录**一律 403。
+        # ⚠️ 旧写法 `str(candidate).startswith(str(root))` 是个真漏洞（Stage 4.5 审计 P0-2）：
+        # 前缀比较不认目录边界，`static_root=/srv/site` 时 `/srv/site-private/x` 也"startswith"
+        # 通过 —— 而 `.resolve()` 已经展开了符号链接，所以一条指向兄弟目录的软链就能读到站外文件。
+        # `is_relative_to()` 按**路径分量**比较，没有这个歧义（Python 3.9+）。
+        if not candidate.is_relative_to(self.static_root):
+            return None, HTTPStatus.FORBIDDEN          # 目录穿越 / 站外符号链接
         if not candidate.is_file():
             return None, HTTPStatus.NOT_FOUND
         return candidate, HTTPStatus.OK
@@ -314,6 +330,9 @@ class Bridge:
         rows = [r for r in self.store.list_attempts(user=user)
                 if float(r.get("ts") or 0) >= since]
         by_qid = {q["id"]: q for q in self.store.list_questions()}
+        # ADR-026：难度取**生效值**（agent 判定优先），与 /api/daily、qbank 同口径。
+        # 只看原生 questions.difficulty（大多为空）⇒ byDifficulty 会把 agent 评过的题全归进 "None"。
+        adiff = self.store.latest_difficulties()
         # ⚠️ `correct` 是**三态**：`1` 对 / `0` 错 / `None` **待自评**（ADR-030）。
         # 旧写法 `bool(r.get("correct"))` 把 None 归进"错"⇒ 同一道题 qbank 列表说"做错了"、
         # 详情说"待自评"；再自评一次还会变成"一次作答计两次、其中一次算错"
@@ -339,7 +358,8 @@ class Bridge:
                 elif not ok:
                     slot["wrong"] += 1
             q = by_qid.get(r.get("qid")) or {}
-            dk = str(q.get("difficulty", "?"))
+            eff = adiff.get(r.get("qid"), {}).get("difficulty", q.get("difficulty"))
+            dk = str(eff if eff is not None else "?")
             slot = diffs.setdefault(dk, {"difficulty": dk, "n": 0, "wrong": 0, "pending": 0})
             slot["n"] += 1
             if pending:
@@ -357,7 +377,8 @@ class Bridge:
             "verdict": r.get("verdict"),
             "user_ms": r.get("user_ms"),
             "type": (by_qid.get(r.get("qid")) or {}).get("type"),
-            "difficulty": (by_qid.get(r.get("qid")) or {}).get("difficulty"),
+            "difficulty": adiff.get(r.get("qid"), {}).get("difficulty",
+                        (by_qid.get(r.get("qid")) or {}).get("difficulty")),
         } for r in rows[-limit:]]
         for slot in list(kids.values()) + list(diffs.values()):
             judged_slot = slot["n"] - slot["pending"]
@@ -538,26 +559,46 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in headers:
             self.send_header(k, v)
         self.end_headers()
+        if getattr(self, "_head_only", False):
+            return                      # HEAD = GET 的头 + 空 body（Content-Length 仍是 GET 的值）
         self.wfile.write(data)
 
     def _send_file(self, path: Path):
         self._responded = True
+        # 后缀统一小写再查表（Stage 4.5）：`.PNG` / `.HTML` 这类大写后缀在磁盘上真实存在
+        # （OCR 语料与打包工具都会产出），大小写敏感地查表会静默落 octet-stream ——
+        # 对 `.html` 更是会漏掉下面的 no-cache，退化成白屏那条路。
+        suffix = path.suffix.lower()
         ctype = {
             ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
             ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8",
             ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon",
-        }.get(path.suffix, "application/octet-stream")
+            # ADR-034：frontend/dist 的构建产物需要这两行。缺了会退回 octet-stream ——
+            # 字体被浏览器**静默不应用**（ADR-033 同类失效），.mjs 被 ESM 加载器拒收。
+            ".woff2": "font/woff2", ".woff": "font/woff", ".ttf": "font/ttf",
+            ".webp": "image/webp", ".mjs": "text/javascript; charset=utf-8",
+        }.get(suffix, "application/octet-stream")
         data = path.read_bytes()
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", ctype)
+        # HEAD 也要给出**与 GET 相同**的 Content-Length（`curl -I` 的验收就靠它），只是不发 body
         self.send_header("Content-Length", str(len(data)))
+        # ADR-038：**HTML 一律 no-cache**。生产 Caddy 给 `/assets/*` 打了 `immutable` 长缓存，
+        # 而 `index.html` 引用的 chunk 名带内容哈希 —— 发版后浏览器若拿旧 HTML，就会去拉
+        # 已经被删掉的旧 chunk，结果不是"样式旧了"而是**整页白屏**。assets 由哈希兜住，
+        # HTML 只能靠这个头。
+        if suffix == ".html":
+            self.send_header("Cache-Control", "no-cache")
         self.end_headers()
-        self.wfile.write(data)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(data)
 
     def _read_json(self) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
         if n <= 0:
             return {}
+        if n > MAX_BODY_BYTES:
+            raise ValueError(f"请求体过大（上限 {MAX_BODY_BYTES} 字节）")
         try:
             return json.loads(self.rfile.read(n).decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -706,6 +747,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         self._safe_dispatch("GET")
 
+    def do_HEAD(self) -> None:
+        """`curl -I` / 监控探活要用的**只回头不回 body**的 GET（Stage 4.5 审计 P0-2）。
+
+        路由语义故意与 GET 完全一致（`_safe_dispatch` 里把 HEAD 映射成 GET 再记上
+        `_head_only`）：否则 `HEAD /api/daily` 会因为 `method == "GET"` 的判断落到 404，
+        线上验收就会看到一个"GET 好好的、HEAD 说没有"的幽灵 API。
+        ⚠️ 不覆盖 `do_HEAD` 的旧行为是 `socketserver` 直接回 **501** —— 很多人以为"HEAD 不支持，
+        无所谓"，但监控系统/负载均衡探活默认头就是 HEAD，501 会被当成后端挂了。
+        """
+        self._safe_dispatch("HEAD")
+
     def do_POST(self) -> None:
         self._safe_dispatch("POST")
 
@@ -730,9 +782,13 @@ class Handler(BaseHTTPRequestHandler):
           今天 `protocol_version` 是默认的 HTTP/1.0（一连接一请求）所以不会串，
           但将来谁把它改成 HTTP/1.1（看起来像性能优化、不会有测试变红），残留标记就会吞掉
           后续请求的响应 ⇒ 在这里复位，把这个雷拆掉。
-        · 新增 `do_*`（如 `do_DELETE`/`do_HEAD`）**必须**也走本方法（现在只有 GET/POST/PUT）。
+        · 新增 `do_*`（如 `do_DELETE`）**必须**也走本方法（现在 GET/HEAD/POST/PUT 都走）。
+        · **HEAD 映射成 GET**：路由按 GET 走（否则 `HEAD /api/daily` 会落到 404），
+          再由 `_head_only` 把 body 掐掉 —— 头与状态码与 GET 逐字一致。
         """
         self._responded = False
+        self._head_only = method == "HEAD"   # 只发头，不发 body（`_send` / `_send_file` 各查一次）
+        method = "GET" if self._head_only else method
         try:
             self._dispatch(method)
         except sqlite3.OperationalError as exc:

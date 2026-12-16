@@ -84,11 +84,8 @@ def _record_agent_difficulty(store, bank: dict) -> int:
     故这里先取每人/每题的最新值，**只在不同才写**。
     """
     latest: dict[str, int] = {}
-    for r in store.conn.execute(
-        "SELECT qid, difficulty FROM agent_difficulty WHERE id IN "
-        "(SELECT MAX(id) FROM agent_difficulty GROUP BY qid)"
-    ):
-        latest[r["qid"]] = r["difficulty"]
+    for qid, row in store.latest_difficulties().items():
+        latest[qid] = row["difficulty"]
     n = 0
     for q in bank["questions"]:
         d = q.get("agent_difficulty")
@@ -105,6 +102,8 @@ def _record_agent_difficulty(store, bank: dict) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="语料候选 → 控制台库（questions + question_provenance）")
     ap.add_argument("--candidates", required=True)
+    ap.add_argument("--replace-bank", action="store_true",
+                    help="库里已有该 bank 时也照灌（默认拒绝，防止旧候选冲掉清洗/重判成果）")
     ap.add_argument("--data-dir", required=True,
                     help="**必填**：绝不允许默认写到生产库（本 thread 的教训之一）")
     args = ap.parse_args(argv)
@@ -112,6 +111,17 @@ def main(argv: list[str] | None = None) -> int:
     bank = json.loads(Path(args.candidates).read_text(encoding="utf-8"))
     q_rows, p_rows = build_rows(bank)
     store = Store(args.data_dir)
+    # ⚠️ 防覆写锁（2026-12-16 第 4 轮外审）：候选文件里的 stem/verify 是**旧**的
+    # （库里经过 clean_ocr_junk / split / 模型重判之后已经变了），整包灌库会把成果冲回去。
+    if not args.replace_bank:
+        have = store.conn.execute(
+            "SELECT COUNT(*) AS n FROM question_provenance WHERE bank = ?",
+            (bank["bank"],)).fetchone()["n"]
+        if have:
+            print(f"⛔ 库里已有 {have} 条 bank={bank['bank']} 的 provenance —— 整包灌会覆盖现有语料；"
+                  f"确实要重灌请显式加 --replace-bank")
+            store.close()
+            return 1
     n_q = store.load_questions(q_rows)
     n_p = store.record_provenance(p_rows)
     n_d = _record_agent_difficulty(store, bank)

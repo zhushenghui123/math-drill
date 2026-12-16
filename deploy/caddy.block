@@ -11,15 +11,41 @@ math.zhu2006.xyz {
 	tls {
 		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
 	}
-	# 浏览器走登录页；带 Authorization 头的**服务间请求（DSH 插件）绕过它**（ADR-021）
-	@browser {
-		not header Authorization *
+
+	# 教练（agent-v2）后端代理（ADR-057）：
+	# - 不走 @browser 豁免：无条件过 Authelia，阻断「伪造 Authorization + Remote-User」绕过；
+	# - route 块显式锁死顺序：① 剥离客户端自带 Remote-* 头 → ② Authelia forward_auth 写入真实身份 →
+	#   ③ 仅改写前缀 /coach-api → /api（保留 query string）→ ④ 反代 127.0.0.1:8770（flush_interval -1 保 SSE）
+	handle /coach-api/* {
+		route {
+			request_header -Remote-User
+			request_header -Remote-Groups
+			request_header -Remote-Email
+			request_header -Remote-Name
+			forward_auth 127.0.0.1:9091 {
+				uri /api/authz/forward-auth
+				copy_headers Remote-User Remote-Groups Remote-Email Remote-Name
+			}
+			uri strip_prefix /coach-api
+			rewrite * /api{path}
+			reverse_proxy 127.0.0.1:8770 {
+				flush_interval -1
+			}
+		}
 	}
-	forward_auth @browser 127.0.0.1:9091 {
-		uri /api/authz/forward-auth
-		copy_headers Remote-User Remote-Groups Remote-Email Remote-Name
+
+	# 研数（math-drill）主应用：保持原样
+	handle {
+		# 浏览器走登录页；带 Authorization 头的**服务间请求（DSH 插件）绕过它**（ADR-021）
+		@browser {
+			not header Authorization *
+		}
+		forward_auth @browser 127.0.0.1:9091 {
+			uri /api/authz/forward-auth
+			copy_headers Remote-User Remote-Groups Remote-Email Remote-Name
+		}
+		reverse_proxy 127.0.0.1:8081
 	}
-	reverse_proxy 127.0.0.1:8081
 }
 
 # Authelia 自己的登录页（证书同样用 Cloudflare DNS 挑战）

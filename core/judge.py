@@ -180,7 +180,7 @@ def _render(value) -> str:
 def _accepted_forms(value) -> list[str]:
     forms = [_render(value)]
     if isinstance(value, Fraction) and value.denominator == 1:
-        forms.append(f"{value.numerator}/1")
+        forms.append(f"{value.numerator}")
     return forms
 
 
@@ -217,6 +217,13 @@ def judge(raw_answer: str, *, answer_type, canonical: str, q_type: str | None = 
     if q_type == "choice":
         u = norm(raw_answer).replace(" ", "").upper()
         a = norm(canonical).replace(" ", "").upper()
+        # ⚠️ 数据侧的 `answer` 不是单个选项字母时（占位文本 / 空 / 多选题键），这一题**判不了**：
+        # 旧行为直接拿它跟用户输入比 ⇒ 用户选什么都是 `server_false`（2026-12-16 外审实测：
+        # 105 道 choice 因为 answer_type 写成 self_report 全被判错，其中 2 道根本没抄到字母）。
+        # fail-closed：宁可 undecidable（三态里就是 NULL），也不能伪造对错。
+        if a not in ("A", "B", "C", "D"):
+            return {**base, "verdict": Verdict.UNDECIDABLE.value, "correct": None,
+                    "detail": {"reason": "choice-key-missing", "accepted_forms": [a]}}
         if not u:
             return {**base, "verdict": Verdict.UNDECIDABLE.value, "correct": None,
                     "detail": {"reason": "parse_failed", "accepted_forms": [a]}}

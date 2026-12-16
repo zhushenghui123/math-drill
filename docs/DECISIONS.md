@@ -920,3 +920,1189 @@ Chandra 2 的「硬件闸门未验」升级为**已判定不适配**：实测为
 
 **未采纳**：把 `/assets/*` 从 `forward_auth` 摘出去（静态产物公开、数据接口仍受保护）。
 本次真因与鉴权无关，不做这个姿态变更。
+## ADR-034 · 前端并行重建：新增顶层域 `frontend/`（Vite + React 19 + TS + Tailwind v4），先双轨后切流（2026-12-14）
+
+- **背景**：`web/` 是从 fork（`111wukong/kaoyan-math-tutor`）长出来的原生 JS 站点，一次性脚本
+  （`app.js` 3134 行）+ 手写 `md()`/`autoLatex()` + `MDShell` 四成员窄窗。它**能跑**，但三处成本已经
+  反复付账：① 没有类型，`correct` 的三态（1/0/NULL，ADR-030）在四处下游各写一遍 `bool()`，写错一次就是
+  「一次作答计两次且一次算错」；② 渲染层与业务层混在一个文件里，ADR-033 那次事故的直接成因就是
+  「样式表的单类选择器压掉了 KaTeX 的字体栈」——没有 token 体系时，这类事只能靠事后加护栏；
+  ③ 每加一个页面都要手工接 `MDShell`，而 `MDShell` 是刻意开窄的窗，窗一旦变宽纪律就散。
+  2026-12-14 决策人要求：**按生产级前端重建，分四阶段推进，Stage 1 只打地基**。
+- **决策**：
+  1. **新增顶层域 `frontend/`**（本 ADR 是它唯一合法的出生证明；`web/` **一个文件都不动**）。
+     工具链 Vite + React 19 + TypeScript（`strict: true`）+ Tailwind CSS v4；依赖
+     `@tanstack/react-query`、`react-router-dom`、`lucide-react`、`katex`、`@types/katex`、`clsx`、
+     `tailwind-merge`；测试 `vitest` + `@testing-library/react` + `jsdom`。
+  2. **构建静态产物、交付方式不变**：`npm run build` 产出 `frontend/dist/`（.gitignore 忽略），
+     生产由 `bridge/api.py` 的静态面托管 —— **不引入 Node 运行时**、不加反代、不加第二个端口
+     （§11.5 的「单 HTTP 出口」对**后端**的要求不变）。
+  3. **先双轨、后切流**：`config/server.toml` 的 `static_root` **保持 `web` 不变**（§13.2 单源）。
+     切流是 Stage 4 的独立动作，届时同批改 §13.2 表 + §11.9 树注 + 本 ADR 的「已切流」标记。
+  4. **必须 Hash 路由**：`bridge` 的 `static_path()` 只做「路径 → 文件」，**不做 SPA history fallback**
+     ⇒ 任何 `HistoryRouter` 的深链都会 404。故 `HashRouter`（`#/drill` 这类）是**结构约束**，
+     不是风格选择；新增路由一律走 `#/`。
+  5. **单 HTTP 出口纪律平移到 `frontend/src/api/client.ts`**（`web/js/api.js` 那条纪律的同构写法）：
+     全前端只有它允许 `fetch`；`credentials: 'same-origin'`；401/409/429/503 统一收敛成结构化
+     `ApiError`。`stampSections()` 的行为与旧 `web/js/api.js` **逐字节兼容**（只在缺 `updated_at` 时补
+     `Date.now()`、同一次 PUT 共用同一个时间戳、`attempts` 不写回 blob —— ADR-007/ADR-028）。
+  6. **Design Token 走「学术出版物」语感**（反 AI 感：无渐变、无紫色、无大投影、无卡片套娃，
+     靠排版层级与 1px 发丝线分隔）。ADR-033 的禁令**继承到新样式表**：`--font-serif` 永远不进
+     `.katex` 类选择器；字体闸 `katexFonts.ts` 按原状态机迁移（主动 `fonts.load()` 探测 + pending 放行
+     + 二维数组展平）。KaTeX 与字体**由 npm 包本地打包**，不引任何外链 CDN（内网/离线可跑）。
+  7. **后端只允许一处 2 行补丁**：`_send_file()` 的 `ctype` 字典补 `.woff2` / `.woff` / `.ttf` /
+     `.webp` / `.mjs`。理由：字体与 ESM 分片是构建产物的必需品，而 MIME 表是**唯一**需要动后端的点；
+     **端点集合仍是五个**（§11.5 / C2b 不动），也不新增任何端点。
+  8. **不继承上游冗余功能**：`classroom.js`、`game.js`（XP/等级/成就/BOSS）、`cards.js`、
+     `llm.js`（直连 LLM 聊天）**不迁移** —— 它们在 `web/` 里的存废属各自 ADR，本条只是"不复制"。
+- **代价（承认）**：
+  1. **一段时间里两套前端同时存在**：改一个业务规则（例如 `correct` 的三态口径）必须**两处同改**，
+     漏一处就是双真值。缓解：`frontend/` 的类型层把三态写成 `boolean | null` 并禁止强转，
+     让漏改在 `tsc` 阶段就红，而不是等用户看到「做错了」。
+  2. **多一条工具链**（`node_modules` + 4 个 npm 脚本）。前端构建失败会让 `frontend/` 独立于后端回归
+     之外 —— 所以验收矩阵里必须**单列** `npm run typecheck && npm run test && npm run build`。
+  3. **`frontend/dist/` 不进仓**：部署时必须先构建。这条与 `web/` 的「产物即源码」不同，
+     换来的是产物可再生产（代价是"服务器上跑的是哪一版"要靠构建记录回答）。
+  4. **Stage 1 不含业务页面**：这一阶段只有一个验证壳（连接/登录态、字体闸、三条公式自检、路由占位）。
+     它不是产品界面，别把它当基线去评审 UI。
+- **与既有 ADR 的关系**：**补充 ADR-033**（字体闸的**新宿主**，禁令随迁）；**不破 ADR-007**
+  （`attempts` 仍是 judge 独占写入，前端只读）；**不破 ADR-016 决策 4**（`answer`/`analysis` 仍只在
+  浏览器会话下发 —— `frontend/src/api/types.ts` 把 `answer`/`analysis` 声明为 **optional**，
+  因为 agent 身份下服务端根本不给这两个字段）。
+- **裁判**：决策人 2026-12-14 的四阶段任务书（Stage 1 = 本 ADR，Stage 2/3 = 业务页，Stage 4 = 切流）。
+
+---
+
+## ADR-035 · 前端写面：**增量段 PUT + 严格单调 `updated_at` + 409 重放**（2026-12-14，Stage 2）
+
+**背景**：Stage 2 落地"每日最高频的闭环"（今日工作台 → 专注刷题 → 报错回流 + blob 增量同步），
+前端第一次**写** blob。ADR-034 只定了地基，写面一直没定；而写面在这个项目上有过两次真实事故：
+ADR-028 记的「客户端不盖时间戳 ⇒ 段首推之后永远不再更新（56 个版本、`daily.date` 冻结 26 天，
+每个 PUT 都 200）」与 ADR-007 记的「`attempts` 被客户端写回 ⇒ judge 独占写入被破」。
+这一条把那次修复的规则**固定成前端侧的实现契约**。
+
+**决策**
+1. **只上行本次真正改动的顶层段**。`core/store.py` 的 `put_blob()` 把来件逐键合进服务端已有
+   `data`（没发的段原样保留），所以局部 PUT 在服务端是成立且更安全的。
+2. **写面白名单恰好三段**：`daily` / `checkins` / `cards`（`frontend/src/state/blobSync.ts` 的
+   `WRITABLE_SECTIONS`）。**不发** `attempts`（ADR-007 退役，judge 独占写 SQLite 的 `attempts` 表）、
+   **不发** `settings`（服务端 `server_authoritative`，发它=白写）、本阶段也不碰
+   `game` / `notes` / `kp_state` / `classrooms` / `cardDeck` / `customQ` / `chats`。
+   白名单是**纪律**：加段要改这条 ADR，不是加一行数组。
+3. **`updated_at` 严格单调**：`nextUpdatedAt(prev, now) = Math.max(now, prev + 1)`。
+   服务端判据是 `if a <= b: stale` —— **相等也会被静默丢弃**（HTTP 仍 200，只记进
+   `merge_report.stale`）。`prev` 取**本段上一次用过的时间戳**（不是段自己的 `updated_at`），
+   所以"同一毫秒内连改三次（答题 → 记错题卡 → 打卡）"也保证 `next > prev`。
+   `client.ts::stampSections()` 保持 ADR-028 的"只补缺"语义不动（逐字节兼容旧实现），
+   新逻辑走 `touchSection()`。
+4. **409 冲突重放一次**：以 `latest.server_version` 为新基准，把本次要写的段与 `latest.data`
+   做**语义合并**后重放：`daily` 的 `quizDoneIds`/`reviewDoneIds`/`newDoneIds` 取**并集**、
+   `cards` 按 key 合并（同 key 取时间戳新的）、`checkins` 按天合并（`tasksDone` 取"或"、
+   `minutes` 取大）。二次仍 409 ⇒ 状态切 `conflict` 并提示刷新，**绝不无限重试**（会踩住限速桶）。
+5. **`merge_report.stale` 必须可见**：状态切 `stale` + 一条 warn toast，并把该段的时间戳对齐到
+   服务端那份（让用户的下一次操作能自愈）。**不许**在收到 stale 时仍显示"已同步"。
+6. **今日题单以服务端为准（承接 ADR-027）**：`plan.active === true` 且 `planRevision` 变了（或跨天）
+   才重写 `daily.quizIds`，顺序就是 `questions` 的顺序；plan 被撤则回到服务端兜底那份。
+   `reconcileDaily()` 是纯函数且**收敛**（同步后再调必须 `changed: false`，否则界面自激）。
+7. **自评通道不许有自由文本输入框**：`self_report` / `symbolic` / `interval` / `set` 四类走
+   `SelfReportInput`（揭晓 → 两个按钮），`raw_answer` 只可能是 `'对'` / `'错'`。
+   理由：`core/judge.py` 对这四类只认那两张词表，填真答案一律 400 / `correct: null`。
+8. **`undecidable` 不落账、不泄题**：`correct === null` 时**不**标记已做/做错、**不**展示
+   `detail.accepted_forms`（该字段此时也含标准答案）、输入框保持可编辑。判分反馈组件
+   `AnswerFeedback` **结构上不接收 `detail`**，从入参就断了这条路。
+9. **答题后不重排题单**：`queryKeys.daily` / `queryKeys.attemptsAll` 的失效推迟到**离开刷题页**，
+   否则题面会在眼前跳一下（ADR-027 的同类教训：两处真值）。
+10. **KaTeX 与浮层不手搓**：Dialog / Popover 用 `@base-ui/react`，Toast 用 `sonner`，
+    快捷键用 `react-hotkeys-hook`（ADR-035 与 ADR-033 同源：字体/无障碍这类"看起来能自己写"的东西
+    恰恰是最容易漏 `aria` 与焦点管理的地方）。**不引入 MathLive** —— `core/judge.py` 的
+    `_parse_rational` 只认 `^[0-9./+\-]+$`、`_parse_matrix` 只认 `1 2; 3 4`，结构化输入 + KaTeX 预览足够。
+
+**代价（承认）**
+1. **`cards` 的错题卡在两个前端之间共用一份**：`frontend/src/lib/sm2.ts` 必须与 `web/js/sm2.js`
+   逐字段一致（字段名、`ef` 初值 2.5、`rating`→`quality` 映射、`due` 用本地日期）。
+   任何一处漂移都会表现为"旧页面刷过的卡新页面又出现"，而不会报错。
+2. **会话内对错只在内存里**（`sessionAnswers.ts`）：刷新页面后"刚才答错的那道题"在今日页会退回
+   服务端的 `wrong` 标记。这是刻意的 —— 把对错写进 blob 就是造第二个 `attempts`。
+3. **`allQuizDone()` 与旧实现有一处有意差异**：旧 `dailyProgress()` 把空的 `quizIds` 当"全做完"，
+   本条要求非空 —— 否则题库为空的那天打开页面就自动打卡。
+4. **`stale` 之后数据会回退到服务端那份**：时间戳只有前推没有倒退，异常场景（另一设备时钟在未来）
+   下用户会看到进度回退一次。诚实展示 + 提示，比假装成功好。
+5. **`daily.reviewIds` / `newIds` 在本阶段留空**：复习与新学两条线归 Stage 3 的复习页，
+   这里不假装知道"今天该复习哪些卡"（`cards` 里已经有 `due`，但提出来的口径要跟复习页一起定）。
+
+**与既有 ADR 的关系**：承接 **ADR-027**（题单真值）与 **ADR-028**（谁盖时间戳）；
+**不破 ADR-007**（`attempts` 仍由 judge 独占写入）；**不破 ADR-016 决策 4**（`answer`/`analysis`
+仍只在浏览器会话下发）；**补完 ADR-034 决策 5**（`client.ts` 是唯一出口，本 ADR 定"出口发什么"）。
+
+**裁判**：决策人 2026-12-14 的 Stage 2 任务书（§三「核心数据流与 Blob 增量同步契约」原文）。
+
+---
+
+## ADR-036 · 视觉体系切到 macOS 原生质感（替代 ADR-034 决策 6 的「学术出版物」语汇，2026-12-14，Stage 2.5）
+
+**背景**：ADR-034 决策 6 用「发黄纸张 + 衬线标题 + 1px 硬线框 + 3px 直角 ≤」来治「AI 模板感」。
+它确实挡住了渐变/紫/发光，但代价是**方正**：没有景深、没有材质、圆角近零，读起来像打印机吐出来的
+表单，不像 2026 年的桌面应用。决策人 2026-12-14 的判断是：**功能已跑通，界面「太方正、仍有 AI 模板感」**，
+本轮只换视觉体系与基础原语，**不动任何业务接口与数据流**。
+
+**决策**
+
+1. **材质三级取代"纸/面"两级**：画布 `#f7f7f9`（极淡冷灰）托起纯白 `Surface`，侧栏是半透明磨砂
+   `rgb(242 242 245 / .84)` + `backdrop-filter: blur(24px) saturate(180%)`。层级不是靠"加边框"，
+   是靠"谁浮在谁上面"。
+2. **文字分级用透明度不用灰阶**（Apple HIG）：`#1d1d1f` / `rgb(29 29 31 / .58)` / `rgb(29 29 31 / .36)`。
+   三种不同色相的灰拼在一起，是"AI 配色"最常见的痕迹之一。
+3. **唯一强调色 = 苹果系统蓝 `#007aff`**（hover `#0066d6`）。语义色换 Apple System Colors
+   （成功 `#248a3d` / 错误 `#d70015` / 警告 `#b25000`），且**只用极淡透明底 + 同色系文字**，
+   永不实心彩条 —— 实心红底白字是"仪表盘模板"的标志。
+4. **景深是叠出来的，不是画出来的**：四层阴影（btn / card / sheet / popover / dialog），
+   每层都是「近距 1px 硬投影 + 远距大范围极淡投影」。**单层大阴影会把元素压成贴纸**。
+5. **分割线一律半透明**（`rgb(0 0 0 / .07)`），禁止 `#d4d4d4` 这类实色灰线；
+   分组列表的分隔线**左侧内缩 44px**（不画到容器边缘）—— 这是 macOS/iOS 分组最容易被认出的细节。
+6. **字体全站统一系统无衬线**（`-apple-system` / `SF Pro Text` / `PingFang SC`…），
+   **删掉 `--font-serif`**。副作用是好的：全站只剩两处 `font-family` 声明（`body` 与等宽元素），
+   **ADR-033 的 `.katex` 禁令从"团队约定"变成"结构上做不到"**。
+7. **4 个基础原语**（`frontend/src/components/ui/`）：`Button` / `Surface` / `SegmentedControl` / `Badge`。
+   Stage 3 的四个页面全部复用这四个 —— 抽原语的唯一目的就是让"新页面长得像同一个应用"成为默认结果。
+   按钮样式的**唯一来源**从 CSS 类迁到 `Button.tsx`（并导出 `buttonClasses()` 给 base-ui 的 `render` 位置），
+   `.btn*` 四个类同步删除，不留双份。
+8. **动效零新增依赖**：弹层出场只走 base-ui 的 `data-[starting-style]` / `data-[ending-style]` +
+   Tailwind 的 `data-[]` 变体（95%→100% 缩放 + 淡入，150ms `ease-out`）。不装 framer-motion。
+9. **明确不做的三件事**：**(a)** 不画红黄绿窗口三色圆点 —— 那是网页 COSPLAY 桌面窗口，
+   不是原生材质；**(b)** 不卡片套娃（`Surface` 内再放 `Surface`）—— 需要分组就用内缩分隔线或极淡凹槽；
+   **(c)** 不禁用 `prefers-reduced-motion` —— 系统级无障碍开关必须被尊重（过渡压到 0.01ms）。
+10. **圆角成族**：7 / 8 / 9 / 10 / 12 / 13 / 14 / 16 / 18px，按控件体积递进；
+    不许出现"随手 6px 和随手 20px"混用。
+
+**截屏复核抓到的两个真缺陷（本 ADR 同批修掉，登记为证据）**
+
+- **选择题提前泄题**：选项徽标按 `markedCorrect` **无条件**染色 ⇒ 还没提交，正确答案那一项的徽标就是绿的。
+  `data-state` 那一路有 `submitted ?` 守卫，漏的是 className 这一路。修法：加 `submitted &&` 守卫，
+  并补一条**行为不变量**测试（答题前正确项与错误项的徽标 className 必须完全相同）。
+- **同步诊断浮层被侧栏盖住一半**：base-ui 的 `Popover.Positioner` 用 `transform: translate(...)` 定位，
+  而 **transform 会创建层叠上下文**（且 `z-index: auto`）⇒ `Popup` 自己的 `z-index: 50` 被关进这个上下文，
+  在根层叠里输给侧栏的 `z-30`。修法：把 `z-index` 写在**创建上下文的那一层**（Positioner）。
+  这条的普适教训：**定位用的 transform 会顺手改写层叠关系**，portal 里的浮层尤其容易踩。
+
+**代价（如实登记）**
+
+1. **磨砂 = GPU 成本**：`backdrop-filter` 在低端机/软件渲染下是纯 CPU 合成。用在这个规模（一个侧栏 +
+   两个弹层）没问题，但如果将来把磨砂铺到列表行上，就得重新算。
+2. **多了一层原语**：`Button` 这类组件让"改一个按钮"要跳文件。换来的是一致性 —— 上一版
+   `.btn` + `.btn-primary` + 内联覆写三处并存，改一次漏两处。
+3. **透明度分级在深色底上会失真**：目前只有 Light 主题，将来做 Dark 时这三档必须重新取值，不能直接复用。
+4. **SVG 圆弧括号依赖 `non-scaling-stroke`**（矩阵外侧那两道）。不支持的引擎上描边会被纵向拉粗 ——
+   实测 Chrome/Safari/Firefox 都支持，但这是个需要记住的假设。
+5. **截屏基线含材质**：`backdrop-filter` + 多层阴影在无 GPU 的 headless 里可能与真机像素不同。
+   所以视觉验收以"真机/带 GPU 的浏览器"为准，headless 截屏只用来抓结构性错误（本轮两个缺陷都是这么抓到的）。
+
+**与既有 ADR 的关系**：**替代** ADR-034 决策 6 的视觉语汇（决策 1–5 的域/构建/路由约束全部保留）；
+**不破** ADR-033（字体禁令反而被结构性加固）；**不破** ADR-035（写面与数据流一行未改）；
+**不涉** ADR-007 / ADR-016 / ADR-027 / ADR-028。
+
+**裁判**：决策人 2026-12-14 的 Stage 2.5 任务书（"暂停 Stage 3，先做聚焦的视觉体系切换"原文）。
+
+---
+
+## ADR-037 · 前端 Stage 3：四个业务页 + 本机偏好层（2026-12-14）
+
+**背景**：Stage 2.5 之后，五个主页面里只剩四个是占位。这一轮把它们全部落地，并解决一个
+绕不开的结构问题：**后端的 `settings` 段是 `server_authoritative`**（`core/store.py` 的
+`RULES["settings"]`，`PUT /api/state` 整段跳过），所以"考试范围 / 目标考试日期 / 每日新学量 /
+是否显示快捷键提示"这类**界面偏好**根本没有合法的服务端写路径。
+
+**决策**
+
+1. **新增本机偏好层**（`frontend/src/state/prefs.ts`），键名 `math_drill_prefs_v1`。
+   三层取值 `DEFAULT_PREFS ← blob.settings ← localStorage`，`mergePrefs()` 是唯一合并点。
+   **存储里只存用户显式设过的键**（部分对象）—— 存全量快照就等于"用户改一次设置，
+   把服务端初始值永久盖成默认值"，那是这一层最容易写错的地方。
+2. **前端永不写 `settings`**：设置页一次 `PUT /api/state` 都不发（单测直接断言 `putState` 未被调用）。
+   要改服务端这件事，只能由 agent 通道或运维脚本做，不在浏览器里偷偷干。
+3. **题库是双栏 Split View，且 URL 是筛选的唯一真值**
+   （`?subject&chapter&kid&done&wrong&difficulty&learned&practiceable&qid`）。
+   理由：知识树与错题本都要"跳过来并精准定位"，而组件内 state 一刷新就丢。
+   筛选参数 **fail-closed**（`difficulty` 只 1–4、布尔只认 `true|false`；认不出**不传**，不猜默认）——
+   与服务端 `modules/qbank/module.py` 的 fail-closed 语义对齐，用户就不会看到 400。
+4. **详情组件只有一份**（`components/qbank/QuestionDetail.tsx`），题库右栏与错题详情 Sheet 共用。
+   它**不接收 `detail`**（结构上拿不到 `accepted_forms`），也**不接收 `answer`/`analysis`**
+   （ADR-017：题库白名单里就没有这两个字段）。练题入口只在"这道题确实在今日题单里"时给按钮，
+   否则诚实说明"浏览不剧透答案"。
+5. **SM-2 队列的纯逻辑独立成 `lib/reviewQueue.ts`**：到期排序复用 `sm2.dueCards()`
+   （错题卡优先、同类型 `due` 升序 —— 与旧控制台同一个口径），`deck` 卡靠 `card.deckId`
+   与 `blob.cardDeck` 对齐，**条目被删就整张跳过**（队列里留一张没有正反面的卡，用户会以为坏了；
+   而顺手删 `blob.cards` 里那条是替用户做决定）。
+6. **本轮队列在进入时冻结一份快照**。原因是个真坑：评完一张卡，SM-2 就把它的 `due` 推到明天，
+   于是实时队列**立刻**少一张 —— 评完最后一张时队列会变成空的，用户看到的是
+   "今天没有到期的复习卡"（像根本没做过），而不是"这一轮做完了 N/N"。
+7. **知识树的章序 = `/api/kp` 的返回顺序，绝不 sort**。`list_kp()` 是 `ORDER BY id`，
+   所以「第八章」天然在「第十八章」前面；按中文字典序排会反过来。`groupChapters()`
+   用 `Map` 的插入顺序实现，并有单测钉住。
+8. **题量/覆盖率复用 `qbankList({limit: 1})`**：`subjects` 与 `groups` 恒为**全量聚合**
+   （`limit` 只切 `items`），所以拉 1 条题就拿到 19 章 / 68 考点的真实覆盖率 —— 知识树不需要第二个端点。
+9. **新增两个原语** `ui/Select.tsx` / `ui/Switch.tsx`，都基于 `@base-ui/react`：
+   键盘（↑↓ / Home / End / 首字母跳转）、`role="listbox"` + `aria-activedescendant`、
+   `role="switch"` + `aria-checked`、点击外部关闭、Esc 关闭，全部由库负责；
+   这两个文件里**只有外观**。页面里禁止手搓这类控件。
+
+**两个测试基建陷阱（比页面 bug 更值得记）**
+
+- **在 `setup.ts` 里静态 import 应用模块会污染模块图**：`state/prefs` → `blobSync` → `api/client`
+  这条链让 setup **先于** `vi.mock` 把**真实** client 实例化，于是 `blobSync` 抓到真 `api`、
+  `GET /api/state` 真的发出去并失败，而页面里的 `api` 是假的。症状极像页面 bug：
+  "今日进度 1/3、连续打卡 0 天"。修法：`afterEach` 里**动态** `import('../state/prefs')`。
+  普适教训：**setup 文件不许碰会被 mock 的模块的任何传递依赖。**
+- **jsdom 的两个缺失 API 会让测试"绿得没有意义"**：Node 22 自带的实验性 `localStorage`
+  （未配 `--localstorage-file` 时是 `undefined`）**盖住了 jsdom 的实现**；jsdom 也没有
+  `PointerEvent`，而 base-ui 正是用它把点击**转发给内部隐藏 input**（
+  `dispatchClickWithModifiers`）—— 于是"偏好写不进去、开关点不动"，真浏览器却完全正常。
+  修法：`setup.ts` 补内存版 `localStorage` 与最小 `PointerEvent`（都只在测试环境）。
+
+**代价（如实登记）**
+
+1. **偏好在服务端不可见**：换机器 / 换浏览器就没了。这是"不越权写 `server_authoritative` 段"
+   的代价，也是这一层存在的理由（写在设置页脚注里，用户看得见）。
+2. **多了一层"本机 vs 服务端"的心智负担**：排查"为什么倒计时不对"时，必须同时想到 prefs 与
+   `blob.settings`。缓解手段是 `usePrefs()` 成为**唯一读取入口**（今日页已改读它、
+   `examDateOf()` 已删除）。
+3. **题库双栏只在 `lg` 以上成立**：中小屏退化成"列表 / 详情"两态，多一次"返回列表"的点击。
+4. **复习队列的冻结**意味着本轮之内不会看到新到期的卡（另一台设备刚评过的卡不会插进来）。
+   对"一坐 20 分钟做完一轮"的真实场景是合适的，对多端并发是不精确的。
+5. **`qbankList({limit:1})` 拿聚合**依赖"服务端恒返回全量 `subjects`/`groups`"这条契约；
+   哪天有人给这两个字段也加上 `limit`，知识树的覆盖率会静默变 0。
+
+**与既有 ADR 的关系**：承接 ADR-034（域与出口）· ADR-035（写面：局部段 + 严格单调时间戳）·
+ADR-036（视觉语汇与四个原语）· ADR-017（浏览不剧透）· ADR-019（`unverified` 只浏览）·
+ADR-023（agent 复盘写回落点）· ADR-025（题库筛选参数 fail-closed）· ADR-030（`correct` 三态）；
+**不破** ADR-007（`attempts` 由 judge 独占）、ADR-016 决策 4（`answer` 只在浏览器会话下发）。
+
+**裁判**：决策人 2026-12-14 的 Stage 3 任务书（"题库双栏 Split View / 错题与 SM-2 复习 /
+知识树 / macOS 系统设置页"原文）。
+
+---
+
+## ADR-038 · 前端 Stage 4：摘要排版 / 原生草稿纸 / 移动端打磨 / 双轨切流（2026-12-14）
+
+**背景**：Stage 3 验收时留下三个待裁决项，架构师已裁定其中两处「本阶段处理、不改后端」，
+第三处（`/m/qbank/detail` 的 `options` 形状）明确**保持前端容错**。同时 Stage 3 之后还有三件
+必须在上线前做完的事：列表里的**裸 LaTeX**、**草稿纸**、以及**把静态根真正切到 `frontend/dist`**。
+
+**决策**
+
+1. **题干摘要升级为"安全排版预览"，而不是"截断得更聪明"**
+   （`frontend/src/components/math/stemSummary.ts` + `StemPreview.tsx`）。
+   `previewText()` 的契约是"绝不切出半个命令"，所以它只能**保留公式源码** —— 这就是列表里
+   显示 `\begin{vmatrix} 9 & -6 \\ …` 的原因。三条新规则：
+   ① **块级先占位再切分**：`vmatrix/Vmatrix` → `[行列式]`，`pmatrix/bmatrix/Bmatrix/matrix/smallmatrix`
+   → `[矩阵]`，`cases` → `[分段式]`，其余环境与 `$$…$$` → `[公式块]`。**先整块替换**是因为
+   截断会把 `\end{vmatrix}` 切掉，留下一个没有结尾的环境块（渲染层会吐出乱码）。
+   ② **公式段绝不劈开**：复用 `autoLatex()` / `parseRichText()` 拆段，公式按**源码长度 + 2**
+   计入预算；单条超过 60 字符就整段换成 `[公式]`，放不下当前剩余预算就**提前收尾**补 `…`。
+   ③ **字体闸失败整段降级成纯文本**（`segmentsToPlain()`，公式回源码）—— 与 `MathText` 同源：
+   宁可看到 `\neq 0`，也不许看到被字体静默改掉的 `= 0`。
+   ⚠️ 实现要点：块级占位先换成 `\u0001占位文本\u0001` **哨兵**，切分之后再还原成独立的
+   `placeholder` 段。否则占位符落在 `$…$` 内部时会变成"`tex` 是中文的数学段"，
+   而 KaTeX 在数学模式下遇到中日韩字符会警告/乱排。
+   `previewText()` **保留**：它继续做 `aria-label` 与原生 `title`（纯文本降级），不是死代码。
+
+2. **草稿纸 = 懒加载的 SVG 压感笔锋**（`frontend/src/components/drill/Scratchpad.tsx`）。
+   绘制用 `perfect-freehand` 的 `getStroke()` 算轮廓多边形，写成 `<path>`：
+   Retina 天然清晰（不需要管 `devicePixelRatio`）、窗口缩放不用重绘历史笔画。
+   **必须懒加载**：`DrillPage` 用 `React.lazy(() => import(...))`，不打开草稿纸时
+   `perfect-freehand` 与绘制代码**不进首屏 chunk**（Vite 自动拆包，构建产物里是一个独立 chunk）。
+   手感三件套：`e.pressure` 一路传给 `getStroke`（触控笔/Apple Pencil 有真值，鼠标恒 0.5）、
+   `touch-action: none` + `setPointerCapture`（手指拖动不滚页、指针移出画布不丢点）、
+   距离阈值 0.8px 去重（高频 `pointermove` 下唯一必要的优化）。
+   橡皮擦是**整笔**删除（点击或划过某笔的路径点即移除整笔），**一次拖擦 = 一步撤销**；
+   清空也进撤销栈（误点可撤回）。
+
+3. **草稿的 Map 放在 `frontend/src/state/scratchpad.ts`，不放页面里**。
+   任务书写的是"在 `DrillPage` 会话内存中维护 `Map<qid, Stroke[]>`"，行为契约完全一致
+   （切题回来还在、刷新即清空、不写 `localStorage`、不进 blob），但**落在哪一层**有个硬约束：
+   `Scratchpad.tsx` 是懒加载模块，而"这题有没有草稿"这个信息页面侧也要用（按钮上的小圆点）。
+   把存储放在页面里，等于把 `Stroke` 类型与读写逻辑留在 lazy chunk **之外**的引用链上，
+   要么懒加载失效，要么两边各写一份。⇒ 拆成「存储（首屏，零绘图依赖）+ 绘制（懒加载）」。
+   ⚠️ 顺带踩到并修掉一个只有 StrictMode 才暴露的坑：**不许把副作用塞进 state 更新函数**
+   （`setDraft(prev => { addStroke(...); return null })` 会被重放 ⇒ 画一笔变两笔）。
+   手势期间的采样点以 `ref` 为准，落笔只发生在 `pointerup`。
+
+4. **移动端打磨以"能不能用拇指点中"为判据**：
+   `index.html` 的 viewport 加 `viewport-fit=cover`（`env(safe-area-inset-*)` 生效的前提）；
+   底栏用 `pb-[env(safe-area-inset-bottom)]`、顶栏 `pt-[env(safe-area-inset-top)]`；
+   导航与主要动作按钮全部 `min-h-[44px]`（Apple HIG）。
+   题库的主从分界从 `lg`(1024) 下调到 **`md`(768)**：`<768px` 默认只有筛选条 + 列表，
+   选中题目后整块换成详情，顶部是磨砂返回栏（「返回题库」），返回 = 去掉 URL 里的 `qid`
+   —— 所以刷新/分享链接仍能从 `?qid=` 还原。
+   **三个数学输入控件的 `inputMode` 必须是 `text`**：iOS 的数字键盘没有 `-` 和 `/`，
+   而分式/向量/矩阵全靠它们；`autoCorrect/autoCapitalize/spellCheck` 一并关掉。
+   窄屏再补一条**符号快捷条**（`SymbolBar.tsx`，`-` `/` `,` `;` 空格）：
+   插入位置是**光标处**（不是末尾）；按钮 `onMouseDown`/`onPointerDown` 都 `preventDefault()`
+   （否则 iOS 先 blur，光标位置就丢了）；写回受控输入必须走**原生 value setter + 派发 `input` 事件**
+   （直接改 `input.value` 在下一次渲染就被擦回去）。
+
+5. **HTML 必须 `Cache-Control: no-cache`**（`bridge/api.py::_send_file()`，本轮**唯一**后端代码补丁）。
+   生产 Caddy 给 `/assets/*` 打了 `immutable` 长缓存，而 `index.html` 引用的 chunk 名带内容哈希 ——
+   发版后浏览器若拿旧 HTML，就会去拉已被删除的旧 chunk，现象**不是**"样式没更新"而是**整页白屏**。
+   assets 由哈希兜住，HTML 只能靠这个头。`tests/test_api.py` 里的 `test_03c_html_no_cache_header` 钉住这条（用**临时静态根**验，所以它不依赖 `frontend/dist` 是否构建过）。
+
+6. **双轨切流：`static_root` 从 `web` 改为 `frontend/dist`**（`config/server.toml`），
+   **`web/` 目录完整保留**（一行配置改回去就是 10 秒回滚，且 `web/tests/run-all.js` 的 647 项继续全绿）。
+   部署流程（生产机仍**零 Node 运行时**）：
+   ```
+   ① 构建机/本地：cd frontend && npm ci && npm run build
+   ② 同步产物：rsync -a --delete frontend/dist/ root@<host>:/opt/math-drill/frontend/dist/
+   ③ 重启：ssh root@<host> systemctl restart math-drill
+   ```
+   瞬时回滚：把 `config/server.toml` 的 `static_root` 改回 `"web"` → 重启（或者只回滚 dist 目录）。
+   **`web/` 的退役前提**：生产稳定运行观察期结束后，另开独立清理 PR 再移除，不混在本轮里。
+
+7. **`accuracy` 的双量纲用类型别名钉住，不改后端**（架构师裁决）：
+   `frontend/src/api/types.ts` 新增 `export type Ratio01 = number` 与 `export type Percent100 = number`，
+   `/api/attempts` 的三个桶用 `Ratio01`、`/m/qbank/list` 的两个聚合用 `Percent100`。
+   展示仍只走 `lib/labels.ts` 的 `fractionPct()` / `intPct()`
+   （Stage 3 真发生过"40% 渲染成 0.4%"）。
+
+**代价（如实登记）**
+
+1. **摘要是"再怎么说也要丢信息"**：两行之内，一道长题干只剩"计算 [行列式] 的值"。
+   缓解手段是原生 `title` 给完整纯文本、点一行就进详情 —— 但摘要本身不承载题意。
+2. **草稿不落盘**：刷新就没了。这是刻意的（草稿是过程物），代价是"手滑刷新=重推一遍"。
+   同理，草稿**不能跨设备**，也不出现在复盘里。
+3. **SVG 的节点数随笔画线性增长**：一道题几十笔没问题，把它当画板用（几百笔）会开始卡。
+   Canvas 会更耐，但要自己管 DPR 重绘 —— 按"一道题的推演"这个真实用途，SVG 是对的选择。
+4. **草稿纸按视口宽度自选形态**（`matchMedia('(min-width: 1024px)')`）：窗口从桌面拖到窄屏时
+   会**换形态**（面板 ↔ 弹层），DOM 结构不同，滚动位置与焦点不跨形态保留。
+5. **切流后 `web/` 变成"活着的死代码"**：它还在（为了回滚），但没有任何流量。
+   最大风险是有人"顺手改一下 web/" —— 那会造出第二个真值，而回滚时行为不一致。
+   护栏只有一条：`docs/BOUNDARY.md` 的纪律 + 本 ADR 的回滚前提（退役走独立 PR）。
+6. **`SymbolBar` 依赖 `document.activeElement` / 最近聚焦输入框**这条隐式状态：
+   它是"输入焦点"的镜像，本身没有 React 状态可依。可靠性来自"每个输入框都挂 `onFocus`"，
+   少挂一个就会出现"点了符号没反应"。
+
+**与既有 ADR 的关系**：**落地** ADR-034 决策 5 的"Stage 4 切流"与 ADR-037 的第 10 条"未做项"；
+承接 ADR-033（字体闸失败一律降级、`.katex` 不许设 font-family —— 本轮新增的
+`.stem-preview` / `.scratchpad-paper` 都遵守）；不破 ADR-035（写面一行未改，草稿不进 blob）；
+不破 ADR-017（题库白名单仍不回 `answer`）；**不破** ADR-007（`attempts` 仍由 judge 独占）；
+`modules/qbank/` 的 `options` 形状**按裁决保持现状**（前端 `normalizeOptions()` 容错）。
+
+**裁判**：决策人 2026-12-14 的 Stage 4 任务书（"摘要排版升级、原生草稿纸、移动端打磨与双轨切流"原文）。
+
+---
+
+### 补记 · Stage 4.5 上线前收口（2026-12-14，多视角架构审计的 P0/P1 六项）
+
+审计判词：功能过关，但"提交与上线前必须修"的六条都在**看不见的地方**——它们不会让页面变丑，
+只会让 CI 在干净机器上红、让一条软链读到站外文件、让 `curl -I` 拿到 501、让摘要里冒出 `\u0001`、
+让 768px 挤成三栏、让内存一晚上涨几十兆。六项逐条落地（对应 v2.52 变更行）：
+
+| # | 级别 | 修复 | 判据 / 证据 |
+|---|---|---|---|
+| 1 | P0 | `tests/test_api.py` 自建临时静态站点并 `dataclasses.replace(..., static_root=…)` 注入 | 把 `frontend/dist` **移走**跑 `python3 -m unittest discover -s tests` → 252 项全绿，再移回 |
+| 2 | P0 | `static_path()` 用 `is_relative_to()`；`_send_file()` 统一 `suffix.lower()`；新增 `do_HEAD`；`Bridge.__init__` 缺 `index.html` 即 `RuntimeError` | 兄弟目录软链 **403**（旧写法是 200）/ `HEAD /` 200 + `Content-Length` + 空 body / 无 `index.html` 构造即抛 |
+| 3 | P0 | `stemSummary.ts` **删哨兵、改栈式扫描**（嵌套环境配平）；占位改淡灰微胶囊（视觉无方括号、`aria-label` 保留）；`DrillPage` 结算列表同批换 `StemPreview` | 5 条审计回归（`…)^T` / `$A=\begin{pmatrix}…` / 嵌套 `cases` / `$$vmatrix$$` / 跨行 `$x_1 +\n x_2$`）全部 `assertClean`（无 `\u0001`、无 `\begin` 残留） |
+| 4 | P0 | `SymbolBar` 改**纯受控**（`onInsert` + `useCaretInsertion`，写回只走 `setState`）；移动端 `.field`/`.cell` 16px；`QbankPage` 阈值回 `lg` 且详情用 **push** | 390/768/1024/1440 × 两态：`columns` = 1/1/2/2、`scrollWidth == innerWidth`、390 下 `.field` 计算字号 16px |
+| 5 | P1 | 草稿纸：`⌘Z`/`D` 严格守卫（`frontend/src/lib/hotkeyGuards.ts`）、每笔 `simulatePressure`、`activePointerId` + `pointercancel`；`state/scratchpad.ts`：撤销 30 步**增量记录** + 题目 Map **LRU 30** | 多指不飞笔 / 取消不卡笔 / 真笔标记落库 / LRU 淘汰最久未写题 / 撤销共享 Stroke 引用 |
+| 6 | P1 | `refcheck.py`：`rglob` 排除 `node_modules`、`SINGLE_SOURCE_KEYS` 补 `static_root`、`GITIGNORED_PREFIXES` 补 `frontend/dist/` 与 `frontend/node_modules/` | `refcheck` 与 `--selftest` 全绿 |
+
+**两条同批发现（都不是任务书点名的，但属于同一类"护栏失明"）**：
+
+1. **C2 的 `ASSIGN_RE` 看不见带行尾注释的赋值**：`^\s*key\s*=\s*([^#\n]+?)\s*$` 的 `[^#\n]+?`
+   过不了 `#`，而 `config/server.toml` 与 §13.1 的 8 个单源键**全都带行尾注释** ⇒ 单源值比对实际只覆盖
+   `port` 与 `setup_window_seconds`。本轮把它补成可吃 `(?:#.*)?` 之后，9 个键（含新加的 `static_root`）
+   真正进入比对且取值一致。**代价**：今后任何"文档改了值、配置没跟上"都会当场变红 —— 这正是它该有的行为。
+2. **`SymbolBar` 的隐式焦点镜像换成了显式槽位**（原 ADR 代价 6 就此消解）：旧实现依赖
+   `document.activeElement` + 模块级 `lastMathInput`，现在 `useCaretInsertion()` 用 `slot` 字符串
+   （`answer` / `cell:0-1` / `text`）显式记住"上一次在写哪个格子"，并额外处理**模式切换后旧输入框已卸载**
+   （`isConnected` 为假 ⇒ 回落到 `fallback` 槽位），否则插入会"成功但看不见"。
+
+**未做（留给下一轮，均已登记）**：`undecidable` 仍污染服务端 `done`（修点在 `bridge/`，红线外待裁决）；
+`web/` 退役 PR；`.gitignore` 里 `frontend/dist/` 之外没有拦 `frontend/node_modules/`（git 不会误提交，
+但 `refcheck` 现在显式豁免它）。
+
+## ADR-039 · 语料题的结构/题型/可练性：把「机械」这件事一次做完（2026-12-14）
+
+**背景**：外部评审（对 `docs/DATA_PIPELINE.md` + 线代 676 题实测）指出三件必须做的机械事，
+以及一条我们之前从未量到的事实：**真实前端渲染通过率只有 374/676（55.3%）**。
+
+**决策**
+
+1. **渲染器修好是第一步，不是数据**（`frontend/src/components/math/autoLatex.ts`）：
+   三处截断（`\left…\begin{array}` 在 `&` 处腰斩 / 上下标被空格切碎 / `____` 当裸下标）由
+   `findEnvEnd()`（同名环境配平）、`MATHY_BEFORE|AFTER`（空格两侧都是数学 token 才跨）、
+   连写下划线与 `mathEnd` 边界修掉；行内 `\tag` 降级 `\qquad (…)`，`|…|` 内含中文即不判绝对值。
+   实测 **374/676 → 676/676 = 100%**。**渲染闸从此只作回归测试**（修完必然 100%）。
+2. **schema v9**：`question_provenance` 加 `chapter / section / topic / number_label / answer_source` 五列
+   （**加在旁表、不加到 questions**，沿用 ADR-019 的纪律）。迁移写进 `_MIGRATIONS[9]`（幂等）。
+3. **结构回填是机械的**：`scripts/backfill_structure.py` 走 `load_blocks()` 的 gid 流维护
+   （章 `第N章` / 节 `§` / 题型 `题型N`）栈，每题取**第一个 block 的 gid** 的栈值 ——
+   纯机械、零模型、可复算。实测 676/676 章/节/题型命中，章分布 = 79/135/112/101/136/113，
+   与「按页码切章」的独立算法**逐字一致**。82 道「综合提高」题没有题型小标题 ⇒ 用节名当题型（不留洞）。
+4. **题型分轨**（`scripts/split_question_types.py`）：105 道四选一 → `type='choice'` +
+   `options=[{k,t}]` + 题干切掉选项尾巴；**103 道** `analysis` 里有「故应选(B)」⇒ 答案字母确定性提取
+   （`answer_source='book_analysis'`），另外 2 道**不猜**；162 道含「证明/试证/求证」→ `type='proof'`；
+   其余仍 `blank`。⚠️ 判分走 `core/judge.py` 已有的 `q_type=='choice'` 分支（选项键精确相等）。
+5. **截断误杀的复盘**：`rate_practiceable.py` 自截 `stem[:220]` / `sol[:160]`、`annotate_kp.py` 截 `[:180]`
+   —— 三处删除。**313 题 unverified** 里 190 条拒因写着「截断」；用**结构完整性规则**复核
+   （`scripts/recheck_practiceable.py`：`{}` 与 `\begin/\end` 配平 + 不以悬空算符/半括号结尾 + 题干≥20 字）
+   翻回 237 → 595 agent_rated / 81 unverified。
+6. **已核实的坏账**：5 组重复 block（10 题）每组留第一条；`s0613`（知识要点）降 unverified；
+   `s0215` 被页眉清洗吞掉的 `= 0` 补回；`s0114` / `s0556` 按 `解 ` / `\n证` 重新切开。
+
+**代价 / 未做**：规则复核不等同于"模型重跑"（`rate_practiceable` 的重跑需要模型网关，本机不可用）；
+`kid` 仍未按章重标（章级命中 601/676）；`property_check`（`core/exact` 回代）与 `math-verify` PoC 未做。
+
+## ADR-040 · 第 2 轮外审后的止血：把「机械」做对（2026-12-16）
+
+**背景**：ADR-039 的确定性流水线在自测全绿的状态下**引入了 3 个 P0**，第 2 轮外审的
+端到端实测把它们抓出来：105 道 `choice` 在刷题页**没有选项且必判 `server_false`**、
+7 道 `choice` 题干被 `r(A)` 拦腰切断、`s0400` 标准答案被写成 A（原书 C）；另有 62/80 条
+`unverified` 是被 `\{` 的反斜杠误杀。**根因都在「字符串层」，不在模型层。**
+
+**决策**
+
+1. **选择题的判分契约收口在 `core/judge.py`**：`q_type=='choice'` 分支是唯一 owner，
+   但**规范型不是单个 A–D 字母时直接 `undecidable`**（`choice-key-missing`）——
+   fail-closed，宁可不出对错，也不伪造 `server_false`。同时 `answer_type` 写
+   `rational`（不是 `self_report`）：`answer_type` 决定前端控件分组（`isSelfAssessedType`
+   为真会渲染自评控件 ⇒ 选项根本不显示），`rational` 与前 6 道 demo choice 题一致。
+   **没抄到答案字母的 2 道（s0296/s0647）一律不分轨**（保留原题干、走自评）。
+2. **选项起点必须从右往左找**（`split_question_types.find_option_block`）：`r(A)` / `秩(A)`
+   里也有 `(A)`。拒掉「前一字符是 ASCII 字母数字 / `\` / `|` / `秩`+算符」的候选；
+   `\n`、`。`、`____` 后才是选项。7 题全部复原（题干不再截断）。
+3. **答案字母取结论句**（`answer_letter`）：`应选(X)` 优先，且**前 4 字有否定词就跳过**；
+   退化到「最后一个没被否定的 `选(X)`」；再退化到「答案为 X」。`s0400` 的
+   「所以不能选(A)，(B)，(D). 故应选(C).」从此取到 **C**（s0204 的四处「不选」也不再干扰）。
+4. **花括号配平要转义感知**（`recheck_practiceable.balanced`）：`\{` 是字面花括号，
+   不参与配平；`\\` 吃掉两个字符。`unverified` 80 → **17**（真坏题）。
+   重复题去重**按题干文本**（不是 `blocks`，`blocks` 里含解答块 ⇒ 同题两种切法必然不同）；
+   choice 的长度判据把 `options` 一起算（`s0442` 不再被 `<20` 误杀）。
+5. **版面噪声清洗进流水线**（新 `scripts/clean_ocr_junk.py`，零模型）：页码+`□□□`+章/节名页眉、
+   `The quick brown fox…` 页分隔句、切题时吞进解析尾的下一题型标题（`题型N:`，**只在短
+   （≤40 字）且位于末尾时**才截 —— 长的（`s0571`，358 字）是真正的解法）、
+   `§ N. <节名>` 起头的「知识要点」整段、`综合提高题型` 单独残渣。线代 676 题里
+   `□□□` 134 → **0**、fox 7 → **0**、`题型尾` 70 → **0**。
+6. **数据保真优于「不留洞」**：`backfill_structure.py` 不再把节名抄进 `topic`
+   （82 道综合提高题 → `topic=NULL`），要展示由展示层写 `topic ?? section`。
+   同一脚本的 **dry-run 改为只读**（旧写法不加 `--apply` 也会 `Store()` 把库迁到 v9）。
+7. **测试缺口补上**：`tests/test_store.py` 新增 `LEGACY_V8_PROVENANCE_DDL` 夹具，
+   真 v8 库（provenance 没有那 5 列 + `schema_version=8`）走 `ensure_schema()` 后 5 列补齐、
+   旧行保留、`_MIGRATIONS[9]` 再跑一遍幂等；`tests/test_judge.py` 新增
+   `test_17b_choice_question_without_key_is_undecidable`；前端 `labels.ts` 补
+   `case 'proof'`（证明题此前显示成「题目」）+ `labels.test.ts`。
+8. **探针扩到三栏**：`run-render-probe.sh` / `render_probe.mjs` 现在跑 `stem` + 每一项 `options`
+   + `analysis`（旧版只跑 `stem`，所以「渲染 100%」从来没验过 options/analysis）。
+
+**实测（本轮改写后）**：`choice` 103 道（答案分布 A16/B30/C30/D27，全部 `answer_source=book_analysis`）·
+`proof` 162 · `blank` 411 · `verify` **agent_rated 659 / unverified 17** ·
+渲染 `stem 676/676`、`options 412/412`、`analysis 669/676`（**7 道是既有的
+`\left|`/`\left(` 切分残留**，`clean_ocr_junk` 之前就在，用 cleaner 快照逐条对照确认）·
+Python 254 / 前端 19 files 全绿。
+
+**代价 / 未做（明确记账）**：`analysis` 那 7 道渲染失败未修（属 `autoLatex` 分支 3 的
+`|…|` 扫描，另立一轮）；`rate_practiceable` 仍没被模型重跑（网关不可达）⇒ 659 条是
+**规则复核**不是模型复判，网关恢复后需 50 题分层抽样；`choice` 答案仍是**单源**
+（`book_analysis`），进判分链前要有「模型只看题干独立作答」的双源对拍；
+`kid` 未按章重标；`property_check` / `math-verify` PoC 未做。
+
+## ADR-041 · 可练性判定改由「对话里的模型」跑（网关不可达的定位 + 676 题重判）（2026-12-16）
+
+**背景**：ADR-040 记着「`rate_practiceable` 没被模型重跑（网关不可达）」。定位结果（2026-12-16 实测）：
+
+· 脚本默认网关 `http://127.0.0.1:18766/go/v1`（本机 codex-proxy）—— **端口无监听**（`ss -ltnp` 无 18766），
+  curl 直接 `Failed to connect`；
+· key 走环境变量 `OPENCODE_API_KEY` —— **本会话 env 里未设置**（四个常见 key 变量全 unset），
+  脚本在连网关之前就会 `raise SystemExit("环境变量 … 没设置")`；
+· 磁盘上唯一的 key 在 `~/.config/opencode/opencode.json`，但它的 `apiKey` 字面量是
+  **`{env:OPENCODE_API_KEY}` 占位**（不是真 key）⇒ 这个环境里**根本没有可用 key**，
+  「key 失效」无从谈起（顺带：拿占位串去打上游 `opencode.ai/zen/go/v1/models` 得
+  Cloudflare `403 error code: 1010`，那是 CDN 拦的，不是鉴权结论）。
+
+**决策**：这一轮的可练性判定**不用网关**，改用**本次对话的模型**逐批判定：
+
+1. `scripts/rate_practiceable.py` 的判据（`stem_ok` / `solution_ok` / `practiceable` / `difficulty` 1-4 /
+   `difficulty_reason` / `reason`）**原样沿用**，写成 `math-drill-qa/rate-2026-12-16/RUBRIC.md` 给子代理；
+2. 输入是**清洗后**的库（不是 `*.rated.json` 里那份旧题干）—— 上一轮的伤害正是「脚本自己截断」，
+   这次**不截断**（子代理逐条读完整题干 + 解答）；
+3. 676 题按字符预算切成 **17 批**（≤48k 字符/批），并发上限 8（`subagent limit reached` 实测），
+   17 批全回收，`merge.py` 校验 **676/676 覆盖、idx 无重无漏**；
+4. 落库走**只写两处**的窄路（新 `scripts/apply_practiceable_ratings.py`）：
+   `question_provenance.verify` + `agent_difficulty`（append-only）。
+   **不跑 `import_candidates.py`** —— 那会把清洗后的题干冲回清洗前。
+
+**实测结果**：可练 **628 / 676**（旧状态 659/17 ⇒ `unverified→agent_rated` 7、`agent_rated→unverified` 38）·
+难度 1/2/3/4 = **36 / 362 / 255 / 23**（新增 251 条 append-only 记录）·
+1 条畸形输出（`practiceable: 2`）人工复核后按 true 收录（该题是共轭正定性充要证明，内容完整）·
+`unittest` 266 / refcheck 全绿。
+
+**代价 / 已知不一致**：17 批由不同子代理判，「版面残渣」的口径**不统一**（有的批判 false、
+有的批判 true 只记 reason）。这轮**照实落库**（保守：残渣句确实会绊到学生）。下一轮统一处理：
+先扩 `clean_ocr_junk.py` 清「句中被插进裸节标题」，再把这类 ~14 条 false 重判。
+false 归因清单：`math-drill-qa/rate-2026-12-16/false-cases.md`。
+
+## ADR-042 · 第 4 轮外审：按块根治 + 硬判据重判 + 选择题双源对拍（2026-12-16）
+
+**背景**：第 4 轮外审（独立 agent 实测）给了「部分站得住」：数据落库干净（只写 verify + agent_difficulty），
+但抓出三类问题 —— ① 版面残渣的**根因**在 `segment_hybrid.py`（拼接文本时没过滤 `NON_QUESTION_TYPES`，
+实测 676 题引用的块里 **header 593 + page_number 305 + footer 201 = 1099 块**，合法数学正文 0 块）；
+② 17 个子代理**口径分裂**（同一类问题有的判 false、有的判 true）⇒ 628 练习池里放进 `s0462`
+（`A^{-}` 应为 `A^{*}`）、`s0014`（`a_ij=-a_ij`）、`s0511`（`=A` 应为 `=Λ`）、`s0497`、`s0165`、
+`s0390`、`s0442`、`s0514`、`s0036` 等真坏题；③ 脚本安全：dry-run 仍 `Store()` 读写打开库并迁 schema、
+`Store(data_dir)` 吞掉 `--db` 文件名、`merge.py` 不校验 bool、`import_candidates` 无防覆写锁。
+
+**决策**
+
+1. **根因在拼接处修**（`scripts/segment_hybrid.py`）：`stem`/`solution` 拼接**跳过 `NON_QUESTION_TYPES`**
+   （header/footer/page_number/doc_title/page_footnote/index）。
+2. **当前 676 题按块清洗**（新 `scripts/strip_nonquestion_blocks.py`，零模型、只读打开）：
+   · 长块文本（≥8 字）整段删；**短文本 / 页码只在接缝上删**（锚点取自**正文块**，
+     且空转后迭代到不动点）—— 全局 `replace('中','')` 会毁正文（干跑实测过）；
+   · 「下一节标题」`paragraph_title`（`§|知识要点|基本题型|综合提高|题型N:`）起 ⇒ 其后截断
+     （治 `s0571` 那 358 字「题型2:二次型的标准形」被上一轮当成"真正解法"保下来的误判）；
+   · 实测：`□` 134 → **0**（含 `options` 列 —— 上一轮漏洗）、VLM 英文句 → 0、fox → 0；
+     22 题被删改（29 处 + 2 处尾段）。
+3. **去重机械化**（新 `scripts/dedupe_duplicates.py`）：按 `provenance.blocks` 的 gid 交集（≥3 且 ≥50%）
+   判重，实测 8 组（含 `s0618/s0619` 这组文本去重抓不到的）；文本相似度 ≥0.98 的**只报不删**
+   （`s0604/s0605`、`s0327/s0328` 是一个字的差别，不是重复）。
+4. **冲突集统一重判**：99 题（84 条「自报瑕疵仍判 true」+ 15 条「纯噪声型 false」）用**硬判据**
+   （`RUBRIC2.md`：符号一票否决 / 缺「证明」二字→true / 残渣按位置 / 禁 `两栏皆 true 却 false`）
+   重判 ⇒ `false→true` **14**、`true→false` **14**（`s0462` `s0014` `s0511` `s0497` `s0165` `s0390`
+   `s0492` `s0460` `s0027` `s0005` `s0057` `s0077` `s0096` `s0214`）。另按锚点把 `s0510` 翻回 true。
+5. **选择题双源对拍**（ADR-040 留的最大风险）：103 道 choice 只喂 `stem+options` 让模型独立作答
+   ⇒ **100 一致 / 3 不一致**（`s0507` `s0649` `s0073`）⇒ 不一致的 3 道**退出判分链**（unverified）。
+6. **脚本安全**：dry-run 一律 `?mode=ro`（split/clean/recheck/strip/apply）；
+   `Store(data_dir, db_name=…)` 传文件名（旧写法会把 `--db x/xx.db` 吞成 `x/math-drill.db`）；
+   `merge.py` 加 bool 校验与 `--check-only`；`import_candidates.py` 加 `--replace-bank` 防覆写锁。
+7. `recheck_practiceable.py` 的 `and not analysis.strip()` 条件害 `s0556` **永远切不了** ⇒ 已修并手工切开。
+
+**实测（本轮结束）**：`verify` **627 agent_rated / 49 unverified** · 难度 1/2/3/4 = **38/374/243/21** ·
+choice 在池 **98**（103 − 3 双源不一致 − 2 重判 false）· 渲染探针 `stem 676/676 · options 412/412 ·
+analysis 669/676`（7 条既有，未修）· `unittest` 266 / refcheck 全绿。
+
+**代价 / 未做**：`autoLatex` 那 7 条 analysis 渲染失败仍未修（6 条 `\left|` 被 `|…|` 扫描切开 +
+`s0375` 的 `\pmb {\alpha}` 空格断宏）；洁净层没做 50 题盲抽（只做了冲突集全量重判）；
+`kid` 按章重标（75）未做；`SymPy + math-verify` PoC 未做；`array` 别只把「超列」纳进结构闸（未做）。
+
+## ADR-043 · 第 4 轮外审的欠账：analysis 渲染 669/676 → 676/676（2026-12-16）
+
+**背景**：ADR-042 结束时渲染探针是 `stem 676/676 · options 412/412 · analysis 669/676`，
+7 条 analysis 被记为「既有、未修」。这 7 条**不是 OCR 脏**，是 `autoLatex.ts` 的分段器错——
+题面/解析的源码是**好的**（`\left| \begin{array}{cc}…\end{array} \right|` 完全正确），
+是扫描器把它切坏了。既然题库要能练，解析看不懂就是真 bug，不能再记账。
+
+**根因（逐条查 7 个样例得到的，不是猜的）**——全都落在 `|` 的两义性（绝对值 vs 定界符）：
+
+| 症状（KaTeX 报错） | 现场 | 根因 |
+|---|---|---|
+| `Expected group as argument to '\right'` | `…\end{array} \right` | 分支 3 的**尾部裁剪** `frag.replace(/[\s|，,]+$/,'')` 把 `\right|` 的竖线剥了 |
+| `Expected group as argument to '\left'` | `A_{44}= \left` | 同上（`\left|` 的竖线被剥） |
+| `Expected '\right', got 'EOF'` + `Expected 'EOF', got '\right'` | `$|\left|$` + `$\right|$` | 分支 2 的 `|…|` 扫描**把 `\left|` 的竖线当成右界** |
+| `Expected '\right', got 'EOF'` | `= 4^3\left(1 - ` | 分支 3 在**空格**处收了尾，`\left(` 还开着 |
+| `Expected '\right', got 'EOF'` | `a_{1}a_{2}\dots a_{k}\left(1` | 同上 |
+| `Unexpected end of input in a macro argument` | `A^T A\pmb` | 同上（`\pmb {` 中间有个 OCR 空格，参数没进来） |
+
+**决策（4 处改动，都在 `frontend/src/components/math/autoLatex.ts`）**
+
+1. 新 `isDelimPipe(s, at)`：竖线若紧跟在 `\left`/`\right`/`\middle` 后、或前一个字符是 `\`（`\|`），
+   它属于**定界符命令**，不是 `|…|` 的边界。
+2. 分支 2 的右界扫描跳过 delim pipe（`while (j < n && (s[j] !== '|' || isDelimPipe(s, j))) j++`）。
+3. 分支 3 的**尾部裁剪改成按下标扫描**，同样跳过 delim pipe（不再用会剥竖线的正则）。
+4. 分支 3 的**收尾结构闸**（新 `delimBalance()`）：`\left` 净开数 > 0、或片段以 `\command` 结尾且
+   下一个字符是 `{`（参数没进来）时**不许在空格处收尾**。只跨空格/制表符，**绝不跨中文**
+   （回归闸：`设 \left( x 的 值为` 仍产出 `$\left( x$`，正文没被吞）。
+
+**为什么不做「无限跨空格」**（试过，实测否决）：把 `!crossedRight &&` 去掉后全库 539 个字段的
+分段变好（`$a_{1}, a_{32}$ $a_{4k}$ …` 合成一块），但 `probe` 立刻多出 2 条新失败
+（`s0019` / `s0067`，`Unexpected end of input in a macro argument`）——收益是观感、代价是硬错，
+所以停在「只跨一次 + 结构不完整时可多跨」。
+
+**实测**
+
+| | ADR-042 结束 | 现在 |
+|---|---|---|
+| analysis 渲染 | 669/676 | **676/676** |
+| stem / options | 676/676 · 412/412 | 676/676 · 412/412 |
+| 全库 `autoLatex` 输出变化 | — | **仅 7 个字段**（7 条失败）变了，零附带 |
+| vitest | 259 | **265**（+6，两条新 describe） |
+| unittest / refcheck | 266 · 全绿 | 266 · 全绿 |
+| tsc / build | 0 / 0 | 0 / 0 |
+
+**新增回归**（`frontend/src/__tests__/autoLatex.test.ts`，用 `formulaTexs()` 断言"哪几段在同一公式里"）：
+`\left|` 不是 `|…|` 右界（`s0178` 原案）· 尾部不剥 `\right|`（`s0016` 原案）· `\|` 范数不动 ·
+`\left(` 开着时跨空格（`s0197` 原案）· `\pmb {` 空格不断宏（`s0375` 原案）· 中文边界回归闸。
+其中 **5 条在旧实现上红、新实现上绿**（逐条用新旧 bundle 的 `autoLatex` 输出对拍确认：s0178 / s0016 / `\|` 范数 / s0197 / s0375），
+第 6 条（中文边界 `设 \left( x 的 值为`）是**守卫**——旧新都绿，防结构闸把正文吞进公式。
+
+## ADR-044 · 第 5 轮外审的收口：字符守恒（1364 字段丢字）+ 假守卫 + 定界符家族（2026-12-16）
+
+**背景**：第 5 轮外审裁决「**站得住**（核心修复正确、全库 6120 题 0 回归、顺带修掉其它 bank 36 条硬错）」，
+但抓出 1 个 **P1 既有 bug** + 3 个 P2：
+
+| 级别 | 抓到的 |
+|---|---|
+| P1 | 分支 3 的头尾裁剪 `a/b` 跳过前导字符后**没回写 `out`** ⇒ 全库 6120 题 **1364 字段静默丢字符**（其中 31 处非空白：线代 13 = 7 根行列式左竖线 `|A|^{3}` → `A|^{3}` + 6 个逗号）。KaTeX `throwOnError:true` **全程不报错** → 三栏探针看不见 |
+| P2 | 第 6 条「中文边界」测试是**假守卫**：`'设 \left( x 的 值为'` 走分支 1，`delimBalance()` 零执行（删掉结构闸它照样绿） |
+| P2 | `isDelimPipe` 只认 `\left|\right|\middle|`：漏 `\big|\Big|` 家族（全库 357 题）与命令后的空格（`\left |`，全库 5 题）；`\|` 用 `at-1 === '\\'` 判，会把 `\\|`（换行+竖线）误当命令 |
+| P2 | `\xlongequal [a] {b}` / `\sqrt [3] {x}` 的**方括号可选参数**：`MATHY_AFTER` 无 `[`、结构闸只认 `{`（s0019/s0067 的根因） |
+
+**决策（全在 `autoLatex.ts` / 探针 / 测试）**
+
+1. **字符守恒**（P1）：`out += s.slice(st, a) + \`$${frag}$\`` —— 被裁掉的**前导字符原样还给正文**。
+2. **竖线按奇偶**（P1 的根）：新 `barePipeCount(s, from, to)` —— **成对**的 `|A|` 一根都不剥
+   （`|A|^{3}` 剥掉左竖线就把上标挂到竖线上），**奇数根**时首/尾那根才是边界（剥一根、还正文）。
+3. **`isDelimPipe` 扩家族**：`(?:\\left|\\right|\\middle|\\[bB]igg?[lr]?)\s*$`；`\|` 改数**连续反斜杠的奇偶**。
+4. **可选参数 `[`**：`MATHY_AFTER` 加 `[`；结构闸的第二判据从 `=== '{'` 改成 `=== '{' || '['`。
+5. **探针加「字符守恒闸」**（`render_probe.mjs`）：`autoLatex(text).replace(/\$/g,'') === text`（无 `$` 字段）。
+   这一条本轮就证明了必要性 —— 旧实现上它抓出 100+ 字段丢字，三栏探针却全绿。
+6. **测试**：改假守卫为真进分支 3 的输入（`'设 x^2\left( a 的 值为'`）；新增 6 条（4 条守恒 + 2 条定界符家族）。
+7. **DB（按外审建议 + 我自己 §5 的推荐）**：其它 8 个 bank 的 **2367 条旧 `agent_rated` → `unverified`**
+   （网关时代旧 rubric，未经 RUBRIC2 收紧；它们混着 429 道无选项裸选择题、290 题/726 处 `□`、167 处 KaTeX 硬错）。
+   备份 `data/backups/math-drill-20261216-pre-downgrade-other-banks.db`（可回滚）。
+   练习池：2994 → **627**（只有线代）。
+
+**实测（本轮结束）**
+
+| 项 | ADR-043 结束 | 现在 |
+|---|---|---|
+| 三栏渲染 | 676/676 · 412/412 · 676/676 | **676/676 · 412/412 · 676/676** |
+| 字符守恒（全库 12676 字段） | 1364 字段丢字（31 非空白） | **12676/12676，零丢字** |
+| vitest | 265 | **271**（+6） |
+| unittest / tsc / build / refcheck | 266 · 0 · 0 · 全绿 | 266 · 0 · 0 · 全绿 |
+| 其它 8 个 bank 的可练 | 2367 | **0**（全 `unverified`，等逐本迁） |
+| 练习池（`verify != 'unverified'`） | 2994 | **627** |
+
+**数字更正**（外审指出的两处口误）：其它 8 个 bank = **5395 题**（不是 4747）；`□` = **290 题 / 726 字符**；
+「看起来是选择题」= **429**（`(A)`+`(B)` 同时出现；只认 `(A)` 是 473）。
+
+**未做 / 挂账**（外审的 §4 建议里尚未动的）：
+`s0036` `s0396` `s0157` `s0526` `s0465` 等 6–8 题的逐题收口（退/切/放回）· 21 道证明命题改 `type='proof'` ·
+`kid` 按章重标 75 · 洁净层 50 题盲抽 · `SymPy + math-verify` PoC · `segment_hybrid.py` 的 HEADING 尾段截断 ·
+`array` 超列入结构闸 · `topic` 82 NULL（已有定论：不造合成值）· `jmdw-gailv` 的 40 条概率特有硬错（`P(B|A)` 14 / 分布表 27）。
+**git commit** 没做（本仓库红线：我不做 git 写操作）。
+
+## ADR-045 · 第 5 轮外审 §4 的执行：线代收官（2026-12-16）
+
+外审 §4 给了一份「下一步顺序」。这一轮把**能在本机做的全部做完**（除 `math-verify`：`sympy`/`math_verify`
+都没装，且本仓红线不许 `pip install` —— 挂账）。
+
+| 做的事 | 判据 / 做法 | 实测 |
+|---|---|---|
+| **裸节标题残片** | 新 `scripts/strip_title_fragments.py`：① 取 `question_provenance.blocks` 里**非题目区块**的文本当标题池；② 找**最长子串**（≥4 字）同时出现在 stem/analysis；③ **排除**也出现在正文块里的串（`齐次线性方程组`/`矩阵的秩` 是常用词，不能见字就删）；④ 只删**接缝上**那次出现（`…,矩阵的相似对角化则…`）；⑤ 紧贴的 **≥2 位页码**一并删（单数字是 `\neq 0.`，干跑抓到 s0238 会误删） | **42 题 / 43 处** |
+| **s0157** | 题干尾巴「证 因为」切走挪进解析（题干原来被解析开头污染） | 题干 84 → 79 字 |
+| **verify 三笔** | `s0036` → `unverified`（题干只有行列式、**没有设问**）；`s0214` / `s0556` → `agent_rated`（上一轮已修好却还挂着 unverified） | 627/49 → **628/48** |
+| **证明题题型** | `type='blank'` 且 `analysis` 以「证」起头 ⇒ `type='proof'`（PROOF_RE 只查 stem，这些 stem 没写「证明」二字） | **24 道**（外审口述 21，实测 24） |
+| **kid 重标** | 章节感知的 `section → kid` 映射（26 条）+ 章内关键词打分兜底（16 条）+ 手工判 6 条（`s0407→l4n2` `s0413→l3n2` `s0419→l2n3` `s0421→l4n1` `s0074→l1n1` `s0178→l1n1`） | 核查 **75 道**，**实改 72 道**（另 3 道 `s0178`/`s0413`/`s0419` 核查后**保留原跨章 kid**，无 DB 改动）；`kid` NULL 归 **0** |
+| **洁净层盲抽** | `random.Random(20261216)` 从 628 池抽 50，跑 `structurally_complete` + 4 个残渣正则（**规则盲抽**，非语义盲读） | **47 干净 / 3 轻微**（s0090、s0256 填空 `=` 尾；s0041 方法尾，见 ADR-046 已清）。第 6 轮外审**逐题语义实读**同批 50 题：致命不可练 **0/50**，轻中度瑕疵 4/50（s0228/s0476/s0670/s0596） |
+| **`segment_hybrid` 前移** | 新增 `HEADING` 正则 + `join_question_blocks()`：拼 stem/solution 时跳 `NON_QUESTION_TYPES`、**撞到「下一节标题」就 break**（原来只在 `strip_nonquestion_blocks` 里做事后截断，重跑 segmentation 会再脏一次） | — |
+| **array 超列** | `recheck_practiceable.array_overflow()`：`\begin{array}{cc}` 声明 n 列、某行 `&`+1 > n → 结构不完整（只纳「超列」这一种，别的不判） | 进入 `structurally_complete` |
+| **`math-verify`** | `import sympy` → ModuleNotFoundError；`math_verify` 同样没有。**没装包**（红线），PoC 挂账 | — |
+
+**实测（本轮结束）**：`verify` **628 / 48** · `type` blank 387 / choice 103 / proof 186 · `kid` NULL **0** ·
+难度（agent_rated 生效值）1/2/3/4 = 38 / 346 / 223 / 21 · 三栏渲染 676/676 · 412/412 · 676/676 ·
+字符守恒 1764/1764 · unittest 266 · vitest 271 · refcheck 全绿。
+
+**备份**（每次写库前，全部在 `data/backups/`）：`math-drill-20261216-pre-titlefrag.db`（清零前）·
+`-pre-closings.db`（s0157/verify/type 前）· `-pre-kid.db`（kid 前）· `-pre-methodtail.db`（方法尾前）·
+`-pre-spanfix.db`（重删修前）· `-pre-tails2.db`（第 6 轮尾修前）· `-pre-downgrade-other-banks.db`（2367 条降级前）。
+
+**还没做**：`math-verify` PoC（缺依赖）· `jmdw-gailv` 的 40 条概率特有硬错（`P(B|A)` 14 / 分布表 27）·
+6 道变形四选一（`s0084`/`s0133`/`s0182`/`s0228`/`s0296`/`s0322`，`(\mathrm{A})`/`（A）`/`\tag{A}`/`(Å)` 没命中切分正则）。
+（s0041 的「方法 8」尾已清 —— 见 ADR-046。）
+
+
+## ADR-046 · 第 6 轮外审收口：两个新闸门都有 P1（2026-12-16）
+
+第 6 轮外审：**线代 628 题主体可收官**（自用开练达标），但抓出本轮新加的两个**通用**闸门各 1 个 P1
+（不能原样带去迁其余 8 本书）+ 1 处**实测误删**（`s0577`）。已全部修完。
+
+| 级别 | 问题 | 修法 / 实测 |
+|---|---|---|
+| **P1-1** | `strip_title_fragments.clean_text()` **不合并重复 span**：`s0577` 的 provenance 有**两块同义页眉**（gid 7490/7528）⇒ 同一 `(field,s,e)` 产出两条 ⇒ 连切两刀，第二刀把紧跟的 **`解法二 二次型的矩阵为`** 11 字合法解析吃掉（7115→7093） | 新 `merge_spans()`（**去重 + 合并重叠**，切片前做）；`options` 也纳入清洗（之前查了没改）；从 `-pre-titlefrag.db` **重洗恢复** `s0577` → **7104** 字（11 字回来了）。重算全库确认**只有 s0577 这一题**受影响（其余 41 题 0 误删） |
+| **P1-2** | `recheck_practiceable.array_overflow()`：① `tail.find("\end{array}")` **零深度** ⇒ 外层 `{r l}` 套 4 列内层 array 直接误报（线代 **113 处命中里 ~88 处是合法嵌套**）；② `re.sub(r"[^lcr|p]","",spec)` 把 `|` **当成列**（`{ccc|c}` 4 列算成 5 列）；③ 不认 `*{k}{c}` 与 `\&` | 重写：**深度感知**的 `\end{array}` 配对 + `_mask_environments()` 剥嵌套 + `_spec_cols()` 正确解析（`|`/`@{}`/`>{}` 不算列、`*{k}{x}` 展开、`p{}`/`m{}`/`b{}` 计 1 列、`\&` 不算分隔）。严格版在线代命中 **18 题**（真超列，如 `{cccc}` 放 5 格、`{cc}` 放 3 列对角阵） |
+| **P2** | `s0396` 与 `s0371` **重复**（题干相似度 **0.9765**，只差题号/标点）⇒ 上一轮「外审说退 s0396」的真正理由是它 | `s0396` → **`unverified`**（`s0371` 留池） |
+| **P2** | 尾修 6 处残留 | `s0214` 削尾「向量的运算」· `s0503` 削尾「实对称矩阵的正交相似对角化」· `s0501` 题干削尾「中」· `s0144` 解析尾补 `4.`（原来悬在 `所以， r(A) =`）· `s0378` `\right.中经验证`→`\right.经验证` · `s0413` 削尾「中」 |
+| **P2** | 5 个新备份散在 `data/` 根目录（不是 `data/backups/`） | 全挪进 `data/backups/` |
+| **P2** | ADR-045 三处滞后记录 | 已改：`s0157` 84→**79** · kid「75 核查 / **实改 72**」· 备份链补 `-pre-methodtail.db` 等 · s0041 方法尾「已清」 |
+
+**新增单测**（`tests/test_corpus_mechanics.py`，+6 条）：`TestArrayOverflow` 4 条（嵌套不误报 / `|` 不算列 /
+真超列必报 / `*{k}{c}` 展开）· `TestTitleFragmentSpans` 2 条（`merge_spans` 合并 / 重复 hit 只删一次 ——
+`s0577` 原案）。
+`unittest` 266 → **272**；vitest 271；refcheck 全绿。
+
+**最终状态**：`verify` **627 / 49**（s0396 退）· `type` blank 387 / choice 103 / proof 186 · `kid` NULL **0** ·
+三栏渲染 676/676 · 412/412 · 676/676 · 字符守恒 1764/1764 · 难度（agent_rated）38/346/223/**20**（第 7 轮外审纠正：`s0396` 退池后 4 只剩 20，原来写 21 是 628 时的数）。
+
+**仍未做**：6 道变形四选一（`s0084`/`s0133`/`s0182`/`s0228`/`s0296`/`s0322`，`(\mathrm{A})`/`（A）`/`	ag{A}`/`(Å)`
+没命中切分正则，留到迁其余 8 本时一并增强 `split_question_types.py`）· `math-verify` PoC（缺 sympy）·
+`jmdw-gailv` 40 条概率硬错 · **git commit（本仓红线：我不做 git 写操作）**。
+
+## ADR-047 · 列表摘要：定界符包裹的环境块 `\left| \begin{array}…\right|`（2026-12-16）
+
+**现象**（题库列表截图整屏）：`【3.4】设 D_5 = \left| 公式块 \right|，求…`——每张卡都是
+`\left|`/`\right|` 的**红字**夹一个「公式块」胶囊。
+
+**根因**（`stemSummary.ts`，与上一轮修的渲染路径**不是同一条**）：
+`scanStructure()` 先摘 `\begin{env}…\end{env}`，而 `array` 不在 `ENVIRONMENTS` ⇒ 兜底「公式块」；
+`\left|` / `\right|` 被留在正文，各被 autoLatex 包成 `$\left|$` / `$\right|$` ⇒
+KaTeX `ParseError: Expected delimiter` ⇒ 前端降级红字。**刷题页**整题走 `parseRichText` 的
+分支 1（`\left` 起头整块吸收），所以上一轮 676/676 渲染闸测不出来这一屏。
+
+**实测（线代 676 题）**：摘要含 `[公式块]` **127 题**、含 `\left`/`\right` **128 题**；
+语料 421 个环境块里 **208 个**是定界符包裹的（`\left[` 98 · `\left|` 63 · `\left\{` 47，全部配对、0 未闭合）。
+
+**修**：`readDelim()` / `findDelimitedEnv()` / `delimitedPlaceholder()`；`scanStructure` 在
+`\begin{` 分支**之前**先认 `\left<delim> … \begin{env}…\end{env} … \right<delim>` 整块。
+**语义取自定界符**（`|`→行列式 · `[…]`/`(…)`→矩阵 · `\{…\right.`→方程组），环境名兜底；
+维数照旧用 `\\` / `&` 数（`envDimensions`）；新 aria `[方程组]` 计入 `PLACEHOLDER_TOKENS`。
+`\right` 缺席 ⇒ 不吃整块（退回只摘环境块，不吞后文）；`\left(` 后面不是环境块 ⇒ 路径不变。
+
+**结果**：`[公式块]` **127 → 3**（剩 3 条是裸 `array{l}`，无定界符，兜底合理）·
+`\left`/`\right` 残留 **128 → 4**（剩 4 条是合法行内 `\left|A\right|`）·
+1001 个 math 段过 `katex throwOnError` **0 错**。
+
+**测试**：`stemSummary.test.tsx` +7（4 条参数化 + 真实题干回归钉 + `\right` 缺席退回 + `\left(` 非环境块）
+→ 37 条；vitest 271 → **278**；`tsc --noEmit` 0 错；`vite build` → `index-CKtbb0qm.js`
+（dev 服务的 `static_root` 已指 `frontend/dist`，reload 即生效）。
+
+---
+
+## ADR-048 · 「请教练讲这题」出站深链：`VITE_COACH_URL` + 只预填不发送（2026-12-16）
+
+> **状态**：已由 **ADR-057** 取代（从跨站外链改为研数控制台内第 6 个侧栏页 `#/coach` + 同域反代 `/coach-api/*`）。
+
+**背景**：看题/复盘时想直接让教练（agent v2）讲这道题，现在只能手动「复制题号」再切窗口粘。
+两边**唯一需要**的耦合就是一个 URL —— 教练侧已实现 `/?qid=<题号>&action=<动作>`（`deepLink.ts`）。
+
+**决定**：
+
+1. **配置走构建期 `VITE_COACH_URL`**（站根），未配 / 配错 ⇒ **入口不渲染**（fail-closed）。
+   代价写明：换地址要重新 `npm run build`（并在构建环境里给这个变量）。
+   换来的是 **math-drill 零后端改动** —— 不用给 `bridge/api.py` 加 `/api/config`，
+   也不用把运行期配置塞进 `settings`（那是 `server_authoritative` 的用户 blob，
+   前端没有合法写路径，塞进去要破 ADR-034 的同步契约）。
+   弃掉的备选：设置页字段（本机偏好，换浏览器就丢，语义也不对——它不是"偏好"）、
+   `/api/config` 运行期端点（要动 bridge + 一条新 ADR + refcheck 的端点集合，代价与收益不成比例）。
+
+2. **校验在构造里做，不靠调用方自觉**（`frontend/src/lib/coachLink.ts`）：
+   `new URL(raw)` → 只认 `http:`/`https:` → 拒 `username`/`password` →
+   带 `search` 或 `hash` 直接判为"这不是站根"返回 `null`；
+   归一站根尾斜杠后，用 `searchParams.set('qid'|'action')` 组装，**不手拼 `?qid=`**。
+   手拼的两个真实坏法：配置里本来就带 query（`…?from=console`）⇒ 参数被吃掉；
+   自己拼转义 ⇒ 与对方 `URLSearchParams` 的解码口径对不上。
+
+3. **题号白名单与教练侧逐字符一致**：`/^[A-Za-z0-9._:-]{1,64}$/`，且**绝不 `trim()`**。
+   不合白名单 ⇒ `null`（脏参数唯一来源是别人构造的链接）。
+   ⚠️ 这是**跨仓库的同一份契约**：改一边必须同时改另一边，两边测试都钉着这一行。
+
+4. **`action` 只有三个值**（`explain` / `review` / `hint`），认不出回退 `explain` ——
+   与教练侧 `deepLink.ts` 的回退完全一致。
+
+5. **入口只是一个 `<a href target=_blank rel="noopener noreferrer">`**：
+   不 `fetch`、不 `prefetch`、不带任何凭据（数学侧的 cookie 不出域，URL 里不放 token）。
+   教练侧收到的是普通 GET 导航：**只新建会话 + 预填输入框，绝不自动发送** ——
+   GET 参数触发模型调用是**计费型 CSRF**（一枚外站 `<img src>` 就能刷钱），
+   这条红线在教练那边由部署与测试各自钉着。
+
+6. **不对 `unverified` 题特判**：教练收到 `math_drill_stem` 的 400 后会如实说明
+   （它那边的 eval D6 正盯着"能不能看懂拒绝理由"）。少一个分支就少一处将来要对齐的东西。
+
+7. **样式复用 `buttonClasses({ variant: 'secondary', size: 'sm' })`**（ADR-036 的既定复用处），
+   不手抄类名、不用 `primary`（一屏只允许一枚 primary CTA 的纪律不能因为多一个外链就破）。
+   顺带把按钮容器的 `shrink-0` 换成 `min-w-0` + `flex-wrap`：`shrink-0` 让容器**不肯缩**，
+   `flex-wrap` 也就永远没机会生效 —— 三颗按钮在 390px（移动端 / 错题 Sheet）会横向溢出。
+
+8. **新增 `frontend/src/vite-env.d.ts`**：`VITE_COACH_URL?: string`。不声明也能编过
+   （`vite/client` 的 `[key: string]: any` 兜底），但那样"漏掉空值判断"不会红。
+
+**测试**：新用例 `frontend/src/__tests__/coachLink.test.tsx`（+15）——
+配置 fail-closed 7（站根正常 / 尾斜杠归一 / 子路径保住 / 空与非绝对 URL / 协议 / userinfo / query+hash）、
+题号与动作 5（不 trim / 白名单外 / 三个合法动作 + 未知回退 / `coachAction` / `:` 走百分号编码）、
+详情页 3（href 精确 + `target=_blank` + `rel` 含 `noopener`·`noreferrer` / 未配置时**页面上没有这个入口** /
+渲染不向教练站发请求）；`vi.stubEnv` 一律 `afterEach` 里 `vi.unstubAllEnvs()`（否则污染后续用例）。
+vitest 282 → **297**；`tsc --noEmit` 0 错；`vite build` 无 >500 kB chunk；
+`python3 -m unittest discover -s tests` 272 条 OK；`scripts/refcheck.py` 全绿。
+
+**代价 / 未做**：① 生产构建当前**没设** `VITE_COACH_URL`（教练站未上线）⇒ 线上看不到这个按钮，
+配好并重新 build 才出现；② 只在题目详情页给了 `explain` 一个动作，
+`review` / `hint` 两个动作**没有**各自入口（错题页复用 `QuestionDetail`，所以自动获得同一个入口）；
+③ 没做"在同一标签页打开"的选项（`target=_blank` 固定：教练是另一个会话式应用，
+跳走会把研数的刷题现场弄丢）。
+
+## ADR-049 · 第 7 轮外审（方法论 + 开源对比）的处置（2026-12-16）
+
+外审第 7 轮（独立 agent）裁决：**骨架成立**（量化→根因→闸门→回归钉的工程哲学扎实），但
+**「L1/L2 100% 通用」不成立** —— 九轮打磨出的脚本是**线代这一本书的特化**，迁 8 本会在
+6 个环节直接破。抓出 6 处数字/口径偏差、6 处必破点、8 条开源对比改进项，并建议改迁移顺序。
+
+### 一、本轮已修（可复算）
+
+| 项 | 修法 | 实测 |
+|---|---|---|
+| 难度 21 → **20** | `s0396` 退池后 4 档少 1，文档三处没跟着改 | `38/346/223/**20**`（=627） |
+| 方法论文档「429 道裸选择题」自相矛盾 | 改 **403** | 与方法论文档 §5 一致 |
+| 线代 **16 题 `array_overflow` 还留在练习池** | 新 `scripts/normalize_array_specs.py`：把 `\begin{array}{cc}` 这类**列声明**补到实际列数（**只改 spec，不动内容**；`:` 是 KaTeX 合法虚竖线，也当简单 spec） | 18 字段改完，`array_overflow` 在池内 **0**；池仍 **627** |
+| 孤儿题 `imp.tongji-quanjie-1.s1-6.q1-3` 无 provenance | 补一行 provenance（bank=tongji-quanjie-1, verify=unverified, page_idx=27） | 无 provenance 的只剩 48 道 `lin.*` 演示题 |
+| **静默错包**：`P(B\|A) = P(B\|\overline{A})` 的两根竖线被当 `|…|` 绝对值（概率 17 / 全库 30 字段；KaTeX 不报错、守恒闸也过） | `autoLatex` 分支 2 加 `bracketDepthAt(s,i)===0`：`|` 落在未闭合 `(`/`{`/`[` 里 ⇒ 是条件概率竖线，不进绝对值分支 | 全库渲染硬错 **161/167 → 128/131**；新增 3 条回归钉 |
+| 分支 1 把属于正文的闭括号吞进数学段（`\Phi (0` 停在 `)` 前） | 分支 1：`)`/`}`/`]` 只在**本段有配对开括号**时吸收（深度**下限 0**，片段半截开始时不能负） | 上面那组数字的一部分；vitest 281 全绿 |
+| 摘要里 56 处 `\left\{` 单独进 KaTeX 报错 | `findDelimitedEnv` 允许 `\end{env}` 与 `\right` 之间 **≤200 字符夹缝**（`, \quad \alpha>0`），撞到另一个 `\left`/`\begin{` 就放弃；没有 `\right` 也不再返回 null（`\left<d>` 照样吃） | 摘要 `\left` 残留 **121 → 89** · 摘要 KaTeX 错 **65 → 15** · `[公式块]` 68 → 35 |
+| 探针盲区 | `allbanks_scan.mjs`：options **逐项**（不再拼一串）、display 传 `displayMode`、含 `$` 字段**单列计数**（守恒闸按设计跳过它们，但 KaTeX 错不跳） | 守恒 0/**10820**；含 `$` 字段 192（其中 KaTeX 错 34） |
+
+**本轮结束实测**：线代 `verify` 627/49 不变 · 三栏 676/676 · 412/412 · 676/676 · 守恒 1764/1764 ·
+全库渲染硬错 **128 题 / 131 字段**（修前 161/167）· 摘要 KaTeX 错 65→**15** ·
+vitest **297**（含并行会话的 `coachLink` 16 条；本 ADR +3）· tsc 0 · unittest 272 · refcheck 全绿。
+
+### 二、接受但**未做**（挂账，按外审的优先级）
+
+1. **L2 通用化（必破点）**：`backfill_structure` 只认 `第X章/§/题型N` 且默认 `--pages 364`
+   （高数 501 / 同济 441 / 浙大 426 页 ⇒ **616 题被截**；同济 4 本 `section` 命中 0、
+   `tongji-quanjie-2` chapter 0）⇒ 要 per-book Profile 的章节正则表 + 删掉 pages 默认值；
+   `recheck_practiceable` 实际**只检 `{}` 不检 `\begin/\end`**（文档写了两者）+ 硬编码 4 个线代 qid；
+   `strip_title_fragments` 把 `options` 的 JSON 字符串直接切片（会写坏 JSON）；`clean_ocr_junk`
+   的 `ANCHOR2` 只到第七章（17 处漏）；`split_question_types` 的 `PROOF_RE` 不查 `analysis`（23 题漏）。
+2. **L0 层（外审指出方法论漏的那层）**：3 本教材 **1242/1823 空 analysis**、教材↔全解 **≥585 道**
+   跨书重复 ⇒ 先做「教材↔全解」跨书匹配 + Union-Find 去重（`dedupe_duplicates` 现在是贪心两两配对，
+   3+ 重复簇只抓 2 条；`SequenceMatcher` 是 O(N²)）。
+3. **L3 方差**：17 批 false 率 0%–25%、难度均值 2.06–3.00 ⇒ 直接用 RUBRIC2 起步 + 跨章混洗分批
+   + 每批塞金标锚点 + 10% 双盲复判算 Cohen's κ。
+4. **`\X` / `\Y` 分布表**：`clean_stems` 拍平 HTML 表 ⇒ 16 处 `\X`/`\Y` 硬错 —— 数据层修，不在 L1 兜。
+5. `autoLatex` 认 `\(...\)` / `\[...\]`（18 处）；统一 `corpus_audit.py` 数据契约断言；迁移顺序改为
+   **zheda-quanjie 金丝雀 → jmdw-gailv → jmdw-gaoshu → 全解 → 教材融合**。
+
+### 三、态度记录（外审说得对的地方，照单收）
+
+- **「宁退不改」不能当万灵药**：对孤立坏题（<8%）是稳健；对**系统性**缺陷（1242 题空解析、
+  585 题跨书重复、40 字段硬错）就是把成本藏成静默弃题 ⇒ 口径改成
+  **「系统性坏形态必修根因；单书净退率 >10% 触发根因排查」**。
+- **「判分路径不用模型」要按权力写**：`verify` 是准入否决权（不决定作答对错）·
+  `choice` 双源是**否决权**（绝不拿模型答案覆写 canonical）· 模型一旦**写 canonical 或改题干数值**就是越界。
+- **「判分路径不用模型」与 `rate_practiceable` 引用的 ADR-020 表面矛盾**：须写明
+  `core/judge.py`（写 `server_true/server_false`）永不接模型；`self_report` / agent 讲评属教学交互。
+
+## ADR-050 · 第 7 轮外审的迁移前置件：L2 通用化 + L1 余项（2026-12-16）
+
+按第 7 轮外审的「迁移前必须先补」清单执行。所有改动都带回归测试（unittest 272 → **276**）。
+
+| 脚本 | 改了什么 | 为什么（外审实测） |
+|---|---|---|
+| `backfill_structure.py` | **`BOOK_PROFILES`**：每本书一组 `chapter/section/topic` 正则（同济教材 `第X章`+`第X节`+`习题N-M`；同济全解 `习题N-M` 且**从 N 推章号**；浙大教材 `第X章`+`§`；浙大全解 `第X章`）+ **`--pages` 默认 None（整本）** | 旧实现只认吉米多维奇文法 ⇒ 同济 4 本 `section` 0、`tongji-quanjie-2` 章 0；`--pages 364` 截了 **616 题**（高数 501 / 同济教材 441 / 浙大教材 426 页） |
+| `recheck_practiceable.py` | 新增 `env_balanced()`（**按名配平**的 `\begin/\end` 栈）并入 `structurally_complete()`；**线代一次性**的 s0613/s0114/s0556/s0215 定点修补加 `legacy` 闸（只对 jmdw-xiandai） | docstring 与文档都写「`{}` 与 `\begin/\end` 配平」，**代码只检了 `{}`**；另 8 本 3 题不配平会漏 |
+| `strip_title_fragments.py` | `--pages` 默认 None；**options 不再当纯文本切**（JSON 字符串会被切坏）——也**不再清洗 options**（选项是纯中文、两侧没空格，接缝判据无区分力：s0442 会误删「特征向量」） | 外审：`options` 的 JSON 直接塞 `clean_text()` 会被写坏 |
+| `clean_ocr_junk.py` | 章号正则 `[一二三四五六七]` → `[一二三四五六七八九十]+`；**`--snapshot` 改 per-book**（旧默认 `xiandai.post-junkclean.json`，跑别的书会把线代那份覆盖成空 —— 本轮实测覆盖了，损失一份 QA 快照） | 外审：17 处第八章及以上标题漏 |
+| `split_question_types.py` | ① `_OPT_MARK_RE` 认 **`(A)` / `（A）` / `(\mathrm{A})` / `\tag{A}` / `(Å)` / 全角括号**（`_option_marks()` 先收集再切片）；② **`is_proof()`**：`PROOF_RE(stem)` 或 **analysis 以「证」开头**（线代 24 道手工补的题 stem 里没「证明」二字）；③ `--snapshot` 改 per-book | 外审：6 道变形四选一没命中正则、`PROOF_RE` 不查 analysis（其余 8 本漏 20+ 道） |
+| `dedupe_duplicates.py` | `block_duplicate_groups()` 换 **Union-Find 连通分量**（3+ 同题不再漏第 3 条）；`text_similar_pairs()` 换 **6-gram 倒排召回 → 再 SequenceMatcher 精算**（不再是 O(N²)） | 外审：贪心配对漏 3 条以上重复簇（gailv 单本 56 组）、全库 1840 万对不可扩 |
+| `strip_nonquestion_blocks.py` | `--pages` 默认 None | 同上 |
+| `autoLatex.ts` | 分支 1 的字符循环：`\(` / `\)` / `\[` / `\]` 不再当控制符号吸收（**break**），交给主循环；**不做** `\(…\)` → `$…$` 的转换（试过：会破坏字符守恒 1/10820，而错误数没有进一步下降） | 外审：8 本 16 个字段 `Can't use function '\(' in math mode` |
+
+**实测（改完）**：全库（6072 题有 provenance）渲染硬错 **161/167 → 128/131** · 摘要 KaTeX 错 65 → **15** ·
+字符守恒 0/10820 · vitest **297**（含并行 coachLink 16；本 ADR +3）· unittest **276**（+4）· tsc 0 · refcheck 全绿。
+
+**未做**：`\X`/`\Y` 分布表（`clean_stems.py` 拍平的）仍在 L2 待修；L3 方差改造（RUBRIC2 起步 / 混洗 / 锚点 / κ）随金丝雀一起做。
+
+## ADR-051 · 金丝雀 `zheda-quanjie`（311 题）跑完整 SOP（2026-12-16）
+
+按第 7 轮外审的迁移顺序，先拿**最小的高错密度书**当金丝雀（311 题），把 L2 通用化后的 SOP 跑通。
+
+| 步 | 做了什么 | 实测 |
+|---|---|---|
+| 0 形态扫描 | `allbanks_scan`（修前） | n=311 · type 全 blank · verify 全 unverified · chapter/section/topic 全空 · KaTeX 硬错 **33 题 / 34 字段** · `□` 0 · fox 0 |
+| 1 结构 | `backfill_structure --book zheda-quanjie --apply` | 章 **311/311**（第十五章 59 / 第一章 40 / 第八章 32 …）· 节 0（书里没有节标题）· topic 0 |
+| 2 清洗 | `strip_nonquestion_blocks` → `clean_ocr_junk` → `strip_title_fragments` → `dedupe` | 109 题 221 处 · 0 · 2 题（s0191 的 `\sum = 131.` 页脚残片）· 0 组（1 对 0.997 只报不删） |
+| 3 分轨 | `split_question_types --apply` | proof **33** · choice **0**（7 道有选项但解析里抄不到答案字母 ⇒ 不切） · blank 278 |
+| 4 可练性 | **8 批子代理**（RUBRIC2 · 按字符预算切批 · `random.Random(20261216)` 打散） | 覆盖 **311/311**、异常 0 ⇒ 可练 **255**（82.0%）· 不可练 **56** · 难度 1/2/3/4 = **24/173/111/3**；`agent_difficulty` 新增 113 行 |
+| 5 闸 | `allbanks_scan`（修后） | 硬错 33/34 → **25/26**；全库 82 题 / 84 字段（修前 161/167）· 字符守恒 0/10820 · vitest 297 · unittest 276 · tsc 0 · refcheck 全绿 |
+
+**56 条 false 归因**（`stem_ok`/`solution_ok` 组合：F/T 26 · F/F 20 · T/F 10）：
+跨题引用（「在第 N 题中」数据留在前题）**17** · OCR 乱码/错序 **16** · 版面噪声**11** · 缺图**8**（有重叠）。
+典型：`s0200` 题干链霉素数据 OCR 成 91.0（应 11.0，答案与 F 比全变）· `s0304` 题干蓝车 74 vs 解表 46 ·
+`s0302` 15 对样品只列到 14 对 · `s0072` 引用第 9 题联合密度 · `s0131` solution 空。
+
+**跨批口径**：18 条跨题引用里 14 判 false、4 判 true（那 4 条引用的东西**不影响本题入题条件**：`s0301`/`s0266`/
+`s0296`/`s0239`）—— 8 批子代理对「缺数据 → 不自足」口径一致（逐批自查都写明同一条）。
+
+**为什么可练率 82% < 85% 目标线**：zheda-quanjie 本身就是全库 KaTeX 密度最高的一本（12.9%），
+56 条 false 的主因（OCR 乱码 16 / 跨题引用 17）**不是根因能修的**（要修得回到原书扫描页）。
+
+**产物**：`~/workspaces/DeepSeek/math-drill-qa/rate-2026-12-16-zhedaqj/`（batch-00..07.json · verdict-00..07.json ·
+ratings.json · ratings.applied.json · merge.py · blind-50.json）。
+**备份**：`data/backups/math-drill-20261216-pre-zhedaqj.db`（流程前）· `-pre-zhedaqj-ratings.db`（落判定前）。
+**另**：`clean_ocr_junk` 的 snapshot 默认路径被改成 per-book 之前，这次跑把线代的
+`data/candidates/xiandai.post-junkclean.json` 覆盖成了空（QA 快照丢失，已记）。
+
+### ADR-051 追加（同日）：盲抽 50 + 结构闸回扫 + `corpus_audit.py`
+
+- **盲抽 50 题语义实读**（另一个子代理，逐条读完整 stem+solution、把关键数值重算一遍）：
+  **clean 25 / minor 25 / fatal 0** —— 可练判定的抽样没有抓到致命误判。
+  最接近边界的是 s0296（题干「试用上题结果」）与 s0061（两问 f(x) 挤在一起），均**不改答案** ⇒ 记 minor。
+- **结构闸回扫**（第 7 轮外审的教训：写了闸门没跑）：`agent_rated` 里 zheda-quanjie 有 **6 题**
+  并不过硬不变量（brace 不平衡 s0274/s0292/s0059/s0027/s0080 · array 超列 s0162）⇒ 全部
+  `verify='unverified'`（备份 `math-drill-20261216-pre-structdrop.db`）⇒ zheda 可练 **249/311**（80.1%）。
+  另 14 道线代 agent_rated 只不过**启发式** `structurally_complete`（填空尾 `=`，`则 |aE-A^n| =`）——
+  那是启发式不是契约，**不动**。
+- **新 `scripts/corpus_audit.py`**（只读、零依赖、12 条断言）：A1 孤儿 · B1 硬不变量（brace/env/array）·
+  B2 启发式 WARN · C1/C2 blocks+analysis · D1 choice 契约 · E1 type 合法 · F1 块级重复 0 ·
+  G chapter 填充 · H1 难度 · I1 kid（WARN）。**当前 FAIL 0**（WARN：B2 14 条填空尾 `=`、I1 zheda 缺 kid 41/249）。
+  → 以后「闸门写了没跑」这件事有一条命令能抓住。
+
+## ADR-052 · 第二本 `jmdw-gailv`（641 题）+ 一次 cleaning 事故（2026-12-16）
+
+### 一、gailv 走完 SOP
+
+| 步 | 数字 |
+|---|---|
+| 结构 | 章 641/641 · 节 514 · 题型 641 |
+| 清洗 | `strip_nonquestion_blocks` 135 题/262 处 · `clean_ocr_junk` 130 题/117 处（`□□□` 57→3）· `strip_title_fragments` 33 题/33 处 · **Union-Find 去重 56 组 → 56 题 unverified** |
+| 分轨 | choice **77** · proof **43** · blank 521 |
+| 可练性（15 批子代理，585 题） | **526 / 585 可练**（89.9%）· false 59 |
+| 结构闸回扫 | 2 题过硬不变量不过（s0564 brace · s0385 env 且 analysis 19k 字）⇒ 再退 2 |
+| **最终** | `agent_rated` **524** / `unverified` 117（=59 判 false + 56 重复 + 2 结构）· 难度 1/2/3/4 = **69/324/129/2** · choice 71 / proof 35 / blank 418（在池） |
+
+**gailv false 11 批汇总的典型**：`s0517` 解答 −8.06 印成 −0.86 · `s0113` 0.5665 印成 0.0567 ·
+`s0047`/`s0220` 选项被 OCR 切碎错位 · `s0602`/`s0259`/`s0561`/`s0612` 「在【x.y】题中」跨题引用 ·
+`s0431` Φ(2.5) 引表 0.944（应 0.994）· `s0591` 2960 应为 1960（F 由 2.57→5.382，结论反转）· `s0015` `\bar{A}\bar{B}` 应为 `\overline{AB}`。
+跨批口径：6 条跨题引用里 5 条判 false、1 条（s0280「修用上题」→ 标准瑞利分布可定）判 true。
+
+### 二、事故：`strip_title_fragments` 被 VLM 英文幻觉当标题池
+
+高数跑 `migrate_book` 后 KaTeX 硬错 13 → 16，逐条对拍（backup vs 现库）抓到 **q170 / q493**：
+- `F^{\prime}(x)` → `F^{\prime= \pi`（删了 `}(x) `）；`\text{在}` → `\{在}`（删了 `text`）
+- 根因：`strip_title_fragments.find_hits()` 把**任何 NON_QUESTION 块**当标题池 —— 高数有 VLM 英文幻觉
+  footer（`Theorem 1.2. (A) Let \mathcal{F}(x) …` / `The image contains no discernible text…`），
+  `_longest_in` 在它们里挑出 `(x) ` / `text` 这种 4 字符碎片「按接缝删」。
+- 修：标题块**必须含 ≥3 个汉字**（`_CJK` 过滤），并加 `MAX_TITLE=200` 上限（gailv 有上万字 VLM 复读，O(L²) 卡死过）。
+- 回滚：从 `data/backups/math-drill-20261216-pre-jmdw-gaoshu.db` 恢复 → 重跑 `migrate_book --apply`。
+- **恢复第一次没生效的真凶**：`data/candidates/jmdw-gaoshu.pre-split.json` 是**坏状态那次**写的
+  ⇒ `split_question_types --source snapshot` 一跑就把坏的 stem 又写回来了。
+  删掉该快照重跑 → q170 恢复 `F(x)`。
+  **教训：快照与库状态是绑定的；重跑前先确认 snapshot 是好的那一份。**
+
+### 三、工具
+
+- 新 `scripts/migrate_book.py`（一本书 L2 流水线：backup → backfill → strip → clean → title → dedupe → split）
+- 新 `scripts/corpus_audit.py`（12 条只读断言；`FAIL 0`，WARN：启发式 19 条填空尾 `=`、kid 缺失 gailv 13 / zheda 41）
+- 全库渲染硬错 **82 题 / 87 字段**（本轮起点 161 / 167）；练池 = 627 + 249 + 524 = **1400**
+
+### ADR-052 追加：gailv 盲抽 50 题语义实读
+
+独立子代理逐题读完整 stem+solution 并复算数值：**clean 36 / minor 14 / fatal 0**（没有一条「可练」判错）。
+10 条 minor 全是「不改答案」的：尾挂短节标题（s0251/s0323/s0465/s0344）、OCR 残渣（s0579 页码 277、
+s0135 半截节标题、s0491/s0488 下标残渣、s0322 空 `\left.\right\}`、s0121 多「中」字）、
+引用了题内没有的图（s0492 图6-1.51 · s0360 图4-4.22，数值可由题设算）、选项内联 type=blank（s0146/s0344）。
+唯一真算错：s0541 解答 `D(T₁)` 写成 8/15·θ²（应 5/18·θ²），但结论「T₃ 更有效」不变。
+（zheda 金丝雀盲抽：clean 25 / minor 25 / fatal 0。）
+
+## ADR-053 · 第三本 `jmdw-gaoshu`（1338 题）+ 渲染闸回扫（2026-12-16）
+
+### 一、gaoshu 走完 SOP
+
+| 步 | 数字 |
+|---|---|
+| 结构 | 章 **1326/1338** · 节 1325 · 题型 927 |
+| 清洗 | `strip_nonquestion_blocks` 9 题/9 处 · `clean_ocr_junk` **221 题/180 处**（`□□□` 451→10）· `strip_title_fragments` 51 题/71 处（**修 CJK 过滤后重跑的那次**）· 去重 0 组 |
+| 分轨 | choice **185** · proof **181** · blank 972 |
+| 可练性 | **34 批子代理**（1338 题全量）→ **1204 可练**（90.0%）· false **134** |
+| 结构/渲染闸回扫 | **11 题**退（结构 2：q127/q493；KaTeX 报错 9：q1017/q212/q24/q633/q682/q69/q703/q792/q950） |
+| **最终** | `agent_rated` **1193** / `unverified` **145** · 难度 1/2/3/4 = **128/716/345/4** · 池内 blank 858 / choice 168 / proof 167 |
+
+**false 134 的典型**：解答被抄进题干（q892/q357/q525/q354/q891/q824/q1062/q550…）· 尾挂整段下一节知识要点
+（q230/q959/q416/q776/q591/q972/q630/q979/q472/q941/q1289/q993/q494/q911…）· 题干引图缺图
+（q332/q878/q962/q635/q1029/q669/q229/q641/q1168/q616…）· 选项粘连/缺失（q646/q247/q389/q136/q803/q1277/q331/q660/q866…）·
+数值答案错（q1308 量纲倒置 · q607 5π/4+√3 · q1328 漏 2^x · q637 · q385/q524/q180/q300 撇号阶数）·
+OCR 符号错改题意（q1086 ππ→nπ · q1057 根指数 · q497 上限 st→x · q483 e^{t²}→e^x · q742 τ→x · q210 \cosh · q167 2tx→2tr）·
+VLM 幻觉吃掉解答（q932/q161/q574/q8）。
+
+### 二、闸门漏网：**渲染闸以前没回扫**
+
+收 gailv/zheda 的判定后，`allbanks_scan` 与 `verify` 交叉发现 **23 道 agent_rated 有 KaTeX ParseError**
+（gailv 9 + zheda 14）→ 一并 `unverified`（备份 `math-drill-20261216-pre-renderdrop.db`），练池 1400→1377。
+gaoshu 落地后同样回扫：又 9 题 + 结构 2 题 → 退（备份 `-pre-gaoshu-structdrop.db`）。
+→ **口径落地：`agent_rated` 必须三栏渲染 0 错 + 结构硬不变量全过**。
+（`corpus_audit.py` 查结构，渲染靠 `probes/allbanks_scan.sh` + 交叉）
+
+### 三、终态（2026-12-16 16:50）
+
+练池 **2570** = 线代 627 + zheda 235 + gailv 515 + gaoshu **1193** ·
+`corpus_audit` FAIL 0（WARN：B2 填空题尾 `=` 43 条 · kid 缺 gailv 13 / zheda 38 / gaoshu 132）·
+全库渲染硬错 80 题（其中 agent_rated 0）· 字符守恒 0/12080 · vitest 297 · unittest 276 · refcheck 绿。
+
+**待办**：gaoshu 盲抽 50（已派）→ 全解两册（19+14 批判定批次已切好）→ 教材三本（`fuse_textbook.py` 已就绪）。
+
+## ADR-054 · 第四本 `tongji-quanjie-1`（757 题）+ 全解上册的 segmentation 缺陷（2026-12-16）
+
+### 一、走完 SOP
+
+| 步 | 数字 |
+|---|---|
+| 结构 | 章 756/757 · 节 756（1 条孤儿无 blocks）· 题型 0 |
+| 清洗 | `strip_nonquestion_blocks` 172 题/358 处 · `clean_ocr_junk` 0 · `strip_title_fragments` 4 题/4 处 · 去重 0 |
+| 分轨 | choice 28 · proof 127 · blank 602 |
+| 可练性 | **19 批子代理**（757 题全量）→ **472 可练**（62.3%）· false **285** |
+| 闸回扫 | 4 题退（结构 1 s0548 · blocks 空 1 孤儿 `s1-6.q1-3` · 渲染 2 s0479/s0517） |
+| **最终** | `agent_rated` **468** / `unverified` **289** · 难度 1/2/3 = **62/298/108** · 池内 blank 336 · choice 22 · proof 110 |
+
+### 二、**根因**：全解上册的 OCR 块序被毁（segment 阶段）
+
+- `analysis` 空 **154 / 757**，`stem` 空 **32 / 757** → 集中在 习题7-10（83/219）· 4-3（21/24）· 4-4（23/44 + 17 空 stem）· 4-5（20/42）
+- 看块流：**4-2 的题干 1–25 连着排，之后才「解 注意…」+ 编号解答 1–25（题解分离）**；
+  **4-3 一块摆两道题**（"1. ∫x sin x dx. 2. ∫ln x dx."），且 **s0274/s0275 共用同一 gid 3187**；
+  块边界还出现跨题漂移（s0239 断在「曲率半径 ρ=…，」→ 续文漂到 s0240 的题干头）。
+- ⇒ **41% 的 false 是 segmentation 的锅，不是题目坏**（每批里 空栏 6–11 条 + 栏位倒置 1–3 条）。
+- **建议**：要救得为这本书**重做 segmentation**（按题号把「编号题」与「编号解」配对，并按 `1.`/`2.` 切块）——尚未开工，等 YG 拍板。
+  当前**照实跑完**：能用的 468 条入池，其余 289 如实退。
+
+**盲抽 50** 已派。全解下册（`tongji-quanjie-2` 14 批）已在跑：00–06 已派。
+
+**终态**：练池 **3038** = 线代 627 + zheda 235 + gailv 515 + gaoshu 1193 + quanjie-1 468 ·
+`corpus_audit` FAIL 0 · 全库渲染硬错 80（agent_rated 0）。
+
+## ADR-055 · 第五本 `tongji-quanjie-2`（526 题）+ quanjie-1 盲抽（2026-12-16）
+
+### 一、tongji-quanjie-2 走完 SOP
+
+| 步 | 数字 |
+|---|---|
+| 结构 | 章 526/526 · 节 526 |
+| 清洗 | 无（clean_ocr_junk 0 / strip_title_fragments 12 题/13 处 早前已做） |
+| 分轨 | choice 25 · proof 66 · blank 435 |
+| 可练性 | **14 批子代理**（526 题全量）→ **410 可练**（78.0%）· false **116** |
+| 闸回扫 | 7 题退（结构 2：s0172/s0108 · 渲染 5：s0188/s0192/s0236/s0292/s0367） |
+| **最终** | `agent_rated` **403** / `unverified` 123 · 难度 1/2/3/4 = **56/227/119/1** · 池内 blank 328 · choice 18 · proof 57 |
+
+**false 116 的典型**：空解答（每批 4–8 条）· 题干吞解答（s0137/s0291/s0041/s0022/s0136/s0309）·
+题干/选项 OCR 硬伤（s0353 指数 2n→2^n · s0199 ∫_{−Γ}^1 · s0394 f_γ 应 f_y · s0459 选项掉进 solution ·
+s0365 四选项全缺）· 子题掉进 solution（s0321/s0218）· 选项混装（s0045/s0235）· 解答被下一题顶掉（s0432/s0316）。
+
+### 二、tongji-quanjie-1 盲抽 50
+
+**clean 28 / minor 22 / fatal 0** —— 50 条「可练」判定复核全成立。
+另发现一处 **reason 串行**（s0197 的 reason 是 s0019 的数列题内容）——`practiceable` 本身仍成立，记账。
+
+### 三、终态（2026-12-16 17:30）
+
+练池 **3441** = 线代 627 + zheda 235 + gailv 515 + gaoshu 1193 + quanjie-1 468 + quanjie-2 **403** ·
+`corpus_audit` FAIL 0（20 条断言）· 全库渲染硬错 80（agent_rated 0）· refcheck 绿。
+
+**下一步**：教材三本（`fuse_textbook.py` 已就绪：教材↔全解匹配 349/287/245，可补 852 条空解析）。
+
+## ADR-056 · 教材三本：L2 + 跨书融合 + **部分判定**（按 YG 指示止步，2026-12-16）
+
+YG 指示：「**跑一半的继续跑完，没开始跑的都先停止**」。
+
+### 一、做了什么（三本教材全量 L2 + 跨书融合）
+
+| | tongji-jiaocai-1 | tongji-jiaocai-2 | zheda-jiaocai |
+|---|---:|---:|---:|
+| n | 677 | 567 | 579 |
+| 结构（章/节） | 677/677 | 567/567 | 579/528 |
+| 分轨 proof | 96 | 68 | 46 |
+| `fuse_textbook` 匹配 → 补 analysis | **351** | **287** | **246** |
+| 融合后空 analysis | 461→186 | 405→120 | 376→130 |
+
+匹配上的 884 条：`answer_source='cross_book'` + `verify='unverified'`（全解那条的重复，不进池）。
+
+### 二、可练性：16 批里**跑了 7 批**（其余 9 批按指示未开始）
+
+| | 已判 | false | 结构/渲染闸退 | **agent_rated** |
+|---|---:|---:|---:|---:|
+| tongji-jiaocai-1 | 191/191 | 24 | 9（结构 6 + 渲染 3） | **158** |
+| tongji-jiaocai-2 | 64/160 | 2 | 0 | **62** |
+| zheda-jiaocai | 0/203 | — | — | 0（**未开始**） |
+
+未跑：jiaocai-2 的 3 批（02–04）· zheda-jiaocai 的 6 批 —— batch 文件已切好，随时可续。
+
+**false 典型**：教材正文尾挂（60–83% 长度的下一节知识要点 → s0528/s0342/s0304/s0521/s0346/s0206/s0526/s0227/s0228）·
+题干只有定义式无设问（s0006/s0007/s0009/s0010）· 跨题引用（s0677「将例2中的行列式」）· 题干吞解答（s0254/s0489）·
+题干 OCR 改题意（s0166 e^{yz}→e^{γx} · s0530 摆线参数行）。
+
+### 三、盲抽 50（tongji-quanjie-2）
+
+**clean 26 / minor 24 / fatal 0**（四条盲抽合起来：zheda 25/25/0 · gailv 36/14/0 · gaoshu 33/17/0 · quanjie-1 28/22/0 · quanjie-2 26/24/0，**fatal 全 0**）。
+
+### 四、终态（2026-12-16 17:45）
+
+练池 **3661** = 线代 627 + zheda 235 + gailv 515 + gaoshu 1193 + quanjie-1 468 + quanjie-2 403 +
+jiaocai-1 **158** + jiaocai-2 **62** ·
+`corpus_audit` **FAIL 0**（24 条断言）· refcheck 绿。
+
+**未完成**（按 YG 指示停）：教材剩余 9 批评定（jiaocai-2 的 3 批 · zheda-jiaocai 的 6 批）·
+全解上册重做 segmentation（41% false 的根因）· kid 缺失 WARN。
+
+---
+
+## ADR-057 · 教练（agent-v2）并入研数控制台：前并后分、单域反代、反代身份闸（2026-12-16）
+
+**背景**：教练此前是一个**独立站点**（另一个仓库、另一个前端、另一个端口），看题时要点外链开新窗口，
+登录、材质、路由全都要再来一遍 —— 体验被切成两半。决策：把它变成研数控制台的**第 6 个侧栏入口** `#/coach`，
+复刻研数控制台的 macOS 轻材质（ADR-036），教练的**全部核心能力一个不砍**（工具卡片五态、审批、本轮用量、
+流式思考块、Markdown+KaTeX、会话管理、统计浮层）。同时保留既有红线：题号深链「**只预填、不自动发送**」
+（GET 参数触发模型调用 = 计费型 CSRF）。
+
+**架构选型（方案 D：前并后分）**
+
+- **前端并入**本仓 `frontend/`：`src/coach/` 纯逻辑核（transport / store / runtime / projection / turnUsage /
+  stats / context / deepLink / format / useCoachStore 等）+ `src/components/coach/` 9 个组件 +
+  `src/pages/CoachPage.tsx`（**懒加载**独立 chunk，`React.lazy`）；`CoachProvider` 在顶层保活 SSE 与审批卡片。
+- **后端留在独立仓库**（`Agent project` 的 v2 服务）与独立 systemd 进程（`127.0.0.1:8770`）：
+  本仓**零后端改动**（`bridge/` 一行不动），教练原有的 12 条接口路径一字不改。
+- 同域由 Caddy 的 `/coach-api/*` 统一反代（`deploy/caddy.block` 的 `math.zhu2006.xyz` 块）。
+- 教练自己的独立前端（`v2/web/`）**冻结**，不再改业务代码。
+
+**鉴权与安全边界**
+
+- 生产：Caddy 在 `/coach-api/*` 上**先剥离客户端自带的 `Remote-*` 头**，再无条件的 Authelia `forward_auth`
+  （**不走 `@browser` 豁免** —— 豁免会让「伪造 Authorization + 伪造 Remote-User」有路可走），由 Authelia 写入真实
+  `Remote-User`，然后才改写前缀并反代到 8770。
+- `agent-v2` 新增 `--require-proxy-user <用户名>` / `V2_REQUIRE_PROXY_USER`：与 `V2_ACCESS_TOKEN` /
+  `V2_ACCESS_TOKEN_FILE` **启动期互斥**（两套判据同时配 = 不知道该信哪个）；缺失头 → 401，多值冲突/不符 → 403。
+  生产还**必须**配 `V2_ALLOWED_ORIGINS=https://math.zhu2006.xyz`（未设时写接口的 Origin 校验只放行回环地址）。
+- 多用户静默策略：Authelia 是**多用户**的，而教练持有站主的研数凭据、库也是单租户。所以
+  `CoachProvider` 用**懒启动**（只在进 `/coach` 时才发第一次请求）：非站主逛今日/题库/复习时
+  `/coach-api` 请求**为零**，不会看到一串 403；真点进 `/coach` 时显示「当前账号无权使用教练」
+  且**不渲染口令输入框**（口令模式根本没开，渲染只会把人困在永远进不去的表单里）。
+
+**构建开关与单源纪律**
+
+- `VITE_COACH_ENABLED=1`（**严格 `'1'`**，fail-closed）统一控制三处：侧栏第 6 项、`#/coach` 路由、题库详情页的
+  站内深链（`isCoachEnabled()` 是唯一实现，渲染时读，不在模块顶层冻死）。
+- 题号白名单**单源**在 `src/coach/deepLink.ts`（`COACH_QID_RE`），`lib/coachLink.ts` 只做转出并生成站内路由
+  `coachRoute()`；详情页用 React Router 的 `<Link>`（站内跳转，不开新窗口）。
+- `katex` 保持**单份 0.16.47**（`rehype-katex@7` 区间是 `^0.16.0`）与唯一 `vendor-katex` chunk；
+  配方（`react-markdown` / `remark-gfm` / `remark-math` / `rehype-katex`）复用段 2 已装的版本。
+- `fetch` 白名单从 1 个扩到 2 个：`api/client.ts`（研数自己的桥）与 `coach/transport.ts`
+  （教练的 SSE 要 `ReadableStream` + `redirect: 'manual'`，与前者不是一条路）。见
+  `frontend/src/__tests__/fetch-surface.test.ts`。
+
+**代价与回滚**
+
+- 换开关要**重建前端**（构建期常量，零后端改动换来的代价）；开关只看字面量 `'1'`。
+- 回滚 = 不带 `VITE_COACH_ENABLED=1` 重新 `npm run build` + 撤销 Caddy 的 `/coach-api/*` 块，即恢复纯研数控制台；
+  **零数据迁移**（教练的库在它自己的进程里，本仓不落任何教练数据）。
+- 已知遗留：教练与研数是两个进程，切换 `/coach` 会各自建立自己的连接；教练的历史不进 `blobSync`（不做跨端同步）。
+
+## ADR-058 · 教练页不要常驻会话面板：会话选择收进顶栏下拉（2026-12-16）
+
+**现象（有取色取证）**：整站是**浅色** token 体系（`--color-canvas: #f7f7f9`），而用户在浏览器里看到的是暗屏 ——
+强制暗色（auto dark）把整站反色过来了。这时导航侧栏（`var(--mac-sidebar-glass)`，token 玻璃）与顶栏是
+统一深色（`#202221` / `#1d1f1e`），只有教练那条 240px 会话栏是 `#494d4e` 的**中灰孤岛** ——
+因为它用的是**硬写**的 `bg-white/60 + backdrop-blur-xl`：一层半透明白磨砂被单独反色后再与暗画布合成。
+
+**结论：换色号救不了。** 浅色号在强制暗色下照样变灰；暗色号在正常浅色模式下又变成一条黑条。
+真正的问题是"页面上多出第二块常驻的面"，而不是"这块面的颜色不对"。
+
+**决定**：教练页**取消常驻会话侧栏**（连窄屏抽屉一起取消），会话选择收进顶栏的 `CoachSessionMenu`
+（base-ui Popover，与 `CoachStatsPopover` 同一种浮层语汇）：
+
+- 触发按钮 `[MessagesSquare][会话][数量][▾]`，弹层宽 `min(20rem, 100vw-1.5rem)`、列表
+  `max-h-[min(56vh,420px)]` 可滚；当前会话是内缩圆角块 `bg-accent/[0.11] text-accent` + `aria-current="true"`
+  （与 AppShell 的 NavLink 选中态同源，不是左侧竖线）。
+- 「＋ 新建对话」挪到顶栏右侧（窄屏只留图标 + `aria-label`）—— 一个动作只留一个入口。
+- 键盘：`Enter`/`↓` 打开 ⇒ 焦点落**当前会话行**（没有就第一行）⇒ `↑↓` 行间移动 ⇒ `Enter` 选中即收 ⇒ `Esc` 收起回焦。
+- 行内重命名（Enter 存 / Esc 取消 / 失焦存）与删除（活跃会话 409 就地提示在弹层里）**行为不变**。
+- 窄屏（`< lg`）行内 ✎/🗑 **常显**：触屏没有 hover，原来靠 `group-hover` 显示等于触屏用户永远拿不到这两个动作。
+- 窄屏把「统计糖丸」也让位给「新建」（`hidden sm:flex`）：它点开才有信息，不是常驻信息。
+
+**被删掉的东西**：`aside` 常驻栏、`sidebarCollapsed` 状态、顶栏 `PanelLeft` 折叠按钮、窄屏 `Dialog` 抽屉
+（`drawerOpen` / `coach-drawer-trigger`）。组件文件 `CoachSessionList.tsx` → `CoachSessionMenu.tsx`。
+
+**遗留（未做，留档）**：教练页内仍有 4 处硬写被动白底（顶栏 `bg-white/75`、输入区 `bg-white/70`、
+工具卡片 `<pre> bg-white/70`、行内编辑输入框 `bg-white`）。它们在本次实测的强制暗色下**没有被单独反色**
+（顶栏取色 `#1c1c1c`，与画布一致），但同一类隐患还在：**若要彻底消除，应把这些半透明白换成 token
+（`var(--mac-sidebar-glass)` / `var(--mac-fill)`）**。那是独立一步，需同时复核浅色模式的观感，不与本次混做。

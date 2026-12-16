@@ -101,10 +101,27 @@ class ServerCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.data_dir = Path(self._tmp.name)
 
+        # ---- 静态根：**测试自带一个最小站点**，不读仓库里的 `frontend/dist`（Stage 4.5 P0-1）
+        #
+        # 为什么必须这样：`config/server.toml` 的 `static_root` 是 `frontend/dist`，而那是
+        # **构建产物**（.gitignore 里，干净仓库 / CI 上不存在）。以前能跑绿靠的是"本机正好 build 过"，
+        # 换台机器就是 clone 下来测试全红（而且只在没 build 的机器上红，最容易被当成环境问题）。
+        # 夹具自己造一个临时站点之后，契约（匿名可读 / dotfile 与 `tests/**` 403 / 404 /
+        # MIME 表 / HTML no-cache）与"前端有没有构建"彻底解耦。
+        self.static_dir = Path(self._tmp.name) / "static-site"
+        (self.static_dir / "assets").mkdir(parents=True)
+        (self.static_dir / "index.html").write_text(
+            '<!doctype html><link rel="stylesheet" href="/assets/app-test1234.css">'
+            '<div id="root"></div><script type="module" src="/assets/app-test1234.js"></script>',
+            encoding="utf-8")
+        (self.static_dir / "assets" / "app-test1234.js").write_text("export const x = 1;\n", encoding="utf-8")
+        (self.static_dir / "assets" / "app-test1234.css").write_text(":root{--x:1}\n", encoding="utf-8")
+
         base = load_config(REPO)
-        self.cfg = dataclasses.replace(base, data_dir=str(self.data_dir), port=0,
-                                      api_per_minute=self.api_per_minute,
-                                      setup_max_failures=self.setup_max_failures)
+        self.cfg = dataclasses.replace(base, data_dir=str(self.data_dir),
+                                       static_root=str(self.static_dir), port=0,
+                                       api_per_minute=self.api_per_minute,
+                                       setup_max_failures=self.setup_max_failures)
         self.store = Store(self.data_dir)
         self.addCleanup(self.store.close)
         self.store.load_questions([QUESTION])
@@ -165,6 +182,102 @@ class APITestCase(ServerCase):
                 self.assertEqual(status, 403, f"{path} 应 403")
         status, _, _ = _req(self.url("/no-such-file.js"))
         self.assertEqual(status, 404)
+
+    def test_03b_static_mime_types(self) -> None:
+        """`_send_file()` 的 MIME 表（ADR-034 的唯一一处后端补丁）。
+
+        为什么这条值得单独钉：这些扩展名**以前没有表项**，一律落 `application/octet-stream`。
+        对字体而言后果不是"下载慢"，而是浏览器**静默不应用**该字体 —— 正是 ADR-033 那类
+        「符号被静默改掉」的失效模式；对 `.mjs` 则是 ESM 加载器按 MIME 直接拒收。
+        落点是**临时静态根**（不往仓库 `web/` 里写测试文件）。
+        """
+        tmp = Path(self._tmp.name) / "static"
+        tmp.mkdir()
+        expect = {".woff2": "font/woff2", ".woff": "font/woff", ".ttf": "font/ttf",
+                  ".webp": "image/webp", ".mjs": "text/javascript; charset=utf-8"}
+        for ext in expect:
+            (tmp / f"probe{ext}").write_bytes(b"probe-body")
+        self.bridge.static_root = tmp        # 静态面匿名可读，无需凭据
+        for ext, ctype in expect.items():
+            with self.subTest(ext=ext):
+                with urllib.request.urlopen(self.url(f"/probe{ext}"), timeout=5.0) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertEqual(r.headers.get("Content-Type"), ctype,
+                                     f"{ext} 的 MIME 表项丢了 ⇒ 字体/ESM 会静默失效")
+                    self.assertEqual(r.read(), b"probe-body")
+
+    def test_03c_html_no_cache_header(self) -> None:
+        """HTML 必须 `Cache-Control: no-cache`（ADR-038）。
+
+        为什么这条值得单独钉：生产 Caddy 对 `/assets/*` 打的是 `immutable` 长缓存，
+        而 `index.html` 里引用的 chunk 名带内容哈希 —— 发版后浏览器若拿**旧 HTML**，
+        就会去拉已经被删掉的旧 chunk，现象是**整页白屏**（不是"样式没更新"）。
+        静态面用**临时静态根**验，所以这条不依赖 `frontend/dist` 是否构建过。
+        """
+        tmp = Path(self._tmp.name) / "static-html"
+        tmp.mkdir()
+        (tmp / "index.html").write_text("<!doctype html><title>probe</title>", encoding="utf-8")
+        self.bridge.static_root = tmp
+
+        with urllib.request.urlopen(self.url("/"), timeout=5.0) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.headers.get("Cache-Control"), "no-cache",
+                             "缺这个头 ⇒ 发版后旧 HTML 会去拉已删除的旧 chunk（白屏）")
+            self.assertIn("text/html", r.headers.get("Content-Type", ""))
+
+    def test_03d_static_symlink_escaping_to_sibling_dir_is_403(self) -> None:
+        """站点内指向**兄弟目录**的符号链接 → 403（Stage 4.5 P0-2 的回归钉）。
+
+        为什么这条值得单独钉：老写法是 `str(candidate).startswith(str(static_root))`，
+        **前缀比较不认目录边界** —— 静态根 `<tmp>/static-site` 时，`<tmp>/static-site-private/secret`
+        的字符串确实"startswith"静态根。而 `static_path()` 先 `.resolve()` 展开了软链，
+        所以"站点里放一条指向兄弟目录的链接"就能读到站外文件。
+        兄弟目录名故意取成静态根的**前缀扩展**，否则这条用例在旧代码上也会绿（假阴性）。
+        """
+        sibling = Path(self._tmp.name) / "static-site-private"
+        sibling.mkdir(exist_ok=True)
+        (sibling / "secret.txt").write_text("do-not-serve-me", encoding="utf-8")
+        link = self.static_dir / "leak.txt"
+        try:
+            link.symlink_to(sibling / "secret.txt")
+        except (OSError, NotImplementedError):
+            self.skipTest("该文件系统不支持符号链接")
+        status, body, _ = _req(self.url("/leak.txt"))
+        self.assertEqual(status, 403, f"站点内软链指向站外 ⇒ 必须 403，实际 {status}：{body}")
+        self.assertNotIn("do-not-serve-me", json.dumps(body))
+
+    def test_03e_head_sends_headers_only(self) -> None:
+        """HEAD = GET 的**状态码与头** + 空 body（`curl -I` 的线上验收就靠它）。
+
+        覆盖 `do_HEAD` 曾经缺失的代价：`socketserver` 对未实现的 HEAD 直接回 **501**，
+        而监控探活 / 负载均衡默认发的就是 HEAD ⇒ 会被判成"后端挂了"。
+        """
+        status, body, headers = _req(self.url("/"), method="HEAD")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Cache-Control"), "no-cache", "HEAD 也要带 no-cache（它头与 GET 一致）")
+        self.assertEqual(headers.get("Content-Type"), "text/html; charset=utf-8")
+        self.assertGreater(int(headers.get("Content-Length", "0")), 0, "HEAD 必须给出与 GET 相同的长度")
+        self.assertEqual(body, {}, "HEAD 不许回 body")
+
+        status, _, headers = _req(self.url("/assets/app-test1234.js"), method="HEAD")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "text/javascript; charset=utf-8")
+
+        # 鉴权面同样按 GET 走：匿名 HEAD 也是 401（不是 501、也不是 404）
+        status, _, _ = _req(self.url("/api/state"), method="HEAD")
+        self.assertEqual(status, 401)
+
+    def test_03f_bridge_refuses_to_start_without_index_html(self) -> None:
+        """静态根没有 `index.html` ⇒ 构造期就 `RuntimeError`（fail-closed，Stage 4.5 P0-2）。
+
+        没有这道闸，静态根指错时的表现是"服务 active、日志说起来了、首页 404" ——
+        排查方向会被带偏；早炸晚炸只能选早炸。
+        """
+        empty = Path(self._tmp.name) / "no-index-here"
+        empty.mkdir()
+        cfg = dataclasses.replace(self.cfg, static_root=str(empty))
+        with self.assertRaises(RuntimeError):
+            Bridge(cfg, self.token, self.store, self.registry)
 
     # ---- ③ /setup
     def test_04_setup_wrong_token_then_rate_limited(self) -> None:

@@ -174,6 +174,27 @@ CREATE TABLE agent_notes(id INTEGER PRIMARY KEY AUTOINCREMENT, qid TEXT NOT NULL
                          src TEXT NOT NULL, ts REAL NOT NULL);
 """
 
+#: **真 v8 形状**的 `question_provenance`：没有 chapter/section/topic/number_label/answer_source
+#: 那 5 列。2026-12-16 外审第 2 轮实测发现的缺口 —— 旧夹具里 `LEGACY_V1_DDL` 根本没有这张表，
+#: `executescript(_SCHEMA)` 会直接建出 v9 形状，`_MIGRATIONS[9]` 在测试里**一条都没真跑过**。
+LEGACY_V8_PROVENANCE_DDL = """
+CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE question_provenance (
+    qid               TEXT PRIMARY KEY,
+    bank              TEXT    NOT NULL,
+    book_title        TEXT,
+    page_idx          INTEGER,
+    bbox              TEXT,
+    blocks            TEXT,
+    number_source     TEXT    NOT NULL,
+    number_evidence   TEXT,
+    verify            TEXT    NOT NULL,
+    segment_schema    INTEGER NOT NULL,
+    whitelist_version TEXT,
+    created_at        REAL    NOT NULL
+);
+"""
+
 
 class TestBlobTmpAndOrdering(unittest.TestCase):
     """两条「小但会咬人」的回归：临时名唯一（缺陷-14）· 难度取最新按 ts（缺陷-26）。"""
@@ -259,6 +280,40 @@ class TestMigrations(unittest.TestCase):
                 _apply_migration(s.conn, stmt)
             s.conn.commit()
             self.assertIn("user_id", self._cols(s, "attempts"))
+
+    def test_true_v8_provenance_gets_structure_columns(self) -> None:
+        """真 v8 库（provenance 没有那 5 个结构列）⇒ v9 迁移补列，且**旧行不许丢**。
+
+        2026-12-16 外审实测：这一条在 `_MIGRATIONS[9]` 落地时**缺席** —— 旧夹具从没建过
+        `question_provenance`，`executescript(_SCHEMA)` 直接建出 v9 形状，把
+        `_apply_migration` 的 `PRAGMA table_info` 自查路径整条跳过了。
+        """
+        from core.store import _MIGRATIONS, _apply_migration
+        with TemporaryDirectory() as d:
+            conn = sqlite3.connect(Path(d) / "math-drill.db")
+            conn.executescript(LEGACY_V8_PROVENANCE_DDL)
+            conn.execute("INSERT INTO meta(key, value) VALUES('schema_version','8')")
+            conn.execute(
+                "INSERT INTO question_provenance(qid, bank, number_source, verify,"
+                " segment_schema, created_at) VALUES('q1','jmdw-xiandai','book','agent_rated',8,1.0)")
+            conn.commit()
+            conn.close()
+
+            s = Store(d)                       # ← 真迁移路径
+            self.addCleanup(s.close)
+            self.assertEqual(s.schema_version, SCHEMA_VERSION)
+            cols = self._cols(s, "question_provenance")
+            for c in ("chapter", "section", "topic", "number_label", "answer_source"):
+                self.assertIn(c, cols, f"v9 要补出 {c}（旁表，不改 questions）")
+            row = s.conn.execute(
+                "SELECT bank, verify, chapter FROM question_provenance WHERE qid='q1'").fetchone()
+            self.assertEqual((row["bank"], row["verify"], row["chapter"]),
+                             ("jmdw-xiandai", "agent_rated", None), "旧行要还在（列是 NULL 但行不丢）")
+
+            for stmt in _MIGRATIONS[9]:        # 再跑一遍：必须静默跳过（幂等）
+                _apply_migration(s.conn, stmt)
+            s.conn.commit()
+            self.assertEqual(self._cols(s, "question_provenance"), cols)
 
     def test_add_column_spellings_are_all_idempotent(self) -> None:
         """`ADD COLUMN` 的**各种拼法**都要幂等：省 `COLUMN`、带引号也要（复核报告 缺陷-08 的缝）。

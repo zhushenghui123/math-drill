@@ -53,6 +53,25 @@ NON_QUESTION_TYPES = {"header", "footer", "page_number", "doc_title", "page_foot
 #: 「§ N. <标题>」起头的知识点正文段（复核给出、我复跑 4/4）
 SECTION_BODY = re.compile(r"^\s*§\s*\d+\s*\.")
 
+#: 「下一节标题」块 —— 落到它说明**后面的块已经不属于本题**（2026-12-16 第 5 轮外审：
+#: 把 `strip_nonquestion_blocks.py` 里那套截断**前移到 segment 阶段**，否则下次重跑又会把
+#: 下一节的标题/知识要点写成题干尾巴）。⚠️ 不能写成「所有 paragraph_title」：
+#: MinerU 会把 `【N.M】` / `解` / `(2)` 也标成 paragraph_title（实测 s0124/s0296/s0666）。
+HEADING = re.compile(r"^\s*(§|知识要点|基本题型|综合提高|题型\s*\d+\s*[:：])")
+
+
+def join_question_blocks(by_gid: dict, gids: list) -> str:
+    """按 gid 顺序拼文本：**跳过非题目区块**，撞到「下一节标题」就截断。"""
+    out: list[str] = []
+    for g in gids:
+        b = by_gid[g]
+        if b["type"] in NON_QUESTION_TYPES:
+            continue
+        if b["type"] == "paragraph_title" and HEADING.match(b.get("text") or ""):
+            break
+        out.append(b["text"])
+    return "".join(out)
+
 #: 逐章重算的书（`【N.M】`）专用 schema：题号是**标签（字符串）**，不是整数。
 SCHEMA_SCOPED = json.loads(json.dumps(AB_SCHEMA))
 SCHEMA_SCOPED["properties"]["questions"]["items"]["properties"]["number"] = {
@@ -434,8 +453,13 @@ def main(argv: list[str] | None = None) -> int:
     # 排序键统一成字符串（上面已经把 number 归一化，这里再兜一层 —— 排序崩一次代价是整轮重跑）
     questions.sort(key=lambda q: (str(q["number"]), min(q["_stem_gids"] or [10 ** 9])))
     for q in questions:
-        q["stem"] = "".join(by_gid[g]["text"] for g in q["_stem_gids"])
-        q["solution"] = "".join(by_gid[g]["text"] for g in q["_solution_gids"])
+        # ⚠️ 拼文本时必须**跳过非题目区的块**（2026-12-16 第 4 轮外审实测）：
+        # 这里原来是 `"".join(by_gid[g]["text"] for g in gids)` —— 于是 MinerU 的
+        # header / footer / page_number 被原样缝进了题干与解答。实测线代 676 题引用的块里
+        # 有 1099 个这类块（header 593 + page_number 305 + footer 201），**合法数学正文 0 块**：
+        # 12 处 VLM 英文句 100% 是 footer、8 处单字乱码 100% 是 footer、593 块 header 全在页顶。
+        q["stem"] = join_question_blocks(by_gid, q["_stem_gids"])
+        q["solution"] = join_question_blocks(by_gid, q["_solution_gids"])
         q["flags"] = []
         if not q["solution"].strip():
             q["flags"].append("no_solution")

@@ -109,6 +109,20 @@ class TestTypeBoundary(unittest.TestCase):
         empty = judge("   ", answer_type="rational", canonical="a", q_type="choice")
         self.assertEqual(empty["verdict"], "undecidable")
 
+    def test_17b_choice_question_without_key_is_undecidable(self) -> None:
+        """数据侧没抄到选项字母（占位文本/空）⇒ undecidable，**不能**伪造 server_false。
+
+        2026-12-16 外审实测：105 道 choice 被写成 `answer_type='self_report'`，前端因此渲染
+        自评控件（选项不显示），提交「对」又被 `q_type=='choice'` 分支拿去和选项键比 ⇒
+        105/105 必判错。这里锁住「没键就不判」这半边。
+        """
+        for canonical in ("（语料题·自评；标准答案待 CAS 对拍，见解析）", "（未给出）", "", "AB"):
+            with self.subTest(canonical=canonical):
+                r = judge("A", answer_type="rational", canonical=canonical, q_type="choice")
+                self.assertEqual(r["verdict"], "undecidable")
+                self.assertIsNone(r["correct"])
+                self.assertEqual(r["detail"]["reason"], "choice-key-missing")
+
 
 # ---------------------------------------------------------------- §5.3
 

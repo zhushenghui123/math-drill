@@ -1,0 +1,140 @@
+id: 1
+event: run_started
+data: {"type": "run_started", "seq": 1, "data": {"session_id": "sess_78c2ce8fa4804b6bbb6a49c1778bd781"}}
+
+id: 2
+event: turn_started
+data: {"type": "turn_started", "seq": 2, "data": {"turn": 1}}
+
+id: 3
+event: tool_started
+data: {"type": "tool_started", "seq": 3, "data": {"turn": 1, "id": "c1", "name": "slow", "arguments": "{\"seconds\": 8}"}}
+
+id: 4
+event: tool_finished
+data: {"type": "tool_finished", "seq": 4, "data": {"turn": 1, "id": "c1", "name": "slow", "ok": true, "output_preview": "slow: 完成", "output_len": 8, "truncated": false}}
+
+id: 5
+event: message_committed
+data: {"type": "message_committed", "seq": 5, "data": {"role": "assistant", "turn": 1, "tool_results": 1, "messages": [{"id": "msg_b41ea8b1428d471c9e3d1e51e82e777e", "seq": 2, "role": "assistant", "run_id": "run_90459a5447bf4447877b4a6187f61552", "payload": {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "slow", "arguments": "{\"seconds\": 8}"}}]}, "meta": null}, {"id": "msg_f97d70a1c1f3404da6375fc19bcc0cee", "seq": 3, "role": "tool", "run_id": "run_90459a5447bf4447877b4a6187f61552", "payload": {"role": "tool", "tool_call_id": "c1", "content": "slow: 完成"}, "meta": {"ok": true}}]}}
+
+id: 6
+event: turn_started
+data: {"type": "turn_started", "seq": 6, "data": {"turn": 2}}
+
+id: 7
+event: tool_started
+data: {"type": "tool_started", "seq": 7, "data": {"turn": 2, "id": "c1", "name": "slow", "arguments": "{\"seconds\": 8}"}}
+
+id: 8
+event: tool_finished
+data: {"type": "tool_finished", "seq": 8, "data": {"turn": 2, "id": "c1", "name": "slow", "ok": true, "output_preview": "slow: 完成", "output_len": 8, "truncated": false}}
+
+id: 9
+event: message_committed
+data: {"type": "message_committed", "seq": 9, "data": {"role": "assistant", "turn": 2, "tool_results": 1, "messages": [{"id": "msg_5d9a0a7dfdff4d1f916ea6d9542e8b69", "seq": 4, "role": "assistant", "run_id": "run_90459a5447bf4447877b4a6187f61552", "payload": {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "slow", "arguments": "{\"seconds\": 8}"}}]}, "meta": null}, {"id": "msg_a58c57cac971471db171ea88b2b71ded", "seq": 5, "role": "tool", "run_id": "run_90459a5447bf4447877b4a6187f61552", "payload": {"role": "tool", "tool_call_id": "c1", "content": "slow: 完成"}, "meta": {"ok": true}}]}}
+
+id: 10
+event: turn_started
+data: {"type": "turn_started", "seq": 10, "data": {"turn": 3}}
+
+id: 11
+event: tool_started
+data: {"type": "tool_started", "seq": 11, "data": {"turn": 3, "id": "c1", "name": "slow", "arguments": "{\"seconds\": 8}"}}
+
+id: 12
+event: tool_finished
+data: {"type": "tool_finished", "seq": 12, "data": {"turn": 3, "id": "c1", "name": "slow", "ok": true, "output_preview": "slow: 完成", "output_len": 8, "truncated": false}}
+
+id: 13
+event: message_committed
+data: {"type": "message_committed", "seq": 13, "data": {"role": "assistant", "turn": 3, "tool_results": 1, "messages": [{"id": "msg_a053fef997e346ef832372cc7efbc4f6", "seq": 6, "role": "assistant", "run_id": "run_90459a5447bf4447877b4a6187f61552", "payload": {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "slow", "arguments": "{\"seconds\": 8}"}}]}, "meta": null}, {"id": "msg_a06a18786fc841a18be264a25c9beea0", "seq": 7, "role": "tool", "run_id": "run_90459a5447bf4447877b4a6187f61552", "payload": {"role": "tool", "tool_call_id": "c1", "content": "slow: 完成"}, "meta": {"ok": true}}]}}
+
+id: 14
+event: turn_started
+data: {"type": "turn_started", "seq": 14, "data": {"turn": 4}}
+
+id: 15
+event: tool_started
+data: {"type": "tool_started", "seq": 15, "data": {"turn": 4, "id": "c1", "name": "slow", "arguments": "{\"seconds\": 8}"}}
+
+id: 16
+event: tool_finished
+data: {"type": "tool_finished", "seq": 16, "data": {"turn": 4, "id": "c1", "name": "slow", "ok": true, "output_preview": "slow: 完成", "output_len": 8, "truncated": false}}
+
+id: 17
+event: message_committed
+data: {"type": "message_committed", "seq": 17, "data": {"role": "assistant", "turn": 4, "tool_results": 1, "messages": [{"id": "msg_b63a074b2f1048cab0b958be0843a4df", "seq": 8, "role": "assistant", "run_id": "run_90459a5447bf4447877b4a6187f61552", "payload": {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "slow", "arguments": "{\"seconds\": 8}"}}]}, "meta": null}, {"id": "msg_56baeef3520e4eac9cafe68f1133ac5a", "seq": 9, "role": "tool", "run_id": "run_90459a5447bf4447877b4a6187f61552", "payload": {"role": "tool", "tool_call_id": "c1", "content": "slow: 完成"}, "meta": {"ok": true}}]}}
+
+id: 18
+event: turn_started
+data: {"type": "turn_started", "seq": 18, "data": {"turn": 5}}
+
+id: 19
+event: tool_started
+data: {"type": "tool_started", "seq": 19, "data": {"turn": 5, "id": "c1", "name": "slow", "arguments": "{\"seconds\": 8}"}}
+
+id: 20
+event: tool_finished
+data: {"type": "tool_finished", "seq": 20, "data": {"turn": 5, "id": "c1", "name": "slow", "ok": true, "output_preview": "slow: 完成", "output_len": 8, "truncated": false}}
+
+id: 21
+event: message_committed
+data: {"type": "message_committed", "seq": 21, "data": {"role": "assistant", "turn": 5, "tool_results": 1, "messages": [{"id": "msg_8dd3e7c70b5341aa8ec1adfc4c4fa437", "seq": 10, "role": "assistant", "run_id": "run_90459a5447bf4447877b4a6187f61552", "payload": {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "slow", "arguments": "{\"seconds\": 8}"}}]}, "meta": null}, {"id": "msg_b7f676baa58c415281d8470023593f73", "seq": 11, "role": "tool", "run_id": "run_90459a5447bf4447877b4a6187f61552", "payload": {"role": "tool", "tool_call_id": "c1", "content": "slow: 完成"}, "meta": {"ok": true}}]}}
+
+id: 22
+event: turn_started
+data: {"type": "turn_started", "seq": 22, "data": {"turn": 6}}
+
+id: 23
+event: tool_started
+data: {"type": "tool_started", "seq": 23, "data": {"turn": 6, "id": "c1", "name": "slow", "arguments": "{\"seconds\": 8}"}}
+
+id: 24
+event: tool_finished
+data: {"type": "tool_finished", "seq": 24, "data": {"turn": 6, "id": "c1", "name": "slow", "ok": true, "output_preview": "slow: 完成", "output_len": 8, "truncated": false}}
+
+id: 25
+event: message_committed
+data: {"type": "message_committed", "seq": 25, "data": {"role": "assistant", "turn": 6, "tool_results": 1, "messages": [{"id": "msg_128db919983e48269e7d5e988bd4b848", "seq": 12, "role": "assistant", "run_id": "run_90459a5447bf4447877b4a6187f61552", "payload": {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "slow", "arguments": "{\"seconds\": 8}"}}]}, "meta": null}, {"id": "msg_1cdd784b07a34617a51afe45c818b566", "seq": 13, "role": "tool", "run_id": "run_90459a5447bf4447877b4a6187f61552", "payload": {"role": "tool", "tool_call_id": "c1", "content": "slow: 完成"}, "meta": {"ok": true}}]}}
+
+id: 26
+event: turn_started
+data: {"type": "turn_started", "seq": 26, "data": {"turn": 7}}
+
+id: 27
+event: tool_started
+data: {"type": "tool_started", "seq": 27, "data": {"turn": 7, "id": "c1", "name": "slow", "arguments": "{\"seconds\": 8}"}}
+
+id: 28
+event: tool_finished
+data: {"type": "tool_finished", "seq": 28, "data": {"turn": 7, "id": "c1", "name": "slow", "ok": true, "output_preview": "slow: 完成", "output_len": 8, "truncated": false}}
+
+id: 29
+event: message_committed
+data: {"type": "message_committed", "seq": 29, "data": {"role": "assistant", "turn": 7, "tool_results": 1, "messages": [{"id": "msg_c415d23f0e484c698215a48f15957403", "seq": 14, "role": "assistant", "run_id": "run_90459a5447bf4447877b4a6187f61552", "payload": {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "slow", "arguments": "{\"seconds\": 8}"}}]}, "meta": null}, {"id": "msg_c7d7aabb4e6a44e0bd96f3b3b9bfc8c3", "seq": 15, "role": "tool", "run_id": "run_90459a5447bf4447877b4a6187f61552", "payload": {"role": "tool", "tool_call_id": "c1", "content": "slow: 完成"}, "meta": {"ok": true}}]}}
+
+id: 30
+event: turn_started
+data: {"type": "turn_started", "seq": 30, "data": {"turn": 8}}
+
+id: 31
+event: tool_started
+data: {"type": "tool_started", "seq": 31, "data": {"turn": 8, "id": "c1", "name": "slow", "arguments": "{\"seconds\": 8}"}}
+
+id: 32
+event: tool_finished
+data: {"type": "tool_finished", "seq": 32, "data": {"turn": 8, "id": "c1", "name": "slow", "ok": true, "output_preview": "slow: 完成", "output_len": 8, "truncated": false}}
+
+id: 33
+event: message_committed
+data: {"type": "message_committed", "seq": 33, "data": {"role": "assistant", "turn": 8, "tool_results": 1, "messages": [{"id": "msg_8288d77cdabb4d6f9c7a6a5ffab0e028", "seq": 16, "role": "assistant", "run_id": "run_90459a5447bf4447877b4a6187f61552", "payload": {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "slow", "arguments": "{\"seconds\": 8}"}}]}, "meta": null}, {"id": "msg_3efcb76955f44136a0e2bfb55bb1b174", "seq": 17, "role": "tool", "run_id": "run_90459a5447bf4447877b4a6187f61552", "payload": {"role": "tool", "tool_call_id": "c1", "content": "slow: 完成"}, "meta": {"ok": true}}]}}
+
+id: 34
+event: attempt_recorded
+data: {"type": "attempt_recorded", "seq": 34, "data": {"id": "att_70f218fbe958498da39e2b1508daeabe", "run_id": "run_90459a5447bf4447877b4a6187f61552", "turn": 0, "ok": false, "category": "max_turns_exceeded", "detail": "超过 8 轮", "interrupted": false, "after_message_seq": 17, "created_at": "2026-12-03T13:51:26.622Z"}}
+
+id: 35
+event: run_finished
+data: {"type": "run_finished", "seq": 35, "data": {"status": "failed", "reason": "max_turns_exceeded"}}
+

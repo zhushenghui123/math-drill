@@ -3,7 +3,7 @@
 [server]
 bind_host = "127.0.0.1"          # 单源：无 env / CLI 覆盖
 port = 8081
-static_root = "web"
+static_root = "frontend/dist"    # ADR-038 双轨切流；回滚 = 改回 "web"（web/ 完整保留）
 data_dir = "/var/lib/math-drill"  # 部署态；开发态就改本文件这一行
 
 [auth]

@@ -7,3 +7,5 @@ __pycache__/
 *.pyc
 # 插件的宿主依赖链接（由 dsh/math-drill-plugin/tools/link-dsh-deps.mjs 生成，可再生产）
 node_modules/
+# 并行前端（ADR-034）的构建产物：由 `npm run build` 再生产，不入仓
+frontend/dist/

@@ -94,8 +94,12 @@ __ITEMS__"""
 def build_prompt(batch: list[dict]) -> str:
     lines = []
     for i, q in enumerate(batch):
-        stem = (q.get("stem") or "")[:220].replace("\n", " ")
-        sol = (q.get("solution") or "")[:160].replace("\n", " ")
+        # ⚠️ 绝不截断：这里曾用 `[:220]` / `[:160]` 喂模型，再问它"有没有被截断" ——
+        # 自证式误杀（实测 676 题里 313 题 unverified，256 条拒因是"截断"，
+        # 而其中 255 条长度超过 220/160，即**是脚本自己截的**）。
+        # 换行压平即可，长度不限。
+        stem = (q.get("stem") or "").replace("\n", " ")
+        sol = (q.get("solution") or "").replace("\n", " ")
         lines.append(f"{i} | {stem} | {sol}")
     return PROMPT.replace("__ITEMS__", "\n".join(lines))
 

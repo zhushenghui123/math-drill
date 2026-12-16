@@ -74,7 +74,8 @@ __QUESTIONS__"""
 
 def build_prompt(kp_rows: list[dict], batch: list[dict]) -> str:
     kp_text = "\n".join(f"{r['id']} | {r.get('chapter') or ''} | {r['title']}" for r in kp_rows)
-    q_text = "\n".join(f"{i} | {(q['stem'] or '')[:180]}".replace("\n", " ")
+    # 不截断（曾 `[:180]`：长题干被砍掉后半，考点只能凭前半猜，实测 123 题受影响）
+    q_text = "\n".join(f"{i} | {(q['stem'] or '').replace(chr(10), ' ')}"
                        for i, q in enumerate(batch))
     return PROMPT.replace("__KP__", kp_text).replace("__QUESTIONS__", q_text)
 
@@ -132,7 +133,7 @@ def main(argv: list[str] | None = None) -> int:
         for fut in as_completed(futures):
             try:
                 base_idx, out = fut.result()
-            except SystemExit as exc:
+            except (SystemExit, OSError) as exc:
                 print(f"  ⚠️ 批次 {futures[fut][0]} 失败：{str(exc)[:90]}", flush=True)
                 continue
             with lock:

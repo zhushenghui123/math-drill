@@ -269,6 +269,9 @@ RULES: list[tuple[str, re.Pattern[str], object]] = [
     ("table_cell", re.compile(r"</(?:td|th)\s*>"), " | "),
     ("table_row", re.compile(r"</tr\s*>"), "\n"),
     ("table_tag", re.compile(r"</?(?:table|tbody|thead|tfoot|tr|td|th|caption)\b[^>]*>"), ""),
+    # ---- 2b. 表格角标 `X\Y`（拍平后 `\Y` 是未定义命令 ⇒ KaTeX 硬错 32 处）
+    #     —— 只修这批 **单字母大写** 的角标（`\S` `\P` `\L` `\O` `\H` 是 LaTeX 合法重音命令，不碰）
+    ("table_corner", re.compile(r"\\([XYVUB])(?![a-zA-Z])"), lambda m: "\\backslash " + m.group(1)),
     # ---- 3. 水印（公众号 + 紧随的错别字变体 + 粘连页码）
     ("watermark", re.compile(
         r"公众号\s*[:：]?\s*"

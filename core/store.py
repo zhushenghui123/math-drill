@@ -42,12 +42,21 @@ __all__ = ["ConflictError", "Store", "SCHEMA_VERSION"]
 #: ① 迁移语句**必须幂等**——`_SCHEMA` 永远是最新形状，会在老库上把新列直接建出来，
 #:    于是 `ALTER … ADD COLUMN` 会撞"duplicate column"⇒ 用 `_apply_migration()` 先查 `PRAGMA table_info`；
 #: ② 加列那天要**同批**改 `_SCHEMA` + `_MIGRATIONS[N]` + `SCHEMA_VERSION`，并用历史形状的夹具库验证（见 tests/test_store.py）。
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 #: **步进迁移**：加列/改类型只能写在这里（`CREATE TABLE IF NOT EXISTS` 只能加表）。
 #: 键 = 目标版本；值 = 按序执行的 SQL；只在「库里记的版本 < 目标版本」时执行，
 #: **成功后才前推版本号** ⇒ 失败不会留下"版本说迁移了、结构其实没动"的假象。
 _MIGRATIONS: dict[int, list[str]] = {
+    9: [
+        # 结构归属（2026-12-14）：语料题从出生起就没有章/节/题型 —— segment_hybrid 从没算过
+        # 章节栈，而 provenance 也没有列可放。这一版把 5 个结构列加到旁表（不加到 questions）。
+        "ALTER TABLE question_provenance ADD COLUMN chapter TEXT",
+        "ALTER TABLE question_provenance ADD COLUMN section TEXT",
+        "ALTER TABLE question_provenance ADD COLUMN topic TEXT",
+        "ALTER TABLE question_provenance ADD COLUMN number_label TEXT",
+        "ALTER TABLE question_provenance ADD COLUMN answer_source TEXT",
+    ],
     7: [
         # 报错回流队列（ADR-022）：**旁表**，不给 questions 加列（ADR-019 的同一条纪律）
         """CREATE TABLE IF NOT EXISTS question_reports (
@@ -172,6 +181,11 @@ CREATE TABLE IF NOT EXISTS question_provenance (
     number_source     TEXT    NOT NULL,
     number_evidence   TEXT,
     verify            TEXT    NOT NULL,
+    chapter           TEXT,                -- 第N章（来自 middle_json 的 doc_title），v9
+    section           TEXT,                -- §N（同上），v9
+    topic             TEXT,                -- 题型N（paragraph_title），v9
+    number_label      TEXT,                -- 书上题号原文（【N.M】），v9
+    answer_source     TEXT,                -- 答案是怎么来的（book_analysis / …），v9
     segment_schema    INTEGER NOT NULL,
     whitelist_version TEXT,
     created_at        REAL    NOT NULL

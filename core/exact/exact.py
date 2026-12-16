@@ -355,9 +355,12 @@ def eigen_space(M, lam):
 
 def is_diagonalizable(M):
     """实对称阵必可对角化；一般阵要求每个特征值的几何重数 = 代数重数。"""
+    n = len(M)
+    if all(M[i][j] == M[j][i] for i in range(n) for j in range(n)):
+        return True   # 实对称 ⇒ 谱定理保证可对角化（不必算特征值）
     evs = eigen_values(M)
-    if len(evs) != len(M):
-        return False  # 有非有理特征值，按考研题的语境视为不可对角化
+    if len(evs) != n:
+        return False  # 非对称阵含非有理特征值：本函数只做精确有理判断，保守判不可对角化
     for lam in set(evs):
         alg = evs.count(lam)
         geo = len(eigen_space(M, lam))

@@ -1,0 +1,568 @@
+@import 'tailwindcss';
+@import './tokens.css';
+
+/* ============================================================================
+ * index.css —— 全局基线 + 跨文件复用的组件类（ADR-036 材质体系）
+ *
+ * ⚠️⚠️ ADR-033 禁令（**永久有效，不随设计语汇更替而失效**）：
+ *
+ *   本文件的任何选择器 —— 现在和将来、在 @layer 内外 —— **都不许**给 `.katex`
+ *   设置 `font-family`。
+ *
+ *   原因不是审美：KaTeX 画「≠」不是画一个字，而是把**字体私有区**的斜线字形
+ *   U+E020 叠在「=」上（`.rlap` 覆盖层）。KaTeX 的字体栈写在它自己的
+ *   `.katex{font:...KaTeX_Main...}` 里，两边都是**单类选择器**，谁在后谁赢。
+ *   一旦别的字体栈盖上去，那些私有区码位就交给系统字体渲染，
+ *   而它们里没有那些码位 ⇒ 浏览器**什么都不画** ⇒ `f(x) ≠ 0` 变成 `f(x) = 0`。
+ *   **数学含义被静默改掉**，比排版丑严重得多。
+ *
+ *   ADR-036 把这条例变成了结构性保证：全站只有**两处** font-family 声明
+ *   （`body` 的系统无衬线、`code/kbd/pre/samp` 的等宽），
+ *   内容容器（`.prose-body`）连字体都不声明，只声明行高与版心。
+ * ==========================================================================*/
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-underline-offset: 0.22em;
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.6;
+    /* macOS 上的字体渲染：antialiased 让细字重不发胖，这是"原生感"的一半来源 */
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    /* 光学字号：中文标题在 SF/PingFang 下需要略收字距才不散 */
+    letter-spacing: -0.005em;
+  }
+
+  /* 焦点可见性是可达性底线。用系统蓝、2px、留 2px 间隙 —— 键盘用户靠它定位。 */
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background: rgb(0 122 255 / 0.16);
+    color: var(--color-ink);
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-weight: 600;
+    line-height: 1.25;
+    letter-spacing: -0.02em;
+    margin: 0;
+  }
+
+  /* ---- 第二个（也是最后一个）font-family 出口 ---- */
+  code,
+  kbd,
+  pre,
+  samp {
+    font-family: var(--font-mono);
+    font-size: 0.92em;
+  }
+
+  hr {
+    border: 0;
+    border-top: 1px solid var(--mac-hairline);
+    margin: 1.5rem 0;
+  }
+
+  th,
+  td {
+    border-bottom: 1px solid var(--mac-hairline);
+    padding: 0.5rem 0.75rem;
+    text-align: left;
+  }
+
+  thead th {
+    background: var(--mac-fill);
+    color: var(--mac-ink-secondary);
+    font-weight: 600;
+  }
+
+  /* macOS「减弱动态效果」的 Web 对应：系统开关一开，过渡与动画全部压到 0.01ms。
+     这不是可选的润色 —— 前庭敏感用户会因缩放/淡入而眩晕，系统级无障碍设置必须被尊重。
+     顺带好处：截图/回归基线不再被"过渡进行到哪一帧"影响。 */
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      transition-duration: 0.01ms !important;
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      scroll-behavior: auto !important;
+    }
+  }
+
+  /* 滚动条也属于材质的一部分（只在支持的浏览器上生效，不支持就算了） */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(0 0 0 / 0.18) transparent;
+  }
+}
+
+@layer utilities {
+  /* 所有会跳动的数字（计时、题数、进度、版本号）统一等宽数字，
+     不然「8/12」换成「10/12」时整行会横向抖一下。 */
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ---- 正文容器：**不声明字体**（继承 body 的系统无衬线）----
+   * 它只负责三件事：行高、版心、以及中文段落的收尾避孤（`text-wrap: pretty`）。
+   * ⚠️ 绝对不要在这里加 font-family —— 它会一路继承进 KaTeX 的 `.katex` 子树，
+   *    而 `.katex` 自己的 `font:` 简写只在它自己那一层生效，孙元素是继承我们的。
+   *    （ADR-033 的坑就是这么来的。） */
+  .prose-body {
+    line-height: 1.85;
+    max-width: var(--measure-prose);
+    text-wrap: pretty;
+  }
+}
+
+@layer components {
+  /* ---- 公式降级样式：字体闸判 failed 时，公式源码用等宽字显示 ----
+   * 它**不是** KaTeX 的一部分，也**不碰** .katex（ADR-033）。 */
+  .mock-formula {
+    font-family: var(--font-mono);
+    font-size: 0.9em;
+    background: var(--mac-fill);
+    border-radius: 5px;
+    padding: 0.06em 0.28em;
+    word-break: break-all;
+  }
+
+  /* ==========================================================================
+   * 教练（agent v2）消息正文的 Markdown 排版
+   *
+   * ⚠️⛔ **不设 font-family**（ADR-033 铁律）：这里面的子树有 KaTeX 的
+   *    `.katex`，一旦被设字体会压掉 KaTeX 自己的字体栈 —— `≠` 静默退化成 `=`
+   *    （本仓踩过，符号消失得无声无息）。只调整字号/间距/换行。
+   * ========================================================================*/
+  .coach-markdown {
+    font-size: 14.5px;
+    line-height: 1.75;
+    overflow-wrap: anywhere;
+  }
+
+  .coach-markdown > :first-child {
+    margin-top: 0;
+  }
+
+  .coach-markdown > :last-child {
+    margin-bottom: 0;
+  }
+
+  .coach-markdown p,
+  .coach-markdown ul,
+  .coach-markdown ol,
+  .coach-markdown blockquote,
+  .coach-markdown table,
+  .coach-markdown pre {
+    margin: 0.6em 0;
+  }
+
+  .coach-markdown h1,
+  .coach-markdown h2,
+  .coach-markdown h3,
+  .coach-markdown h4 {
+    margin: 1.1em 0 0.5em;
+    font-size: 1em;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+
+  .coach-markdown ul,
+  .coach-markdown ol {
+    padding-left: 1.3em;
+  }
+
+  .coach-markdown li {
+    margin: 0.18em 0;
+  }
+
+  .coach-markdown code {
+    border-radius: 5px;
+    background: rgb(0 0 0 / 0.05);
+    padding: 0.1em 0.34em;
+    font-size: 0.92em;
+  }
+
+  .coach-markdown pre {
+    overflow-x: auto;
+    border-radius: 10px;
+    background: rgb(0 0 0 / 0.035);
+    padding: 0.7rem 0.85rem;
+  }
+
+  .coach-markdown pre code {
+    background: transparent;
+    padding: 0;
+  }
+
+  .coach-markdown blockquote {
+    border-left: 2px solid rgb(0 0 0 / 0.12);
+    padding-left: 0.8em;
+    color: rgb(29 29 31 / 0.62);
+  }
+
+  .coach-markdown table {
+    border-collapse: collapse;
+    font-size: 13.5px;
+  }
+
+  .coach-markdown th,
+  .coach-markdown td {
+    border: 1px solid rgb(0 0 0 / 0.08);
+    padding: 0.28em 0.55em;
+  }
+
+  .coach-markdown a {
+    color: var(--color-accent);
+    text-decoration: underline;
+    text-underline-offset: 0.18em;
+  }
+
+  /* 块级公式溢出：只给横向滚动，**不碰 `.katex` 本身**（ADR-033） */
+  .coach-markdown .katex-display,
+  .katex-display {
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  /* 块级公式：给块一个可辨认的行宽，用极淡凹槽而不是上下两条硬线 */
+  .formula-block {
+    overflow-x: auto;
+    padding: 0.5rem 0.75rem;
+    margin: 0.5rem 0;
+    border-radius: 10px;
+    background: rgb(0 0 0 / 0.022);
+  }
+
+  /* ==========================================================================
+   * 列表题干摘要（ADR-038：把裸 LaTeX 换成安全排版预览）
+   *
+   * 两行截断 + 紧凑行高 ⇒ 每张卡片高度稳定整齐（题单 / 题库 / 错题本三处共用）。
+   * ⚠️ ⛔ **不设 font-family**：这条规则的孙元素里有 KaTeX 的 `.katex` 子树，
+   *    给它设字体会压掉 KaTeX 自己的字体栈（ADR-033：符号会静默消失）。
+   *    只调 `font-size` 是安全的 —— 它不改变字形来源，只改变比例。
+   * ========================================================================*/
+  .stem-preview {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+
+  .stem-preview .katex {
+    font-size: 1em; /* KaTeX 默认 1.21em 在 13.5px 的列表正文里会挑出基线 */
+  }
+
+  /* 结构占位（行列式 / 矩阵 / 分段式 / 公式块 / 超长公式）= **淡灰微胶囊**。
+   *
+   * 视觉**不带方括号**：`[行列式]` 的方括号在行内读起来像 Markdown 链接语法，且胶囊自己
+   * 已经表达"这是一个整体"。不带方括号时反而不能太弱 —— 它是"这里有个公式"的记号，
+   * 弱到看不见就会被当成渲染失败，所以底与字都比正文淡，但都要看得见。
+   * 语义形态（`[行列式]`）交给 `aria-label`，屏幕阅读器与复制粘贴都拿得到。
+   * ⚠️ 只动 background / color / font-size，**不碰 font-family**（ADR-033 禁令继承）。 */
+  .stem-preview__token {
+    display: inline-block;
+    padding: 0 0.3em;
+    border-radius: 4px;
+    background: rgb(0 0 0 / 0.05);
+    color: rgb(29 29 31 / 0.52);
+    font-size: 0.92em;
+    line-height: 1.35;
+    white-space: nowrap;
+    vertical-align: baseline;
+  }
+
+  /* ==========================================================================
+   * 草稿纸底纹（ADR-038）：纯 CSS `background-image`，零重绘开销
+   *
+   * 三档点阵 / 方格 / 纯白。默认**点阵**：算数学时眼睛需要"可数的刻度"，
+   * 方格会跟矩阵括号抢线条，纯白则在深色笔画下没有参照。
+   * ⚠️ 只动 background，不动字体（ADR-033 禁令继承）。
+   * ========================================================================*/
+  .scratchpad-paper {
+    background-color: #fff;
+  }
+
+  .scratchpad-paper[data-pattern='dot'] {
+    background-image: radial-gradient(circle, rgb(0 0 0 / 0.14) 1px, transparent 1.1px);
+    background-size: 18px 18px;
+  }
+
+  .scratchpad-paper[data-pattern='grid'] {
+    background-image:
+      linear-gradient(to right, rgb(0 0 0 / 0.055) 1px, transparent 1px),
+      linear-gradient(to bottom, rgb(0 0 0 / 0.055) 1px, transparent 1px);
+    background-size: 22px 22px;
+  }
+
+  .scratchpad-paper[data-pattern='plain'] {
+    background-image: none;
+  }
+
+  /* ==========================================================================
+   * 侧栏导航项（macOS Finder / 备忘录风格：**内缩圆角选中块**，不是左竖线）
+   * ========================================================================*/
+  .nav-item {
+    display: flex;
+    align-items: center;
+    gap: 0.625rem;
+    border-radius: 8px;
+    padding: 0.4375rem 0.625rem;
+    font-size: 13.5px;
+    line-height: 1.4;
+    letter-spacing: -0.006em;
+    color: rgb(29 29 31 / 0.72);
+    text-decoration: none;
+    transition: background-color 150ms ease-out, color 150ms ease-out;
+  }
+
+  .nav-item:hover {
+    background: rgb(0 0 0 / 0.045);
+    color: var(--color-ink);
+  }
+
+  .nav-item[aria-current='page'] {
+    background: rgb(0 122 255 / 0.11);
+    color: var(--color-accent);
+    font-weight: 500;
+  }
+
+  /* 移动端底部 Tab：点击目标 ≥44px，磨砂白底 */
+  .tab-item {
+    display: flex;
+    flex: 1 1 0;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.1875rem;
+    min-height: 44px;
+    padding-top: 0.25rem;
+    font-size: 10.5px;
+    line-height: 1.3;
+    letter-spacing: 0.01em;
+    /* 6 项时每项只有 62.5px（375px 屏）：短名必须是单行，折行会把 Tab 撑高 */
+    white-space: nowrap;
+    color: rgb(29 29 31 / 0.42);
+    text-decoration: none;
+    transition: color 150ms ease-out;
+  }
+
+  .tab-item:active {
+    background: rgb(0 0 0 / 0.04);
+  }
+
+  .tab-item[aria-current='page'] {
+    color: var(--color-accent);
+    font-weight: 500;
+  }
+
+  /* ==========================================================================
+   * 输入控件（macOS 原生文本域：凹槽静止态 → 聚焦转白 + 系统蓝光圈）
+   * ========================================================================*/
+  .field {
+    width: 100%;
+    border-radius: 10px;
+    background: rgb(245 245 247 / 0.8);
+    padding: 0.625rem 0.875rem;
+    font-family: var(--font-mono);
+    font-size: 14.5px;
+    line-height: 1.5;
+    color: var(--color-ink);
+    box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.09);
+    transition: background-color 150ms ease-out, box-shadow 150ms ease-out;
+  }
+
+  .field::placeholder {
+    color: rgb(29 29 31 / 0.32);
+  }
+
+  .field:hover:not(:disabled):not(:focus) {
+    background: rgb(245 245 247 / 1);
+  }
+
+  .field:focus {
+    background: var(--color-surface);
+    outline: none;
+    box-shadow:
+      inset 0 0 0 1px rgb(0 122 255 / 0.5),
+      0 0 0 3px rgb(0 122 255 / 0.22);
+  }
+
+  .field:disabled {
+    background: rgb(0 0 0 / 0.03);
+    color: var(--mac-ink-secondary);
+  }
+
+  /* 向量 / 矩阵的结构化单元格：同一套材质，但更小更方（格阵需要贴紧） */
+  .cell {
+    width: 4.25rem;
+    border-radius: 8px;
+    background: rgb(245 245 247 / 0.9);
+    padding: 0.375rem 0.375rem;
+    font-family: var(--font-mono);
+    font-size: 14px;
+    text-align: center;
+    color: var(--color-ink);
+    box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.085);
+    transition: background-color 150ms ease-out, box-shadow 150ms ease-out;
+  }
+
+  .cell:focus {
+    background: var(--color-surface);
+    outline: none;
+    box-shadow:
+      inset 0 0 0 1.5px rgb(0 122 255 / 0.85),
+      0 0 0 3px rgb(0 122 255 / 0.2);
+  }
+
+  .cell:disabled {
+    background: rgb(0 0 0 / 0.03);
+  }
+
+  /* ==========================================================================
+   * iOS 自动缩放：**答题输入框在移动端字号必须 ≥ 16px**
+   *
+   * Safari 的规则是"聚焦的输入框字号 < 16px ⇒ 自动放大整个视口"，而且**不会自动缩回** ——
+   * 用户每点一次输入框页面就歪一次，手感像是"页面坏了"。桌面端保持原字号
+   * （`.field` 14.5px / `.cell` 14px），只有 <768px 抬到 16px。
+   *
+   * 这就是 Tailwind idiom `text-base md:text-sm` 的等价物，但写在**唯一来源**上：
+   * 五个答题 input 全部用 `.field` / `.cell`，将来新增的也自动被覆盖 ——
+   * 逐个 input 加 utility 的话，漏掉一个（新控件/新页面）就退回原样，而且没人会注意到。
+   * ⚠️ 只动 font-size，不碰 font-family（ADR-033 禁令继承）。
+   * ========================================================================*/
+  @media (max-width: 767px) {
+    .field,
+    .cell {
+      font-size: 16px;
+    }
+  }
+
+  /* ==========================================================================
+   * 判分 / 状态卡片：柔润圆角 + 极淡语义底色 + 极淡环（**告别左竖线批注**）
+   * ========================================================================*/
+  .verdict-card {
+    border-radius: 13px;
+    padding: 1.125rem 1.25rem;
+    background: rgb(0 0 0 / 0.028);
+    box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.05);
+  }
+
+  .verdict-card[data-tone='ok'] {
+    background: rgb(36 138 61 / 0.065);
+    box-shadow: inset 0 0 0 1px rgb(36 138 61 / 0.15);
+  }
+
+  .verdict-card[data-tone='bad'] {
+    background: rgb(215 0 21 / 0.055);
+    box-shadow: inset 0 0 0 1px rgb(215 0 21 / 0.15);
+  }
+
+  .verdict-card[data-tone='warn'] {
+    background: rgb(255 149 0 / 0.09);
+    box-shadow: inset 0 0 0 1px rgb(255 149 0 / 0.2);
+  }
+
+  /* 题单来源的轻提示条（Agent 排的题 = 极浅系统蓝；系统默认 = 极浅灰） */
+  .plan-note {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.625rem;
+    border-radius: 12px;
+    padding: 0.75rem 1rem;
+    font-size: 13px;
+    line-height: 1.6;
+    background: rgb(0 0 0 / 0.035);
+    color: var(--mac-ink-secondary);
+  }
+
+  .plan-note[data-source='agent'] {
+    background: rgb(0 122 255 / 0.06);
+    color: rgb(29 29 31 / 0.8);
+  }
+
+  /* ---- 状态小圆点 ---- */
+  .dot {
+    display: inline-block;
+    width: 0.4375rem;
+    height: 0.4375rem;
+    border-radius: 50%;
+    background: rgb(0 0 0 / 0.16);
+    /* 不加颜色过渡：状态点从"待同步"琥珀渐变到"已同步"绿，会在每次加载的首帧
+       闪一下琥珀色 —— 状态指示器要"就是此刻"，不要"刚才还在过去"。 */
+  }
+
+  .dot[data-tone='ok'] {
+    background: var(--color-ok);
+  }
+
+  .dot[data-tone='bad'] {
+    background: var(--color-bad);
+  }
+
+  .dot[data-tone='warn'] {
+    background: #ff9500;
+  }
+
+  .dot[data-tone='accent'] {
+    background: var(--color-accent);
+  }
+
+  /* ---- 顶部 2px 进度线：苹果蓝，缓出 ---- */
+  .progress-rule {
+    height: 2px;
+    background: rgb(0 0 0 / 0.06);
+  }
+
+  .progress-rule > span {
+    display: block;
+    height: 100%;
+    background: var(--color-accent);
+    transition: width 300ms var(--mac-ease);
+  }
+
+  /* ==========================================================================
+   * 浮层（base-ui Popover / Dialog 共用）
+   * 圆角 12px、磨砂白、极淡环 + 远距投影；出场由组件的 data-[starting-style] 驱动。
+   * ========================================================================*/
+  .popup-surface {
+    z-index: 50;
+    min-width: 15rem;
+    max-width: min(22rem, calc(100vw - 2rem));
+    border-radius: 12px;
+    /* 磨砂白：不透明度 0.92 才既能透出底下的画布、又不让文字发灰 */
+    background: rgb(255 255 255 / 0.92);
+    backdrop-filter: blur(24px) saturate(180%);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    box-shadow: var(--mac-shadow-popover), inset 0 0 0 1px rgb(0 0 0 / 0.08);
+    padding: 1rem;
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--color-ink);
+  }
+
+  .popup-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    background: rgb(0 0 0 / 0.22);
+    backdrop-filter: blur(2px);
+    -webkit-backdrop-filter: blur(2px);
+  }
+}
