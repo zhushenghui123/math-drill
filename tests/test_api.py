@@ -17,20 +17,23 @@ import dataclasses
 import json
 import sqlite3
 import sys
-import threading
+
 import unittest
 import urllib.error
 import urllib.request
 from datetime import date
-from http import HTTPStatus
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
+#: tests/ 自己也在 path 上：`python -m unittest tests.test_api` 这条跑法下
+#: `unittest discover -s tests` 加的 top_level_dir 并不生效（harness 是 tests/ 里的同级模块）
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from bridge.api import (Bridge, Handler, agent_value, load_config, make_server,  # noqa: E402
+from bridge.api import (Bridge, agent_value, create_app, load_config,  # noqa: E402
                         session_value)
+from server_harness import LiveServer  # noqa: E402
 from core.registry import Registry  # noqa: E402
 from core.store import Store  # noqa: E402
 
@@ -38,6 +41,29 @@ TOKEN = "test-token-not-a-secret-1234567890"
 QUESTION = {"id": "linalg.det.3x3.a", "answer_type": "rational", "answer": "-3",
             "stem": "计算三阶行列式的值", "analysis": "按第一行展开",
             "kid": "c1n1", "difficulty": 2, "type": "blank", "source": "generated"}
+
+
+class _CIHeaders(dict):
+    """大小写不敏感的响应头视图（片 4 实测的坑）。
+
+    `http.server` 当年按 `Cache-Control` 这种**标题大小写**发头，`dict(r.headers)` 也就
+    保留了那个大小写；换成 uvicorn 之后 HTTP/1.1 的下线全小写（`cache-control`）——
+    而 `dict(...)` 按原样存键，于是 `headers.get("Cache-Control")` 静默变 `None`。
+    用 HTTP 语义上的"头名不区分大小写"来兜：不改成小写键（那会把 30 多处断言全翻一遍，
+    翻的过程里就可能把某条断言改松）。
+    """
+
+    def __init__(self, raw) -> None:                 # noqa: ANN001
+        super().__init__({str(k).lower(): v for k, v in dict(raw).items()})
+
+    def get(self, key, default=None):                # noqa: ANN001
+        return super().get(str(key).lower(), default)
+
+    def __contains__(self, key) -> bool:             # noqa: ANN001
+        return super().__contains__(str(key).lower())
+
+    def __getitem__(self, key):                      # noqa: ANN001
+        return super().__getitem__(str(key).lower())
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -74,14 +100,14 @@ def _req(url: str, *, method: str = "GET", body: dict | None = None,
                 parsed = json.loads(payload)
             except json.JSONDecodeError:
                 parsed = {"_raw": payload[:80]}
-            return r.status, parsed, dict(r.headers)
+            return r.status, parsed, _CIHeaders(r.headers)
     except urllib.error.HTTPError as e:
         payload = e.read().decode("utf-8") or "{}"
         try:
             parsed = json.loads(payload)
         except json.JSONDecodeError:
             parsed = {"_raw": payload[:80]}
-        return e.code, parsed, dict(e.headers)
+        return e.code, parsed, _CIHeaders(e.headers)
 
 
 class ServerCase(unittest.TestCase):
@@ -129,13 +155,12 @@ class ServerCase(unittest.TestCase):
         self.registry = Registry(REPO, phase="1")
         self.registry.load_all()
         self.bridge = Bridge(self.cfg, self.token, self.store, self.registry)
-        self.server = make_server(self.cfg, self.bridge)
-        self.port = self.server.server_port
-        t = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05},
-                             daemon=True)
-        t.start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
+        # 片 4：起服换成**真 uvicorn 线程**（真端口 + 真 h11 解析，见 tests/server_harness.py）
+        self.app = create_app(self.cfg, self.bridge)
+        self.server = LiveServer(self.app)
+        self.server.start()
+        self.port = self.server.port
+        self.addCleanup(self.server.stop)
 
     # ---- 工具
     def url(self, path: str) -> str:
@@ -527,22 +552,42 @@ class APITestCase(ServerCase):
     def test_10l_double_response_is_prevented(self) -> None:
         """假绿面 M7 的补钉：「响应已发出、随后又抛异常」时，不许写第二个响应污染连接。
 
-        构造法：把 `Handler._dispatch` 换成"先发 200、再抛 OperationalError" ⇒
-        `_safe_dispatch` 的 `_send_if_not_sent` 必须拦住第二个响应，客户端拿到的还是那第一个 200。
+        构造法（片 4 换成 ASGI 版）：把 `/api/state` 那条路由的 **ASGI 端点**换成
+        "先发 `http.response.start` + body、再抛 `OperationalError`" ⇒
+        `RequestContextMiddleware` 见到"已经发过头"就**不能再发第二个响应**，
+        客户端拿到的仍是那第一个 200（而不是 503）。
         """
-        original = Handler._dispatch
+        from starlette.routing import Route
 
-        def naughty(self, method):          # noqa: ANN001
-            self._send(HTTPStatus.OK, {"first": True})
-            raise sqlite3.OperationalError("database is locked")
+        payload = b'{"first": true}'
 
-        Handler._dispatch = naughty
+        class _Naughty:
+            """⚠️ 必须是**类**（实例是 ASGI app）。`Route` 对"函数"会当成
+            `request → Response` 的端点包一层 `request_response` —— 传个
+            `async def (scope, receive, send)` 进去会被当端点调、返回 None，
+            然后 500（片 4 实测踩的一次）。"""
+
+            async def __call__(self, scope, receive, send):     # noqa: ANN001
+                await send({"type": "http.response.start", "status": 200, "headers": [
+                    (b"content-type", b"application/json; charset=utf-8"),
+                    (b"content-length", str(len(payload)).encode()),
+                ]})
+                await send({"type": "http.response.body", "body": payload})
+                raise sqlite3.OperationalError("database is locked")
+
+        naughty = _Naughty()
+
+        # 插到最前面（Starlette 每请求都重新匹配 `routes`，运行期插一条是安全的）：
+        # FastAPI 1.x 把 include_router 的结果包成 `_IncludedRouter`，掏内部再去改
+        # 那条 route 的 `.app` 是碰私有结构 —— 直接在前面多加一条 ASGI 路由更干净。
+        probe = Route("/api/state", naughty, methods=["GET", "HEAD"])
+        self.app.router.routes.insert(0, probe)
         try:
             status, body, _ = _req(self.url("/api/state"), cookie=self.cookie)
             self.assertEqual((status, body.get("first")), (200, True),
                              "已发出的响应不许被第二个响应覆盖/污染")
         finally:
-            Handler._dispatch = original
+            self.app.router.routes.remove(probe)
 
     def test_10d_daily_difficulty_uses_effective_value(self) -> None:
         """口径一致：题单的 `difficulty` = **生效值**（agent 判定优先），与题库页同源。
@@ -643,13 +688,13 @@ class RateLimitCase(ServerCase):
         for i in range(self.api_per_minute + 2):
             status, _, _ = _req(self.url("/api/state"), bearer=f"bogus-{i}")
             self.assertIn(status, (401, 429), "未鉴权请求不该拿到数据")
-        keys = list(self.bridge.limiter._api)
+        keys = self.bridge.limiter.api_bucket_ids()
         self.assertEqual(keys, ["ip:127.0.0.1"], f"未鉴权者换头不得换桶，实际 {keys}")
 
     def test_20_bucket_keys_carry_no_credential(self) -> None:
         """规格 §3.8 用例 10：桶键里**不含凭据原文**（限速表会被 dump/日志化）。"""
         self.assertEqual(_req(self.url("/api/state"), bearer=self.bearer)[0], 200)
-        keys = list(self.bridge.limiter._api)
+        keys = self.bridge.limiter.api_bucket_ids()
         self.assertEqual(len(keys), 1, f"一次 agent 请求应只建一个桶：{keys}")
         self.assertTrue(keys[0].startswith("agent:"), keys)
         for secret in (self.token, self.bearer, session_value(self.token)):

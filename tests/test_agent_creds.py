@@ -20,20 +20,20 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from bridge.api import Bridge  # noqa: E402
+from bridge.auth import AuthContext  # noqa: E402
 from core.store import SCHEMA_VERSION, Store  # noqa: E402
 
 
-class _Handler:
-    """够用的假 handler：`identity()` 只读 headers 与 client_address。"""
-
-    def __init__(self, *, bearer: str | None = None, remote_user: str | None = None,
-                 ip: str = "127.0.0.1") -> None:
-        self.headers: dict[str, str] = {}
-        if bearer:
-            self.headers["Authorization"] = f"Bearer {bearer}"
-        if remote_user:
-            self.headers["Remote-User"] = remote_user
-        self.client_address = (ip, 0)
+def _ctx(*, bearer: str | None = None, remote_user: str | None = None,
+         ip: str = "127.0.0.1") -> AuthContext:
+    """够用的假请求上下文（片 4：`identity()` 的入参从 `BaseHTTPRequestHandler` 换成
+    `AuthContext` —— 身份判定本体在 `bridge/auth.py` 的 `resolve_principal`）。"""
+    return AuthContext(
+        cookies={},
+        authorization=f"Bearer {bearer}" if bearer else "",
+        remote_user=remote_user,
+        client_ip=ip,
+    )
 
 
 def _bridge(store: Store) -> Bridge:
@@ -71,18 +71,18 @@ class AgentCredCase(unittest.TestCase):
             st = Store(td)
             st.set_agent_cred(user="alice", raw="CRED-ALICE")
             b = _bridge(st)
-            self.assertEqual(b.identity(_Handler(bearer="CRED-ALICE")), "agent")
-            self.assertEqual(b.user_of(_Handler(bearer="CRED-ALICE")), "alice")
+            self.assertEqual(b.identity(_ctx(bearer="CRED-ALICE")), "agent")
+            self.assertEqual(b.user_of(_ctx(bearer="CRED-ALICE")), "alice")
             # 旧实例级凭据：仍然有效，且仍归 owner（不能打断既有部署）
-            self.assertEqual(b.identity(_Handler(bearer="legacy-instance-cred")), "agent")
-            self.assertEqual(b.user_of(_Handler(bearer="legacy-instance-cred")), "owner")
+            self.assertEqual(b.identity(_ctx(bearer="legacy-instance-cred")), "agent")
+            self.assertEqual(b.user_of(_ctx(bearer="legacy-instance-cred")), "owner")
             # 管理员映射：Authelia 用户 zhu ⇒ owner
-            self.assertEqual(b.user_of(_Handler(remote_user="zhu")), "owner")
-            self.assertEqual(b.user_of(_Handler(remote_user="alice")), "alice")
+            self.assertEqual(b.user_of(_ctx(remote_user="zhu")), "owner")
+            self.assertEqual(b.user_of(_ctx(remote_user="alice")), "alice")
             # 伪造头 + 非回环来源 ⇒ 不认（回落到 owner）
-            self.assertEqual(b.user_of(_Handler(remote_user="alice", ip="1.2.3.4")), "owner")
+            self.assertEqual(b.user_of(_ctx(remote_user="alice", ip="1.2.3.4")), "owner")
             # 未鉴权
-            self.assertEqual(b.identity(_Handler()), "anon")
+            self.assertEqual(b.identity(_ctx()), "anon")
             st.close()
 
     def test_04_rate_bucket_is_per_credential(self):
@@ -91,9 +91,9 @@ class AgentCredCase(unittest.TestCase):
             st.set_agent_cred(user="alice", raw="CRED-ALICE")
             st.set_agent_cred(user="bob", raw="CRED-BOB")
             b = _bridge(st)
-            k_alice = b.bucket_key(_Handler(bearer="CRED-ALICE"))
-            k_bob = b.bucket_key(_Handler(bearer="CRED-BOB"))
-            k_legacy = b.bucket_key(_Handler(bearer="legacy-instance-cred"))
+            k_alice = b.bucket_key(_ctx(bearer="CRED-ALICE"))
+            k_bob = b.bucket_key(_ctx(bearer="CRED-BOB"))
+            k_legacy = b.bucket_key(_ctx(bearer="legacy-instance-cred"))
             self.assertEqual(len({k_alice, k_bob, k_legacy}), 3, "每人一个桶（不许共用）")
             self.assertTrue(all(k.startswith("agent:") and len(k) == len("agent:") + 16
                                 for k in (k_alice, k_bob, k_legacy)), "桶键只含哈希前缀")

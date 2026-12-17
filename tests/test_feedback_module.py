@@ -78,9 +78,11 @@ class FeedbackCase(unittest.TestCase):
 
     def test_04_user_key_cannot_be_spoofed(self):
         """`_user` 必须在 bridge 合并入参**之后**写入 —— 否则客户端自带同名值就能冒充别人。"""
-        src = (REPO / "bridge" / "api.py").read_text(encoding="utf-8")
-        merge = src.index("payload.update({k: (v[-1] if isinstance(v, list) and v else v)")
-        assign = src.index('payload["_user"] = b.user_of(self)')
+        # 片 4：模块 rpc 的分发从 `bridge/api.py` 搬到了 `bridge/drill_routes.py`
+        # （api.py 只剩装配），锚点跟着搬 —— 被断言的性质一字未改。
+        src = (REPO / "bridge" / "drill_routes.py").read_text(encoding="utf-8")
+        merge = src.index("payload.update({k: v[-1] for k, v in parse_qs(request.url.query)")
+        assign = src.index('payload["_user"] = user')
         self.assertLess(merge, assign, "`_user` 必须在入参合并之后才写")
 
     def test_05_schema_version_includes_reports(self):

@@ -21,7 +21,7 @@
 ## 隔离性（**绝不碰工作区**）
 
 每个 target 起两份「仓影分身」：临时目录里 `cp` 一份 `bridge/`、symlink `core/modules/
-generators/contracts`、生成临时 `config/server.toml`（空闲端口 + 临时 data_dir + 独立静态根）、
+generators/contracts/coach`、生成临时 `config/server.toml`（空闲端口 + 临时 data_dir + 独立静态根）、
 独立 token 文件（0600）。所以：不改 `config/server.toml`、不写 `data/`、不占 8081。
 `--repo /tmp/negX` 可指向任意副本 —— 负例变异实验就是这么做的。
 
@@ -60,7 +60,9 @@ import contract_cases as C  # noqa: E402
 SESSION_MSG = b"md-session-v1"
 AGENT_MSG = b"md-agent-v1"
 MAX_BODY_BYTES = 1024 * 1024
-DOMAINS = ("core", "modules", "generators", "contracts")
+#: 影分身需要的仓内域（片 4 起加 `coach`：`bridge/api.py` 复用教练的
+#: `logging_setup.configure_logging`，而教练是独立一域、不在 bridge/ 里）
+DOMAINS = ("core", "modules", "generators", "contracts", "coach")
 
 
 # ---------------------------------------------------------------- 凭据（契约重算）
@@ -575,6 +577,41 @@ INTERESTING_HEADERS = ("content-type", "content-length", "cache-control", "locat
                        "set-cookie")
 
 
+#: 双服对拍时**不可比**的字段（时间戳）：两个进程各自 `time.time()`，值必然不同。
+#: ⚠️ 只清这一张白名单里的键 —— 名单必须能逐条说服人（都是"服务器当下时刻"），
+#:    不能"顺手多清几个"（多清一个就等于放过一条真差异）。
+VOLATILE_KEYS = frozenset({"since", "created_at", "updated_at", "ts", "server_time"})
+
+
+def _scrub(obj):
+    if isinstance(obj, dict):
+        return {k: ("<volatile>" if k in VOLATILE_KEYS else _scrub(v)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_scrub(v) for v in obj]
+    return obj
+
+
+def diffable_body(resp: Resp) -> bytes:
+    """双服对拍用的 body 归一化：JSON 里**白名单字段**的值换成占位符；非 JSON 原样比字节。
+
+    为什么需要：`/api/attempts` 的 `window.since` 与 `feedback/list`、`coach/list` 的
+    `created_at` 都是"响应生成那一刻"的值 —— A、B 两个进程不可能相同。不归一化的话
+    "0 diff" 这条门禁会永远红，然后所有人都会开始忽略它。
+    """
+    try:
+        parsed = json.loads(resp.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return resp.body
+    return json.dumps(_scrub(parsed), ensure_ascii=False, sort_keys=True).encode("utf-8")
+
+
+def norm_diff(resp: Resp) -> dict:
+    """`norm` 的**双服对拍**版本（body 走 `diffable_body`）。基线模式不用它。"""
+    out = norm(resp)
+    out["body"] = diffable_body(resp)
+    return out
+
+
 def norm(resp: Resp) -> dict:
     return {
         "status": resp.status,
@@ -650,6 +687,12 @@ def diff_cases(cases: list[dict], a: dict[str, Server], b: dict[str, Server], en
         detail = ""
         status = "PASS"
         lock_a = lock_b = None
+        if case["tag"] == "NEW":
+            # ⚠️ NEW 档**天生**是"旧实现没有、新实现必须有"的差异：拿它做 A↔B 对拍
+            #    只会得到一条必然红的结论（G9.1：A=401 / B=200）。NEW 的判据是
+            #    `--strict-new` 单端口基线（期望值逐条写明），不是 A↔B 相等。
+            results.append((case, "SKIP", "NEW 档：不是 A↔B 相等，而是 B 必须满足期望（--strict-new）"))
+            continue
         try:
             lock_a, _ = _prepare_case_side_effects(case["id"], a[case["srv"]])
             lock_b, _ = _prepare_case_side_effects(case["id"], b[case["srv"]])
@@ -660,7 +703,7 @@ def diff_cases(cases: list[dict], a: dict[str, Server], b: dict[str, Server], en
                     print(f"    · {step['req']['method']} {step['req']['path']}")
                     print(f"      A → {ra.status} {ra.body[:160]!r}")
                     print(f"      B → {rb.status} {rb.body[:160]!r}")
-                na, nb = norm(ra), norm(rb)
+                na, nb = norm_diff(ra), norm_diff(rb)
                 if na != nb:
                     diffs = [k for k in na if na[k] != nb[k]]
                     parts = []
@@ -738,12 +781,18 @@ def main() -> int:
                                  verbose=args.verbose)
             mode = "diff"
 
-        hard_fail = soft_gap = passed = 0
+        hard_fail = soft_gap = passed = skipped = 0
         print(f"\n=== 契约对拍（{mode}）== 用例 {len(results)} 条 · repo {repo} ===")
         for case, status, detail in results:
             if status == "PASS":
                 passed += 1
                 print(f"  PASS  {case['id']:8s} [{case['tag']}] {case['note']}")
+                continue
+            if status == "SKIP":
+                # 双服对拍里的 NEW 档：不是"通过了"，是"这条不该拿 A↔B 相等来判"
+                skipped += 1
+                print(f"  SKIP  {case['id']:8s} [{case['tag']}] {case['note']}")
+                print(f"        为什么不比：{detail}")
                 continue
             if mode == "baseline" and case["tag"] == "NEW" and not args.strict_new:
                 soft_gap += 1
@@ -758,8 +807,11 @@ def main() -> int:
                     print(f"        --- [{name}] 服务端日志尾 ---")
                     print("        " + srv.tail_log().replace("\n", "\n        "))
 
+        tail = f"GAP {soft_gap}" if mode == "baseline" else "DIFF"
+        if skipped:
+            tail += f" · SKIP {skipped}（NEW 档：判据在 --strict-new 单端口）"
         print(f"\n合计：PASS {passed} · FAIL {hard_fail} · "
-              f"{'GAP ' + str(soft_gap) if mode == 'baseline' else 'DIFF'} · 共 {len(results)}")
+              f"{tail} · 共 {len(results)}")
         if soft_gap:
             print("（GAP = 施工单第 2.5 节要求、现状实现尚未具备的 NEW 档；"
                   "片 4 起用 --strict-new 判红）")
