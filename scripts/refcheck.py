@@ -35,8 +35,17 @@ TOP_DOMAINS = (
     "core", "bridge", "modules", "generators", "contracts", "config",
     "web", "frontend", "dsh", "tests", "scripts", "deploy", "docs", "data", "references",
     "patches",
+    # 2026-12-17 片 3：教练域（原 `Agent project/v2/server/`）合仓迁入。
+    # 加进来之后任何 `coach/xxx.py` 引用都必须能在 §11.9 真值树里找到 ——
+    # 这正是我们要的（否则"文档说 coach 里有这个文件"永远没人核对）。
+    "coach",
 )
-ROOT_FILES = ("README.md", "LICENSE", "ATTRIBUTION", "THIRD_PARTY_NOTICES.md", ".gitignore")
+ROOT_FILES = (
+    "README.md", "LICENSE", "ATTRIBUTION", "THIRD_PARTY_NOTICES.md", ".gitignore",
+    # 2026-12-17 片 3：根依赖真值（`uv.lock` 是机器生成的，但它**在仓里**，
+    # 文档会点名它 ⇒ 必须进 ROOT_FILES，否则引用它会被判成"树里没有"）
+    "pyproject.toml", "uv.lock",
+)
 
 # C1 豁免：宿主态路径（本就不在仓库树里）
 HOST_PATH_PREFIXES = (
@@ -262,10 +271,15 @@ def check_c1(repo: Path, docs: Path) -> list[str]:
     #   · 正确性：第三方包里有一堆同名文件（`index.js`、`README.md`…），
     #     它们会把"树里点名的文件是否存在"这条判据**变成恒真**（假阴性悄悄变多）；
     #   · 速度：`frontend/node_modules` 动辄几万文件，每次跑护栏都要遍历一遍。
+    # ⚠️ 还要排除 `.venv`（片 3 起本仓有根虚拟环境）：它有几万个第三方文件，
+    #    既有同名碰撞（`index.js`、`README.md`、`api.py`…会把"树里点名的文件是否存在"
+    #    变成恒真），也让每次跑护栏都要遍历一遍。`.venv/.git/.pytest_cache/.ruff_cache/
+    #    node_modules/__pycache__` 一律不进"磁盘上有"的判据。
+    SKIP_PARTS = (".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache")
     on_disk = {
         p.name
         for p in repo.rglob("*")
-        if p.is_file() and ".git" not in p.parts and "node_modules" not in p.parts
+        if p.is_file() and not (set(p.parts) & set(SKIP_PARTS))
     }
     for f in sorted(tree_files):
         if f in PENDING_FORK_FILES:

@@ -1,28 +1,74 @@
-# contracts/dep_matrix.toml —— 6×6 允许依赖矩阵（真值；docs/ARCHITECTURE.md §11.4）
+# contracts/dep_matrix.toml —— 7×7 允许依赖矩阵（真值；docs/ARCHITECTURE.md §11.4）
 # tests/test_dep_rules.py 读本文件执法：行域 → 列域 是否允许静态 import
 # 取值：true = 允许；false = 禁止（"走事件"/"同侪经公共算子"同属禁止静态 import）
+#
+# 2026-12-17 片 3：6×6 → 7×7，新增 `coach` 域（教练，原 `Agent project/v2/server/`）。
+# 加一列/一行之外**没有放宽任何既有格子** —— 领域层四域（core/modules/generators/
+# contracts）的 `coach` 列全部 false，那就是"教练不许下沉进研数领域"的机械执行点。
 
 [domains]
-list = ["core", "modules", "generators", "bridge", "contracts", "web"]
+list = ["core", "modules", "generators", "bridge", "contracts", "web", "coach"]
 
 [allow]
 # core：只许标准库 + core.* + contracts.*（静态）
-core        = { core = true, modules = false, generators = false, bridge = false, contracts = true,  web = false }
+core        = { core = true, modules = false, generators = false, bridge = false, contracts = true,  web = false, coach = false }
 # modules：core + contracts；模块之间走事件，不 import
-modules     = { core = true, modules = false, generators = false, bridge = false, contracts = true,  web = false }
+modules     = { core = true, modules = false, generators = false, bridge = false, contracts = true,  web = false, coach = false }
 # generators：core + contracts；同侪经公共算子（经 core），不横向 import
-generators  = { core = true, modules = false, generators = false, bridge = false, contracts = true,  web = false }
-# bridge：core + contracts；模块靠 registry 动态装载，不 import
-bridge      = { core = true, modules = false, generators = false, bridge = true,  contracts = true,  web = false }
+generators  = { core = true, modules = false, generators = false, bridge = false, contracts = true,  web = false, coach = false }
+# bridge：唯一装配层 —— core + contracts + coach（片 5 的进程内适配器在这里）
+# ⚠️ modules 仍靠 registry 动态装载，不 import（保持 false 是有意的：装配层不该
+#    编译期依赖某个具体模块，否则"关掉一个模块"要改 import）。
+bridge      = { core = true, modules = false, generators = false, bridge = true,  contracts = true,  web = false, coach = true }
 # contracts：纯数据叶，自身零依赖
-contracts   = { core = false, modules = false, generators = false, bridge = false, contracts = true, web = false }
+contracts   = { core = false, modules = false, generators = false, bridge = false, contracts = true, web = false, coach = false }
 # web：只经 bridge 的 HTTP 面（运行时无 import 关系，此处恒 false）
-web         = { core = false, modules = false, generators = false, bridge = false, contracts = false, web = false }
+web         = { core = false, modules = false, generators = false, bridge = false, contracts = false, web = false, coach = false }
+# coach：自成一域 —— 只许 coach + contracts；**严禁 → core / modules / generators / bridge**
+# ⚠️ 这条不是"风格偏好"：教练是"能自己跑起来的独立后端"（它有独立的 DB、
+#    独立的事件流、独立的鉴权），它一旦 import 进研数领域，两域就无法分别
+#    部署/分别回滚，片 6 的"1 分钟回滚"也跟着失效。
+#    需要两边说话时，唯一合法通道是 `bridge/coach_adapter.py`（桥在 bridge 侧）。
+coach       = { core = false, modules = false, generators = false, bridge = false, contracts = true, web = false, coach = true }
+
+[third_party]
+# 分域第三方白名单（合法性的**唯一**来源）
+#
+# 判据：每个 `.py` 的顶层 import 必须命中四者之一
+#   ① 标准库（`sys.stdlib_module_names`，不靠人眼白名单）
+#   ② `[domains].list` 里的某个域
+#   ③ 本域在这一行里点名的第三方包
+#   ④ 相对导入
+# 其余一律红。
+#
+# ⚠️ 另有一条反向约束（test_dep_rules.py `test_whitelist_is_declared_in_pyproject`）：
+#    白名单里的每个包必须在根 `pyproject.toml` 里**被声明**（dependencies 或某个
+#    extra）。没有它，白名单会变成"谁都能往里加"的许愿池，而"我 import 的这个包是
+#    谁的传递依赖"这类漂移（换版本就断）没人看得见。
+core        = []
+modules     = []
+generators  = []
+contracts   = []
+web         = []
+# bridge（片 4/5 装配层）：Web 栈 + 配置 + 限速 + 日志
+# ⚠️ `pydantic_settings` 的包名带下划线（import 名），PyPI 名是 `pydantic-settings`。
+bridge      = ["fastapi", "starlette", "uvicorn", "pydantic", "pydantic_settings", "limits", "structlog"]
+# coach：教练域运行期用到的全部（`pydantic_evals` 只在 eval extra 里，见下注）
+# ⚠️ `sympy` 只在隔离子进程 `coach/sympy_worker.py` 里 import —— 白名单记的是
+#    "谁有资格 import"，不是"主进程会 import"。
+coach       = [
+  "fastapi", "starlette", "uvicorn", "httpx", "sqlalchemy", "pydantic",
+  "structlog", "sympy", "tiktoken",
+  # 离线评测（`pip install .[eval]` 才有；不上生产）：
+  "pydantic_evals",
+]
 
 [exemptions]
 # 全仓唯一的动态装载点（§11.4.1）：importlib 只允许出现在这个文件
 dynamic_loader = "core/registry.py"
-# 允许 import 的标准库白名单（H1：服务端零第三方依赖）
+# 允许 import 的标准库白名单（仅**文档**用途 —— 执法口径是 `sys.stdlib_module_names`，
+# 也就是说"3.x 新增一个 stdlib 模块"不需要改这份表。保留它是因为 §11.4.1 的
+# 人工核对还看得见一句话）。
 stdlib_allow = [
   "argparse", "dataclasses", "datetime", "enum", "fractions", "functools",
   "hashlib", "hmac", "http", "importlib", "json", "logging", "math", "os",

@@ -90,6 +90,35 @@ math-drill/                    ← 工作名（命名开放：可换 kanm-drill 
 │   ├── gen_bundles.py         # 生成器 CLI → data/bundle-vN.json（可复现 seed）
 │   ├── db_init.py             # schema_version 初始化 + kp 表灌入
 │   └── backup_check.sh        # sqlite .backup + integrity_check（systemd timer）
+├── coach/                          # ★ 教练域（ADR-061；片 3 合仓：原 `Agent project/v2/server/` 快照迁入）
+│                                  #   **七域之一**：`coach → core/modules/generators/bridge` 在 `contracts/dep_matrix.toml` 里全 false
+│                                  #   进程内与研数说话的唯一通道 = `bridge/coach_adapter.py`（桥在 bridge 侧）
+│   ├── api.py                     # FastAPI 应用：HTTP/SSE 契约（create_app / AppState；sessions/runs/events/approvals/meta + /healthz）
+│   ├── main.py                    # 教练**独立**进程入口（`python -m coach.main`，8770）；上线形态是单进程（见 bridge/api.py）
+│   ├── auth.py                    # 身份闸：口令 Bearer / `v2_session` cookie / 反代 `Remote-User` 白名单（check_auth_config / check_bind_safety）
+│   ├── models.py                  # 六张表（sessions/messages/runs/run_events/approvals/attempts）+ PRAGMA + 单活唯一索引
+│   ├── migrations.py              # 教练库的显式版本 + 幂等 + 启动期 fail-closed 自检
+│   ├── txn.py                     # write_txn：写事务边界（跨 await 不持事务）
+│   ├── events.py                  # EventBus / EventLog / ActiveRunBuffer / replay_then_live（三态事件 + after=N 续播）
+│   ├── loop.py                    # run_loop：托管 Run 的驱动（工具调用 → 审批 → 收尾）
+│   ├── run_manager.py             # RunManager：创建 / 取消 / 收敛 / 审批
+│   ├── transport.py               # 上游 SSE 传输（httpx 流式 + 三态语义）
+│   ├── tools.py                   # ToolRegistry / default_registry（echo · slow）
+│   ├── math_tools.py              # ★ 研数 8 个工具（MathDrillClient：HTTP 打 bridge 的 /api/* 与 /m/*，Bearer 凭据）
+│   ├── probe_tools.py             # probe_write（审批闸门仪器，默认不注册）
+│   ├── sympy_tool.py              # math_verify（SymPy 隔离子进程；教练第 9 个工具）
+│   ├── sympy_worker.py            # 子进程侧（只 import 白名单模块）
+│   ├── context_budget.py          # 上下文预算门控 + token 计数（tiktoken）+ pairing_violations
+│   ├── model_info.py              # 模型元信息探测（上游 /models）
+│   ├── logging_setup.py           # 结构化脱敏日志（configure_logging / RequestContextMiddleware）
+│   ├── static_web.py              # 教练独立进程的静态托管（统一进程里用 bridge 自己的静态面）
+│   ├── __init__.py
+│   └── evals/                     # 离线评测（pydantic-evals；30 题 6 维度，`--mode deterministic` 30/30）
+│       ├── runner.py              # 跑手（deterministic = 脚本化假上游 / live = 真模型）
+│       ├── evaluators.py          # 确定性打分器（全布尔判据，零 LLM-as-a-judge）
+│       ├── fake_math_drill.py     # 假研数（MockTransport；评测永不打真服务）
+│       ├── cases.json             # 30 条**合成**用例（题号 eval_001..eval_030）
+│       └── __init__.py
 ├── tests/
 │   ├── test_exact.py          # 已有（迁移到 unittest 统一）
 │   ├── test_judge.py          # 10 例回归 + 类型边界攻击组 [Day-1 先红后绿]
@@ -406,7 +435,35 @@ math-drill/
 ├── tests/                         # 每模块同目录自测 + 跨块集中测试
 │   ├── test_judge.py / test_store.py / test_api.py
 │   ├── test_dep_rules.py          # 铁律 1 的机械执行者
-│   └── test_picker.py             # [P2b 先写] §5 六条
+│   ├── test_picker.py             # [P2b 先写] §5 六条
+│   └── coach/                     # ★ 教练域 pytest 套件（24 个文件 / 676 项；**故意不是包**：没有 __init__.py）
+│                                  #   为什么要这个不设 __init__.py：`python -m unittest discover -s tests` 只递归进
+│                                  #   有 __init__.py 的目录 ⇒ 它天然看不见 tests/coach；一旦加了包标记，
+│                                  #   `test_api` 这个模块名会撞上 `tests/test_api.py`（两份套件互相顶掉）
+│       ├── conftest.py            # 每条测试边界 gc（aiosqlite 连接线程不许跨测试存活）
+│       ├── test_api.py            # 应用层：SSE / 409 带 active_run_id / auth / 静态面
+│       ├── test_loop.py           # run_loop 里程碑
+│       ├── test_run_manager.py    # 收敛 / 审批 / 单活唯一索引
+│       ├── test_approvals.py      # 审批状态机
+│       ├── test_approval_flow.py  # 审批闸门端到端（V1..V21 编号场景）
+│       ├── test_events.py         # EventLog / EventBus / Buffer + 并发 seq 连续
+│       ├── test_atomicity.py      # 删会话与建 Run 不许都成功
+│       ├── test_migrations.py     # 迁移幂等 + fail-closed
+│       ├── test_recovery.py       # 崩溃恢复按原状态分流
+│       ├── test_lifespan.py       # 优雅关闭 / 连接线程归零
+│       ├── test_math_tools.py     # 研数 8 工具客户端
+│       ├── test_sympy_tool.py     # math_verify 隔离子进程
+│       ├── test_context_budget.py # 预算门控 / pairing / tiktoken 降级
+│       ├── test_models.py         # 数据模型与不变量
+│       ├── test_tools.py          # registry / 工具调用
+│       ├── test_transport.py      # 上游 SSE 三态
+│       ├── test_auth_and_static.py# 身份闸 + 静态面
+│       ├── test_logging.py        # 脱敏日志
+│       ├── test_evals.py          # 评测器可反证
+│       ├── test_event_type_coverage.py # 事件白名单 ↔ 生产者双向对齐
+│       ├── test_model_info.py     # 上游 /models 探测
+│       ├── test_usage_and_timing.py     # 用量/耗时字段
+│       └── test_usage_properties.py     # hypothesis 不变量
 ├── scripts/                       # gen_bundles / db_init / backup_check
 ├── deploy/                        # systemd / caddy.block / backup.timer
 ├── docs/                          # ARCHITECTURE / JUDGE / DECISIONS / BOUNDARY
@@ -464,7 +521,7 @@ math-drill/
 - **MANIFEST 变更**：`tables[]` 删除，**改为 `blob_fields[]`**（声明模块读写的 blob 段名，供启停审计与 P2a 迁移扫描用）。
 - **P2a 迁移形状（答质检官悬空问）**：**blob 内键迁移**——旧 `state.cards{kid 与 card.id 混键}` 迁为 `state.kp_state{kid}` 单键段；迁移器对 blob 只做纯函数变换（同引用可回滚），不触碰表。
 
-### 11.4 允许依赖矩阵（6×6，落 `contracts/dep_matrix.toml`，`test_dep_rules.py` 读表执法）
+### 11.4 允许依赖矩阵（7×7，落 `contracts/dep_matrix.toml`，`test_dep_rules.py` 读表执法）
 
 | 域 ＼ 域 | core | modules | generators | bridge | contracts | web |
 |---|---|---|---|---|---|---|
@@ -575,7 +632,7 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 ├── contracts/                     # 跨域契约真值（数据叶，五域只读依赖；自身零依赖）
 │   ├── answer_types.py            # answer_type 枚举（JUDGE_CONTRACT §2 的机器可读化）
 │   ├── events.py                  # 事件名枚举（唯一真值）
-│   ├── dep_matrix.toml            # 6×6 允许依赖矩阵（test_dep_rules 读它执法）
+│   ├── dep_matrix.toml            # 7×7 允许依赖矩阵 + 分域第三方白名单（test_dep_rules 读它执法；片 3 由 6×6 扩来）
 │   ├── blob_merge.md              # blob 合并规则真值（ADR-002/007）
 │   └── corpus_segment.md          # ② 切题段产物契约（字段清单 + 旁表 DDL 骨架；ADR-019）
 ├── config/
@@ -750,11 +807,14 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │                                  #   ⚠️ 客户端半边（状态条 / 小组件面板 / tsdown 构建链 / 平台模块表）**已整体删除**
 │                                  #      —— 展示都在控制台里，插件重复一遍是多余的（ADR-024，2026-10-08）
 │                                  #   ⚠️ 目录已创建（v2.16）；refcheck 的 TOP_DOMAINS 已补 `dsh`（v2.16，机械护栏就位）
+│                                  #   2026-12-17 片 3：`TOP_DOMAINS` 再补 `coach`（与 dsh 同一条机械通道）
 ├── README.md  LICENSE  ATTRIBUTION  THIRD_PARTY_NOTICES.md  .gitignore
+├── pyproject.toml                 # ★ 根依赖真值（片 3；七域的第三方白名单在同一份文件里被声明）
+├── uv.lock                        # ★ 机器生成的锁（`uv sync --frozen` 的唯一输入；64 包，含 dev/eval extra）
 ```
 
 **树的三条纪律**（施工时不得自行增删顶层域）：
-1. 顶层域固定为 `core / bridge / modules / generators / contracts / config / web / **frontend** / **dsh** / tests / scripts / deploy / docs / data / references / patches` + 若干仓库文件（v2.8 补 `data/`——它在树里但原清单漏列；**`dsh/` 由 ADR-015 新增**、**`frontend/` 由 ADR-034 新增**，这两次都走了 ADR 这条合法通道）。
+1. 顶层域固定为 `core / bridge / modules / generators / contracts / config / web / **frontend** / **dsh** / **coach** / tests / scripts / deploy / docs / data / references / patches` + 若干仓库文件（v2.8 补 `data/`——它在树里但原清单漏列；**`dsh/` 由 ADR-015 新增**、**`frontend/` 由 ADR-034 新增**，这两次都走了 ADR 这条合法通道）。
 2. 新增功能一律落在 `modules/`；新增题源一律落在 `generators/`；**不得新增顶层域**。⚠️ `frontend/` 是**既有 `web/` 的并行重建**（ADR-034），不是第二个"任意前端落点" —— 新页面请先确认它属于哪条轨（Stage 4 切流前，业务页面只进 `frontend/`，`web/` 冻结）。
 3. `web/tests/` 是 node 测试的唯一落点（`run-all.js` 用 `__dirname` 扫描，搬迁必须整目录）。
 
