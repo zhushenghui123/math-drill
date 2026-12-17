@@ -52,7 +52,7 @@
 |---|---|---|
 | 写入 API（state/judge/daily） | **凭据门**（两种，v2.15 补第二种）：**浏览器会话 = 长效 token cookie**（HttpOnly+Secure+SameSite=Strict）+ rate-limit；**服务间 = Bearer 凭据**（见下一行）——cookie 已**不再是唯一**控制面 | server |
 | **服务间凭据（Bearer，ADR-015 决策 3）** | 跨网络传输的**长寿命**凭据，**只有 TLS**（无 HttpOnly 可依赖）；**可离线重算**（拿到 token 文件的人都能推出来）；泄露半径 = 该 token 全部权限。**落点与 cookie 不同**：agent 是软件 ⇒ 凭据必须是**可读明文**，会落在 **DSH 配置 / 进程环境 / 会话与工具回显 / 反代错误日志**。域分离派生（`msg=md-agent-v1`），与 cookie **互不可替代**；轮换 token ⇒ 两条同时失效（放弃独立吊销） | server + 客户端 |
-| **写面（agent 可写的落点，ADR-018）** | 目前**四个**：`/api/judge`（判分落 attempts，judge 独占）· `/m/qbank/set_difficulty`（难度标注，只写 `agent_difficulty` 一张 append-only 表）· **`/m/coach/note`**（复盘/评语落 `agent_notes`，按人可见、append-only，ADR-023）· **`/m/picker/plan_write`**（当天题单落 `daily_plan`，**幂等替换**、只能排今天，ADR-027）。**不碰**：`questions`（数据管线产物，只读）、blob（客户端自有状态）、`attempts` 的写入权。⇒ 凭据泄露的最大破坏 = 篡改你看到的难度标注 / 复盘 / 当天题单，**改不了分、改不了题、改不了作答记录**。⚠️ 代价：这是"agent 不碰写面"（ADR-015 决策 5）的**第一个例外**，此后每新增一个写动作都必须单独过 ADR，并同批扩这张表 | server |
+| **写面（agent 可写的落点，ADR-018）** | 目前**四个**：`/api/judge`（判分落 attempts，judge 独占；**仅 browser 身份**，服务间 Bearer → 403，ADR-062）· `/m/qbank/set_difficulty`（难度标注，只写 `agent_difficulty` 一张 append-only 表）· **`/m/coach/note`**（复盘/评语落 `agent_notes`，按人可见、append-only，ADR-023）· **`/m/picker/plan_write`**（当天题单落 `daily_plan`，**幂等替换**、只能排今天，ADR-027）。**不碰**：`questions`（数据管线产物，只读）、blob（客户端自有状态）、`attempts` 的写入权。⇒ 凭据泄露的最大破坏 = 篡改你看到的难度标注 / 复盘 / 当天题单，**改不了分、改不了题、改不了作答记录**。⚠️ 代价：这是"agent 不碰写面"（ADR-015 决策 5）的**第一个例外**，此后每新增一个写动作都必须单独过 ADR，并同批扩这张表 | server |
 | 静态读取 | **匿名只读**（不加门；`web/tests/**` 与 dotfile 一律 403）——定案见 §13.3「静态面是否过 token 门」；原写「见 §7 开放」为悬空引用（§7 无此项） | bridge |
 | LLM 直连（出网） | 用户自带 key，只走讲解链路；服务端**不设**代理，**永不**存储 key | 客户端 |
 | 运维面 SSH | fail2ban 已在跑（不复述用户职责） | 服务器已有 |

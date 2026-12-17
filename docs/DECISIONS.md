@@ -2237,8 +2237,58 @@ jiaocai-1 **158** + jiaocai-2 **62** ·
 （本 ADR 落地的 `deploy/caddy.block` 在 git 历史里能逐字找到旧块）。
 
 **验收（全部门禁在根真实重跑，原始输出见总交验报告）**：`uv lock --check` · 生产 venv 39 分发且
-5 禁包 NOT FOUND · `unittest discover -s tests` **338 OK** · `pytest tests/coach tests/test_unified_server.py`
+5 禁包 NOT FOUND · `unittest discover -s tests` **341 OK** · `pytest tests/coach tests/test_unified_server.py`
 **687 passed（0 warnings）** · `coach.evals.runner --mode deterministic` **30/30** ·
 教练侧的变异 harness **61/61 转红**（首次全量） ·
 `contract_diff --strict-new` **PASS 87 / FAIL 0 / GAP 0** · `refcheck.py` + `--selftest` 全绿 ·
 `ruff check --select F,E9 bridge core modules coach tests` 全绿。
+
+---
+
+## ADR-062 · `/api/judge` 只给 browser 身份：把"答案面"从服务间凭据那里收回来（2026-12-17）
+
+**背景（一条重构前就存在、直到红队复核才被实测出来的边界）**
+
+研数的答案隔离一直是"按身份分流"：`/api/daily` 里写死
+`with_answer = (identity == "browser")`，`/m/qbank/*` 走列白名单，进程内教练适配器
+（`bridge/coach_adapter.py`）连 `judge` 方法都不提供。**但 `/api/judge` 漏在门外**：
+持任意服务间 Bearer（`identity == "agent"`）POST 一道题，响应体里就有 `canonical`
+（标准答案），实测：
+
+```text
+agent_post_judge => HTTP/1.1 200 OK | {"canonical": "SECRET_ANSWER_42", ...}
+```
+
+`git show ee36299:bridge/api.py`（重构前的实现）第 695–698 行就是这个行为 ⇒ **既有缺陷**，
+不是片 4/5 引入的。它有两层危害：① 直接读答案；② 就算把 `canonical` 剥掉，
+`attempts` 那条写入仍然在 —— agent 反复提交单选题的四个选项、看 `correct: true/false`
+就能**把答案枚举出来**，同时把我的作答记录搅乱。
+
+**决策**
+
+`POST /api/judge` 增加一道身份闸：`identity != "browser"` ⇒
+`403 {"error": "forbidden"}`（**不**选"只对 agent 剥掉 `canonical`"——见上第②层）。
+落点在 `bridge/drill_routes.py` 的 judge 路由，判据复用每请求唯一的身份单点
+（`_principal(request)`），不新增第二个身份来源。
+
+**为什么这道闸是安全的（三条都实查过）**
+
+1. `frontend/src/api/client.ts` 与 `web/js/api.js` 都调它，但走的是浏览器会话 cookie /
+   反代 `Remote-User` ⇒ `identity == "browser"`，不受影响。
+2. 进程内教练链路（`bridge/coach_adapter.py`）**没有** judge 方法 —— 模型侧从来就够不到它。
+3. `dsh/` 插件的 `WRITE_METHOD_NAMES` 只有 `setDifficulty` / `writeNote` / `writePlan`，
+   没有 judge；87 条冻结契约的 judge 组**全部** `auth="cookie"`。
+   ⇒ 零调用方受影响、零契约用例变化（`contract_diff --strict-new` 仍 87/0/0）。
+
+**代价**
+
+1. **agent 从此不能替他提交作答**。若将来真要让某个 agent 判分，必须新开一个
+   **不回 `canonical`、也不写 `attempts` 的判定端点**（而不是把这个闸放开）。
+2. 403 先于读体：`agent` + 坏 JSON 得到 403 而不是 400。这与既有的
+   "429 → 401 → 400" 次序同源（身份门在读体之前），不会让任何既有用例变红。
+3. 这是**答案面**的第一次显式收口；`/api/daily` 那层 `with_answer` 仍是主闸，
+   本 ADR 不改变它。
+
+**验收**：`tests/test_api.py` 里新增的那条 judge 身份用例（跑三遍 —— `APITestCase`
+及其两个子类）：agent ⇒ 403 且 `attempts` 不增、响应体不含 `canonical`；空体 + agent ⇒ 仍 403；
+浏览器 ⇒ 200 且带 `canonical`。全量门禁见总交验报告。

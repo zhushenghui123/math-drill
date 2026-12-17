@@ -646,6 +646,36 @@ class APITestCase(ServerCase):
         self.assertEqual(status, 409, f"缺 base_version 应照旧当 -1（⇒409）：{status} {body}")
         self.assertEqual(body.get("error"), "conflict")
 
+    def test_10n_judge_is_browser_only(self) -> None:
+        """`POST /api/judge` 只给 browser 身份（ADR-062）—— 它是**答案面**的门。
+
+        缺陷原文（2026-12-17 复核 P1-4，重构前既有）：持任意 agent Bearer 调它就拿到
+        `canonical`；即便剥掉 `canonical`，也能靠反复提交选项看 `correct` 枚举答案、
+        并污染 `attempts`。进程内教练链路本来就不调它，前端两条实现走浏览器身份。
+        """
+        before = self.bridge.attempts_summary(days=30, limit=500, user="owner")
+
+        # agent 凭据（实例级那把）⇒ 403，且**不落账**
+        status, body, _ = _req(self.url("/api/judge"), method="POST", bearer=self.bearer,
+                               body={"qid": QUESTION["id"], "raw_answer": "-3"})
+        self.assertEqual(status, 403, f"agent 不该能调 /api/judge：{status} {body}")
+        self.assertEqual(body.get("error"), "forbidden")
+        self.assertNotIn("canonical", body, "403 的响应体里不许夹带任何答案字段")
+        after = self.bridge.attempts_summary(days=30, limit=500, user="owner")
+        self.assertEqual(after["totals"]["n"], before["totals"]["n"],
+                         "被拒的请求不许写 attempts")
+
+        # 空体 + agent 凭据：403 先于读体（与 429→401→400 的次序一致，不给 400）
+        status, body, _ = _req(self.url("/api/judge"), method="POST", bearer=self.bearer,
+                               body={})
+        self.assertEqual(status, 403, f"agent + 空体也应 403（不是 400）：{status} {body}")
+
+        # 浏览器身份照旧 200 且带 canonical（前端依赖这个）
+        status, body, _ = _req(self.url("/api/judge"), method="POST", cookie=self.cookie,
+                               body={"qid": QUESTION["id"], "raw_answer": "-3"})
+        self.assertEqual(status, 200, f"浏览器判分不能坏：{status} {body}")
+        self.assertIn("canonical", body)
+
     def test_10d_daily_difficulty_uses_effective_value(self) -> None:
         """口径一致：题单的 `difficulty` = **生效值**（agent 判定优先），与题库页同源。
 

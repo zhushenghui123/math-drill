@@ -171,8 +171,20 @@ def build_router(bridge: Bridge) -> APIRouter:
     # ---------------------------------------------------------------- /api/judge
     @r.api_route("/api/judge", methods=["POST"], include_in_schema=False)
     def api_judge(request: Request) -> Response:      # noqa: ANN202
+        """判分 + 落库。**只给 browser 身份**（ADR-062）。
+
+        ⚠️ 这道闸是**答案面**的边界，不是"顺手加的鉴权"：`/api/judge` 的响应里有
+        `canonical`（标准答案），而它同时会把作答写进 `attempts`。服务间 Bearer
+        （agent）拿它就能①直接读答案，②就算把 `canonical` 剥掉，也能靠反复提交
+        选项、看 `correct: true/false` 把答案枚举出来，还顺手污染做题记录。
+        进程内教练链路本来就不调它（`bridge/coach_adapter.py` 没有 judge 方法），
+        前端两条实现（`frontend/`、`web/js`）走的是浏览器身份 ⇒ 零破坏。
+        """
+        principal = _principal(request)
+        if principal.identity != "browser":
+            return json_response(HTTPStatus.FORBIDDEN, {"error": "forbidden"})
         status, body = bridge.judge_request(parse_json_payload(request),
-                                            user=_principal(request).user)
+                                            user=principal.user)
         return json_response(int(status), body)
 
     # ---------------------------------------------------------------- /m/<模块>/<rpc>
