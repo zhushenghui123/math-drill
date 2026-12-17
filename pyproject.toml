@@ -1,0 +1,124 @@
+[project]
+name = "math-drill"
+version = "0.2.0"
+description = "研数：考研数学练题控制台 + 教练（单仓、单进程、统一 FastAPI 后端）"
+requires-python = ">=3.12"
+
+# ⚠️ 依赖真值**只有这一份**（片 3 合仓时由 `Agent project/v2/pyproject.toml` 迁入）。
+#
+# ## 两域分层，不是"一个服务装了一堆包"
+#
+# | 域 | 第三方依赖 |
+# |---|---|
+# | `core/` `modules/` `generators/` `contracts/`（研数领域层） | **零**（只标准库） |
+# | `coach/`（教练：托管 Run + SSE + 沙箱子进程） | 下表 12 个里的全部 |
+#
+# 这条分层不是口号：`tests/test_dep_rules.py` 用 AST 机械执法
+# （`contracts/dep_matrix.toml` 的 7×7 矩阵 + 分域第三方白名单）。
+# 领域层能保持零依赖，是因为研数领域从设计上就只碰 sqlite3 / hmac / json ——
+# 装了 fastapi 也不该有资格 import 它。
+dependencies = [
+    # --- Web 层（片 4 起：研数的 HTTP 面也走 FastAPI）---
+    # 替掉 bridge/api.py 里手写的 800 行 ThreadingHTTPServer 路由。
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    # ⚠️ starlette 是 fastapi 的传递依赖，但我们**直接** `from starlette...` 用它
+    #    （FileResponse / 纯 ASGI 中间件 / Response 类型）⇒ 直用就必须显式声明，
+    #    不许靠传递依赖走运（它换版本时 pip 不会告诉你）。
+    "starlette>=0.41",
+    # --- 传输层 ---
+    # 教练上游的异步流式 SSE；研数侧片 5 之后同进程直连，不再走 HTTP。
+    "httpx>=0.28",
+    # --- 数据层（仅教练域）---
+    # 教练的 `coach.db`：async 引擎让"跨 await 不持事务"成为可检查的事。
+    # 研数领域的 `math-drill.db` 仍然只走标准库 sqlite3（core/store.py）。
+    "sqlalchemy[asyncio]>=2.0.36",
+    # ⚠️ `sqlite+aiosqlite://` 这个 URL 方案要求驱动**显式安装**：
+    #    SQLAlchemy 不会替你拉 aiosqlite，缺了只在运行期 create_async_engine 时炸。
+    "aiosqlite>=0.20",
+    # --- 校验 ---
+    "pydantic>=2.9,<3",
+    # --- 配置 ---
+    # 替掉手写 `load_config()` 与散落的环境变量解析：TOML 源 + 强类型 + fail-closed。
+    "pydantic-settings>=2.6",
+    # --- 限速 ---
+    # 替掉无锁、永不淘汰的自研 dict 计数器（`slowapi` 的底层库就是它）。
+    # ⚠️ 只用 `limits` 本体，**不用** `slowapi` 的路由装饰器：装饰器晚于 FastAPI 的
+    #    JSON 解析，会破坏「429 → 401 → 400」的执行次序（契约 §2.5）。
+    "limits>=3.13",
+    # --- 日志 ---
+    "structlog>=24.4",
+    # --- 符号验算（`math_verify` 工具）---
+    # ⚠️ 它只在**隔离子进程**（`coach/sympy_worker.py`）里被 import：
+    #    主进程不 import sympy，拖慢启动/占内存都与对话主链路无关。
+    "sympy>=1.13",
+    # --- 上下文预算 ---
+    # token 计数不许手写正则估（估出来的预算不是预算）。首次会拉一次 BPE 词表，
+    # 拉不到就降级成保守字符估算并 log.warning（见 coach/context_budget.py）。
+    "tiktoken>=0.11",
+]
+
+[project.optional-dependencies]
+# --- 离线评测（`coach/evals/`，30 题 6 维度）---
+# ⚠️ 单独一个 extra，不进 dependencies：评测是**上线前的闸门**，不是运行时依赖。
+#
+# ⚠️ 代价要知道（片 1 实测）：`pydantic-evals` 会拖进 `pydantic-ai-slim`
+#    → `httpx2` / `httpcore2` / `genai-prices` / `griffelib` / `pydantic-graph` /
+#    `logfire-api` / `rich` 约 15 个包。所以它**必须**留在 extra 里：
+#    生产 venv 用 `uv sync --frozen --no-dev` 装，一个都不会进来（片 1 已机械断言）。
+eval = [
+    "pydantic-evals>=0.2",
+]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    # 超时：SSE / 长轮询用例卡住时要**失败**而不是挂到 CI 超时。
+    "pytest-timeout>=2.3",
+    # 属性测试：`normalize_usage` 的拆桶不变量、连接池不变量等靠它把覆盖域
+    # 从"想得到的 N 组"扩到每条不变量 200 组随机输入。
+    "hypothesis>=6.100",
+    "ruff>=0.6",
+]
+
+[tool.uv]
+# 本仓不是一个可安装的包（没有 build backend），只有依赖声明 + 一个 lock。
+# 不写这行的话 `uv sync` 会试图构建并安装 `math-drill` 本身。
+package = false
+
+[tool.pytest.ini_options]
+# ⚠️ 这是**从 `Agent project/v2/pytest.ini` 整段搬来**的，不是新写的。
+#    原来那份 pytest.ini 优先级高于 v2/pyproject.toml，是真正生效的那一份 ——
+#    搬的时候必须搬**生效的那份**，否则"配置看起来还在"而行为已经变了。
+#
+# 为什么屏蔽警告是红线：曾经屏蔽过 PytestUnhandledThreadExceptionWarning，
+# 并写了上百行"排除过程"把根因归给"Python 3.14 + aiosqlite 收尾时序"。
+# 外审实测推翻了那套论证：真因是一条测试少缩进 4 个空格。
+# **用精致的文字说服自己屏蔽一个低级 bug，比 bug 本身更坏。**
+# 现在一个警告都不屏蔽。
+#
+# asyncio_mode=auto：异步测试不用每条挂 @pytest.mark.asyncio。
+asyncio_mode = "auto"
+# ⚠️ 每次测试一个独立事件循环。不这么设的话，多个 fixture 的 aiosqlite
+#    连接线程会跨测试存活，等某个测试结束时线程里冒出
+#    RuntimeError: Event loop is closed —— 只在全量运行时出现。
+asyncio_default_fixture_loop_scope = "function"
+asyncio_default_test_loop_scope = "function"
+# 只收集教练域的测试：`tests/test_*.py` 是标准库 unittest 风格（用 python -m
+# unittest discover 跑），两份测试不许互相污染。
+testpaths = ["tests/coach"]
+python_files = ["test_*.py"]
+# `tests/coach/` 故意**不是**一个包（没有 __init__.py）：
+#   · pytest 侧：靠这行把仓根放进 sys.path 才 import 得到 `coach.*`；
+#   · unittest 侧：`python -m unittest discover -s tests` 默认只递归进"有
+#     __init__.py 的目录"，于是它天然看不见 tests/coach（否则 `test_api`
+#     这个模块名会撞上 tests/test_api.py）。**别往 tests/coach 里塞 __init__.py。**
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+# 与既有 regress 脚本对齐：只查 bug 类（F/E9），不掺风格。
+# 风格检查要么全开要么不开，只挑几条会制造"选择性绿"。
+select = ["F", "E9"]

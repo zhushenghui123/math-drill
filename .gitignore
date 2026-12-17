@@ -9,3 +9,10 @@ __pycache__/
 node_modules/
 # 并行前端（ADR-034）的构建产物：由 `npm run build` 再生产，不入仓
 frontend/dist/
+# 2026-12-17 片 3：根虚拟环境与测试/lint 缓存。`.venv/` 之前**没有**被忽略 ——
+# 一旦有人 `git add -A`，几万个第三方文件会直接进仓（`uv sync` 一跑就重演）。
+.venv/
+.pytest_cache/
+.ruff_cache/
+# 教练域的评测报告是**运行产物**（`coach/evals/runner.py --mode live` 生成）
+coach/evals/reports/
