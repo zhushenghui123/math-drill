@@ -49,6 +49,64 @@ class BackupCoverageCase(unittest.TestCase):
             sample = next(Path(backup_dir) / f for f in blobs if "alice" not in f)
             self.assertEqual(json.loads(sample.read_text())["data"]["daily"]["date"], "2026-10-14")
 
+    def test_backup_covers_coach_db(self) -> None:
+        """教练库 `coach.db` 也在备份面里（2026-12-17 复核 P1）。
+
+        缺陷原文：单进程合流后教练的历史对话住在 `data_dir/coach.db`，
+        而 §12.3 承诺"两个库同一个 data_dir、备份与权限同一套"—— 脚本却只备
+        `math-drill.db` ⇒ 停掉旧 `agent-v2` 之后，教练历史**没有任何自动备份**。
+        """
+        with TemporaryDirectory() as data_dir, TemporaryDirectory() as backup_dir:
+            Store(data_dir).close()
+            # 造一个像样的 coach.db（cheap: 用 sqlite3 直接建表塞一行）
+            import sqlite3
+            conn = sqlite3.connect(str(Path(data_dir) / "coach.db"))
+            conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT)")
+            conn.execute("INSERT INTO sessions VALUES ('s1', '历史对话')")
+            conn.commit()
+            conn.close()
+
+            env = dict(os.environ, MATH_DRILL_DATA_DIR=data_dir, MATH_DRILL_BACKUP_DIR=backup_dir)
+            proc = subprocess.run(["/bin/sh", str(SCRIPT)], env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+            files = sorted(p.name for p in Path(backup_dir).iterdir())
+            coach = [f for f in files if f.startswith("coach-") and f.endswith(".db")]
+            self.assertEqual(len(coach), 1, f"coach.db 必须被备到：{files}")
+
+            # 备份真的可读，且内容就是那一行
+            got = sqlite3.connect(str(Path(backup_dir) / coach[0]))
+            rows = got.execute("SELECT id, title FROM sessions").fetchall()
+            got.close()
+            self.assertEqual(rows, [("s1", "历史对话")], "备份必须是可读的完整库（不是空壳）")
+
+            # 同一个 STAMP ⇒ 与研数库是同一时刻的一组（STAMP 含连字符，用模式提）
+            db_stamp = re.search(r"(\d{8}-\d{6})",
+                                 next(f for f in files if f.startswith("math-drill-"))).group(1)
+            self.assertEqual(coach[0], f"coach-{db_stamp}.db",
+                             "coach 备份必须与研数库同一个 STAMP（同一时刻的一组）")
+
+    def test_coach_backup_rotates_with_math_drill(self) -> None:
+        """轮转时 coach 备份按**同一个 KEEP_STAMPS** 一起清（不越积越多）。"""
+        with TemporaryDirectory() as data_dir, TemporaryDirectory() as backup_dir:
+            Store(data_dir).close()
+            import sqlite3
+            conn = sqlite3.connect(str(Path(data_dir) / "coach.db"))
+            conn.execute("CREATE TABLE t (x INT)")
+            conn.commit()
+            conn.close()
+            for stamp in ("20260101-000001", "20260102-000002", "20260103-000003"):
+                (Path(backup_dir) / f"coach-{stamp}.db").write_bytes(b"")
+
+            env = dict(os.environ, MATH_DRILL_DATA_DIR=data_dir,
+                       MATH_DRILL_BACKUP_DIR=backup_dir, MATH_DRILL_BACKUP_KEEP="2")
+            proc = subprocess.run(["/bin/sh", str(SCRIPT)], env=env,
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            left = sorted(f for f in (p.name for p in Path(backup_dir).iterdir())
+                          if f.startswith("coach-"))
+            self.assertLessEqual(len(left), 2, f"coach 备份也要按 KEEP 轮转：{left}")
+
     def test_rotation_keeps_pairs_together(self) -> None:
         """轮转要**按 STAMP 成对**保留（复核报告 缺陷-06 的旁支 / 假绿面 M9）。
 

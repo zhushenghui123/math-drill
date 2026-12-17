@@ -242,7 +242,11 @@ def build_router(bridge: Bridge) -> APIRouter:
         #    200 端出文件、`//api/.env` 403）。uvicorn 保留 `//`，闸门又因为
         #    `//api/x` 不以 `/api/` 开头而整段跳过 ⇒ 两头都不设防。
         norm = full_path.lstrip("/")
-        if norm in ("api", "m") or norm.startswith(("api/", "m/")):
+        # ⚠️ `coach-api` 也在名单里（2026-12-17 复核 P2）：单进程挂载 `/coach-api` 之后，
+        #    它同样是个"命名空间前缀"。`//coach-api/<file>` 会跳过 `Mount("/coach-api")`
+        #    （匹配不上）落进静态面 —— 静态根里若有 `coach-api/` 目录就被端出来。
+        if norm in ("api", "m", "coach-api") or norm.startswith(
+                ("api/", "m/", "coach-api/")):
             return json_response(HTTPStatus.NOT_FOUND, {"error": "not_found"})
         fp, status = bridge.site.resolve("/" + full_path)
         if status != HTTPStatus.OK or fp is None:

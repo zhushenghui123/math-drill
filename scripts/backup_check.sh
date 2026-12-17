@@ -37,6 +37,29 @@ if check != "ok":
     sys.exit(1)
 ' "$DB" "$TARGET"
 
+# 教练库（ADR-061：与研数库**同一个 data_dir、同一套备份口径**）也要备。
+# ⚠️ 单进程合流后教练的历史对话就住 `coach.db` —— 少了这一步，它**完全在备份面之外**
+#    （2026-12-17 复核 P1：§12.3 承诺"备份与权限同一套"，脚本却只认 math-drill.db）。
+#    同一个 STAMP ⇒ 与研数库同一时刻；下面轮转按同一个 KEEP_STAMPS 一起留/删。
+COACH_DB="$DATA_DIR/coach.db"
+COACH_TARGET=""
+if [ -f "$COACH_DB" ]; then
+    COACH_TARGET="$BACKUP_DIR/coach-$STAMP.db"
+    python3 -c '
+import sqlite3, sys
+src_path, dst_path = sys.argv[1], sys.argv[2]
+src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
+dst = sqlite3.connect(dst_path)
+with dst:
+    src.backup(dst)
+check = dst.execute("PRAGMA integrity_check").fetchone()[0]
+dst.close(); src.close()
+if check != "ok":
+    print(f"backup_check: coach.db integrity_check 失败：{check}", file=sys.stderr)
+    sys.exit(1)
+' "$COACH_DB" "$COACH_TARGET"
+fi
+
 # 用户**进度面**也要备（`blob*.json`：卡片 / 打卡 / 每日练 / 成就 / 设置 / 自定义题）——
 # 它们和库在同一个数据目录里，却是**最不可再生**的那部分；旧脚本只备 `.db`，
 # 等于把用户的学习史排除在备份面之外（复核报告 缺陷-06）。同一 STAMP ⇒ 与库同一时刻。
@@ -64,6 +87,14 @@ for DB in "$BACKUP_DIR"/math-drill-*.db; do
         *) rm -f "$DB" "$DB-wal" "$DB-shm" ;;
     esac
 done
+for CDB in "$BACKUP_DIR"/coach-*.db; do
+    [ -f "$CDB" ] || continue
+    S=$(basename "$CDB" .db); S=${S#coach-}
+    case " $(echo $KEEP_STAMPS) " in
+        *" $S "*) ;;
+        *) rm -f "$CDB" "$CDB-wal" "$CDB-shm" ;;
+    esac
+done
 for BLOB in "$BACKUP_DIR"/blob-*.json; do
     [ -f "$BLOB" ] || continue
     # STAMP 形态是 `YYYYmmdd-HHMMSS`（**自带一个连字符**）⇒ 不能按 `##*-` 切，
@@ -76,4 +107,4 @@ for BLOB in "$BACKUP_DIR"/blob-*.json; do
     esac
 done
 
-echo "backup_check: ok → $TARGET（含 blob*.json；各保留最近 $KEEP 份）"
+echo "backup_check: ok → $TARGET${COACH_TARGET:+ + $COACH_TARGET}（含 blob*.json；各保留最近 $KEEP 份）"

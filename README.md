@@ -125,7 +125,7 @@ MATH_DRILL_TOKEN_FILE=/path/to/token .venv/bin/python -m bridge.api
 python3 scripts/refcheck.py                      # 文档自洽（C1–C4）
 python3 scripts/refcheck.py --selftest           # 护栏自己的负例自测
 python3 scripts/corpus_audit.py --db "$PWD/data/math-drill.db"   # 语料审计（24 条断言；--db 必给，默认值是作者本机路径）
-.venv/bin/python -m unittest discover -s tests   # 后端 341 项（含统一进程集成 11 项）
+.venv/bin/python -m unittest discover -s tests   # 后端 343 项（含统一进程集成 11 项）
 .venv/bin/python -m pytest tests/coach -q        # 教练 676 项（pytest 风格，**故意不在** tests/ 顶层）
 .venv/bin/python -m coach.evals.runner --mode deterministic   # 离线评测 30/30
 # ⚠️ `--target` 必须给**绝对路径**：对拍引擎以"仓影分身"为 cwd 起进程，相对路径的

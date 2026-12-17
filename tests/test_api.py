@@ -318,6 +318,10 @@ class APITestCase(ServerCase):
         (leak / "sub").mkdir(parents=True, exist_ok=True)
         (leak / "leak.txt").write_text("SHOULD-NOT-BE-SERVED", encoding="utf-8")
         (leak / ".env").write_text("SECRET=1", encoding="utf-8")
+        # `coach-api` 也是个命名空间前缀（单进程挂载之后）—— 2026-12-17 复核 P2
+        coach_dir = self.static_dir / "coach-api"
+        coach_dir.mkdir(parents=True, exist_ok=True)
+        (coach_dir / "leak.txt").write_text("COACH-API-LEAK", encoding="utf-8")
 
         # ⚠️ 双斜杠 `//api/*` 也要在内：`/{full_path:path}` 收到的是带前导 `/` 的
         #    `/api/leak.txt`，而闸门又因为 `//api/x` 不以 `/api/` 开头整段跳过 ——
@@ -325,12 +329,14 @@ class APITestCase(ServerCase):
         for path in ("/api/leak.txt", "/api/sub/leak.txt", "/api/.env", "/api/nope",
                      "/api/state/deeper",
                      "//api/leak.txt", "//api/.env", "//api/sub/leak.txt", "//api",
-                     "//m/leak.txt"):
+                     "//m/leak.txt", "//coach-api/leak.txt", "///coach-api/leak.txt",
+                     "/coach-api/leak.txt"):
             with self.subTest(path=path):
                 status, body, _ = _req(self.url(path), cookie=self.cookie)
                 self.assertEqual(status, 404, f"{path} 必须 404（不是 403、更不是 200）")
                 self.assertEqual(body.get("error"), "not_found", f"{path} 的错误体形状也钉住")
                 self.assertNotIn("SHOULD-NOT-BE-SERVED", json.dumps(body))
+                self.assertNotIn("COACH-API-LEAK", json.dumps(body))
 
         # 顺带确认这道闸**没把静态面本身弄坏**：`/assets/*` 照旧 200
         status, _, _ = _req(self.url("/assets/app-test1234.js"), cookie=self.cookie)
