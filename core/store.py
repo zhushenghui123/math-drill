@@ -11,6 +11,20 @@
      **不接受客户端提交的 `correct`**；`ts` 一律取服务端时间。
   冲突仲裁 = `server_version` 单调递增 + 客户端 `base_version` 匹配；不匹配 → `ConflictError`
      并回传服务端最新 blob（§3.5 / ADR-002）。
+
+**并发模型（v2.75 片 2 重写，取代"单连接 + 全局 RLock"）**：
+  · **一线程一连接**（`threading.local`）：HTTP 是每请求一线程，单连接 + 粗锁会把所有读
+    串行化（大表查询挡住别人），而 SQLite 在 WAL 下本就能多读并发。
+  · **写事务一律 `BEGIN IMMEDIATE`**：`isolation_level=None`（autocommit）下，sqlite3 的
+    隐式 `DEFERRED` 会在"先读后写"时把读事务升级成写事务 ⇒ 撞上别的写者就抛
+    `SQLITE_BUSY_SNAPSHOT` 且 **busy_timeout 不管用**（立刻失败）。显式 `BEGIN IMMEDIATE`
+    一次性把写锁拿到手，等待走 busy_timeout（5s）⇒ 与「忙锁 → 503」的既有契约一致。
+  · **fd 不许泄漏**：注册表是 `weakref.WeakSet[_ConnBox]`（`sqlite3.Connection` 本身
+    不支持 weakref，所以包一层纯 Python 的 `_ConnBox`）。线程退出 ⇒ per-thread dict 被
+    释放 ⇒ `_ConnBox.__del__` 关闭连接并自动从 WeakSet 摘除；`Store.close()` 兜住
+    "线程还活着"的那些。**注册表绝不能是强引用容器**（否则 `__del__` 永不触发）。
+  · **blob 仍是单进程文件**：`blob*.json` 的「读-比-写」由进程级 `_blob_lock` 保护
+    （SQL 的并发靠 SQLite，不靠这把锁）。
 """
 
 from __future__ import annotations
@@ -24,11 +38,12 @@ import sqlite3
 import threading
 import time
 import uuid
+import weakref
 from pathlib import Path
 
 from contracts.answer_types import Verdict
 
-__all__ = ["ConflictError", "Store", "SCHEMA_VERSION"]
+__all__ = ["ConflictError", "SchemaError", "Store", "SCHEMA_VERSION"]
 
 #: 2 = 加 `agent_notes` 表（ADR-017）；3 = 加 `agent_difficulty` 表（ADR-018）；
 #: 4 = 加 `question_provenance` 旁表（ADR-019，语料题出处/题号来源/验证状态）；
@@ -221,6 +236,18 @@ CREATE TABLE IF NOT EXISTS daily_plan (
     PRIMARY KEY (user_id, day)
 );
 """
+#: ⚠️ 这两条**曾经只在 `_MIGRATIONS[5]` 里**（2026-12-17 片 2 实测发现）：新建库直接写
+#: `schema_version=9`、根本不走迁移 ⇒ fresh 库**从来没有**这两个索引，而老库有 ⇒
+#: 「新建库」与「迁移库」两种形状分叉（按人过滤的查询在新库上退化成全表扫）。
+#:
+#: **不能**直接塞进 `_SCHEMA`：真·v1 老库的 `attempts` 还没有 `user_id` 列，而
+#: `executescript(_SCHEMA)` 跑在迁移之前 ⇒ 立刻 `no such column: user_id`（实测，276 条
+#: 单测里 `test_true_v1_db_gets_columns_and_tables` 当场红）。所以放在**迁移之后**单独补
+#: （见 `ensure_schema` 的第 ②.5 步），两边都幂等。
+_ENSURE_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_attempts_user ON attempts(user_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_agent_notes_user ON agent_notes(user_id, kind)",
+)
 
 
 
@@ -260,6 +287,51 @@ class ConflictError(Exception):
         super().__init__(f"base_version 不匹配，服务端最新 server_version={latest['server_version']}")
 
 
+class SchemaError(RuntimeError):
+    """启动期 **fail-closed** 的库结构自检失败（表/列/索引缺失，或版本倒挂）。
+
+    为什么必须是独立异常类型、且**拒绝启动**：`sqlite3` 对缺表/缺列只会在**第一次用到那张表
+    时**才抛 `OperationalError: no such table`，而那时服务已经"起来了"—— 表现是某个端点
+    500、其它端点正常，运维看到 `systemctl active` 会往错方向查。这里把"半活状态"变成
+    "起不来 + 一句说清缺什么"。
+    """
+
+
+#: `user` 的**唯一合法形状**（多用户文件名的第一道闸）。
+#: 依据：`deploy/authelia/add-user.sh` 只放行 `^[A-Za-z0-9_-]{2,32}$`；这里放宽到
+#: 字母/数字/下划线/点/连字符、首字符不能是点、上限 64 —— 足够覆盖 Authelia 用户名与
+#: 既有测试里的 `alice` / `bob` / `u` / `zhu` / `owner`，同时挡死 `..`、`/`、`\`、NUL。
+_USER_RE = re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\Z")
+
+#: 期望的库形状（**表 → 全列**）。自检按这份清单逐项核 `PRAGMA table_info`；
+#: 加列/加表那天必须**同批**改这里（`tests/test_store.py` 有一条断言"这份清单 == 全新库真实形状"，
+#: 所以漏改会当场红，不会漂）。
+_REQUIRED_SCHEMA: dict[str, tuple[str, ...]] = {
+    "meta": ("key", "value"),
+    "questions": ("id", "bundle_version", "kid", "type", "answer_type", "stem", "options",
+                  "answer", "analysis", "difficulty", "gen_params", "source"),
+    "kp": ("id", "title", "chapter", "subject", "exam", "related"),
+    "attempts": ("id", "ts", "qid", "kid", "verdict", "correct", "user_ms", "device", "user_id"),
+    "agent_notes": ("id", "qid", "attempt_id", "kind", "summary", "reason", "author", "src",
+                    "ts", "user_id"),
+    "agent_difficulty": ("id", "qid", "difficulty", "reason", "author", "src", "ts"),
+    "question_provenance": ("qid", "bank", "book_title", "page_idx", "bbox", "blocks",
+                            "number_source", "number_evidence", "verify", "chapter", "section",
+                            "topic", "number_label", "answer_source", "segment_schema",
+                            "whitelist_version", "created_at"),
+    "agent_creds": ("id", "user_id", "cred_hash", "label", "created_at", "revoked_at"),
+    "question_reports": ("id", "qid", "user_id", "kind", "note", "status", "created_at"),
+    "daily_plan": ("user_id", "day", "revision", "rationale", "src", "ts", "items"),
+}
+
+#: 期望的索引（按人过滤 / 按题聚合的读路径依赖它们；缺了不报错但会全表扫）。
+_REQUIRED_INDEXES: tuple[str, ...] = (
+    "idx_attempts_user", "idx_agent_notes_user", "idx_agent_notes_qid",
+    "idx_agent_difficulty_qid", "idx_agent_creds_user", "idx_question_reports_status",
+    "idx_question_provenance_verify",
+)
+
+
 def _updated_at(section) -> float:
     """取分段的 updated_at（缺失/非法一律当 0，即最旧）。"""
     if isinstance(section, dict):
@@ -274,6 +346,37 @@ def _updated_at(section) -> float:
     return 0.0
 
 
+class _ConnBox:
+    """一条线程专属连接的**所有权盒子**（生存期 = 创建它的线程）。
+
+    为什么要有它：`sqlite3.Connection` **不支持 weakref**（实测 `TypeError`），所以没法直接把
+    连接放进 `WeakSet`；而如果注册表用 `list`/`set` **强引用**连接，线程退出后连接仍被注册表
+    攥着 ⇒ `__del__` 永不触发 ⇒ 每个退出线程漏一个 fd（ThreadingHTTPServer 下线程数无上限）。
+
+    ⇒ 包一层纯 Python 对象：`threading.local` 持强引用，注册表持 **weakref**。
+    线程退出时 CPython 释放 per-thread dict（实测 `__del__` 当场触发）⇒ 连接关闭 + 自动摘除。
+    """
+
+    __slots__ = ("conn", "_closed", "__weakref__")   # `__weakref__` 必须显式列出：有 __slots__ 的类默认不可弱引用
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self._closed = False
+
+    def close(self) -> None:
+        """幂等关闭（`__del__` 与 `Store.close()` 会撞车，谁先到都行）。"""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.conn.close()
+        except sqlite3.Error:
+            pass
+
+    def __del__(self) -> None:
+        self.close()
+
+
 class Store:
     """一个数据目录 = 一份状态（部署态 `/var/lib/math-drill`，开发态随便指）。"""
 
@@ -283,79 +386,199 @@ class Store:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / db_name
         self.blob_path = self.data_dir / blob_name
-        # HTTP 是每请求一线程（ThreadingHTTPServer），故连接跨线程共享 + 自己加锁串行化
-        self._lock = threading.RLock()
-        # `timeout` 是**忙等预算**（sqlite3 的 busy_timeout）：显式写出来 ——
-        # 它此前是 stdlib 的隐式默认值（5.0s），全仓 `grep timeout` 找不到，
-        # C2（单源清单）也就看不见它（复核报告 §4 的建议：显式 + 有据可依）。
-        # 5 秒之后抛 `OperationalError: database is locked` ⇒ 由 `_safe_dispatch` 映射成 **503**（可重试）。
-        self.conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.conn.execute("PRAGMA foreign_keys=ON")
+        # 线程局部：每线程一条连接（见模块文档的「并发模型」）
+        self._local = threading.local()
+        # 注册表**必须**是弱引用容器 —— 强引用会让 _ConnBox.__del__ 永不触发（fd 泄漏）
+        self._boxes: "weakref.WeakSet[_ConnBox]" = weakref.WeakSet()
+        self._boxes_lock = threading.Lock()
+        # blob 的读-比-写（文件，不是 SQL）由这把进程级锁保护
+        self._blob_lock = threading.RLock()
+        self._closed = False
         self.ensure_schema()
 
-    # ------------------------------------------------------------ 写事务（ADR-030）
+    # ------------------------------------------------------------ 连接
+    @property
+    def conn(self) -> sqlite3.Connection:
+        """**当前线程**的连接（`tests/` 与 `scripts/` 的兼容访问器；运行时域不许用，见护栏）。"""
+        return self._conn()
 
+    def _conn(self) -> sqlite3.Connection:
+        if self._closed:
+            raise RuntimeError("Store 已关闭")
+        box = getattr(self._local, "box", None)
+        if box is None:
+            box = _ConnBox(self._open_conn())
+            self._local.box = box
+            with self._boxes_lock:
+                self._boxes.add(box)          # 加进去的是弱引用，不延长寿命
+        return box.conn
+
+    def _open_conn(self) -> sqlite3.Connection:
+        """开一条新连接并设齐 PRAGMA。
+
+        ⚠️ **PRAGMA 顺序有讲究**：先 `busy_timeout` 再动 `journal_mode`。反过来则是
+        "还没等到锁就抛 locked" —— 并发起服/首次建库时会直接启动失败。
+        `journal_mode=WAL` 是**库级持久设置**，只在第一条连接上设一次（每次新连接重设要抢 exclusive）。
+        """
+        conn = sqlite3.connect(
+            self.db_path,
+            timeout=5.0,             # 忙等预算：5s 后抛 "database is locked" ⇒ bridge 映射 503（可重试）
+            isolation_level=None,    # autocommit：写事务由 _write_tx() 显式 BEGIN IMMEDIATE
+            check_same_thread=False,  # 只为让 Store.close() 能从别的线程回收（D1 拍板口径）
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        if not getattr(self, "_wal_ready", False):
+            conn.execute("PRAGMA journal_mode=WAL")
+            self._wal_ready = True
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        return conn
+
+    # ------------------------------------------------------------ 写事务（ADR-030）
     @contextlib.contextmanager
     def _write_tx(self):
-        """**写事务**：多语句写要么整体成功、要么整体回滚。
+        """**写事务**：多语句写要么整体成功、要么整体回滚（ADR-030，缺陷-04 的回归）。
 
-        为什么必须有这层：`self.conn` 是全进程唯一连接、`isolation_level=""`（语句前自动 BEGIN）⇒
-        一条语句失败后**事务还开着**，半成品会被**后来某个无关的 commit 一起发布**
-        （实测事故：某用户的凭据被全部吊销、新凭据却没入库 —— 肇事操作早已结束，
-        现场与操作分离，极难排查）。`sqlite3` 不会替你回滚：异常时 `in_transaction` 仍为 True。
+        为什么必须有这层：一条语句失败后事务还开着，半成品会被**后来某个无关的 commit
+        一起发布**（实测事故：某用户的凭据被全部吊销、新凭据却没入库）。
+
+        为什么是 `BEGIN IMMEDIATE`：autocommit 下 sqlite3 的隐式事务是 `DEFERRED` ——
+        "先读后写"会把读事务升级成写事务，撞上别的写者直接抛 `SQLITE_BUSY_SNAPSHOT`，
+        **busy_timeout 对快照冲突不生效**（立刻失败，不是等 5 秒）。显式 IMMEDIATE
+        一次性拿写锁，等待走 busy_timeout ⇒「忙 → 503」的既有契约继续成立。
+
+        重入：同线程嵌套只计数，只有最外层 BEGIN/COMMIT —— 本文件今天没有嵌套调用点，
+        这条规矩是给将来的人看的（嵌套不提供 SAVEPOINT 语义，别指望内层单独回滚）。
         """
+        conn = self._conn()
+        depth = getattr(self._local, "tx_depth", 0)
+        if depth == 0:
+            conn.execute("BEGIN IMMEDIATE")
+        self._local.tx_depth = depth + 1
         try:
-            yield self.conn
+            yield conn
         except BaseException:
-            self.conn.rollback()
+            self._local.tx_depth = depth
+            if depth == 0:
+                conn.execute("ROLLBACK")
             raise
         else:
-            self.conn.commit()
+            self._local.tx_depth = depth
+            if depth == 0:
+                conn.execute("COMMIT")
 
     # ------------------------------------------------------------ 建表
     def ensure_schema(self) -> int:
-        """建表 + `schema_version`（本文件的独占职责；模块不得建表）。
+        """建表 + 迁移 + **fail-closed 结构自检**（本文件的独占职责；模块不得建表）。
 
-        版本号**只前推、不回退**：老库（记录着 1）在本函数跑完后会被写成当前版本，
-        因为至今全部 schema 变更都是"加表"，`CREATE TABLE IF NOT EXISTS` 已经幂等地
-        把结构补齐了。**这不是通用迁移机制**——加列/改类型那天必须补步进迁移，
-        否则版本号会变成一句假话（ADR-017 代价 5）。
+        三段（顺序不能换）：
+          ① `executescript(_SCHEMA)` —— **必须在事务外**：`executescript` 会隐式 COMMIT
+             当前事务（实测：`BEGIN IMMEDIATE` → INSERT → executescript 之后
+             `in_transaction` 变回 False），放在 `_write_tx` 里等于把事务撕开。
+          ② 版本前推 + 步进迁移（`_write_tx` 内，幂等）。
+          ③ 结构自检：缺表/缺列/缺索引/版本倒挂 ⇒ 抛 `SchemaError`（拒绝半活状态）。
+        崩溃在 ①与②之间：结构已齐、版本号还老 ⇒ 下次启动重跑迁移（幂等），不落半活态。
         """
-        with self._lock, self._write_tx():
-            self.conn.executescript(_SCHEMA)
-            cur = self.conn.execute("SELECT value FROM meta WHERE key='schema_version'")
-            row = cur.fetchone()
+        conn = self._conn()
+        pre_tables = {r["name"] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        pre_row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() \
+            if "meta" in pre_tables else None
+        pre_version = int(pre_row["value"]) if pre_row else 0
+        # **丢表检测**：库**已经是最新版本**、却少了必需的表 ⇒ 数据掉了，不许静默重建一张空表。
+        # 为什么只在"已是最新版本"时判定：本仓的迁移模型是「`_SCHEMA` 幂等补齐」，
+        # 老版本库（v1/v8 之类）本来就缺后加的表，靠迁移建出来是**正常路径**；
+        # 而"记着 v9 却少表"没有第二种解释 —— 那是数据没了，静默重建只会把它藏起来。
+        lost = [t for t in _REQUIRED_SCHEMA if pre_version >= SCHEMA_VERSION and t not in pre_tables]
+        if lost:
+            raise SchemaError(
+                f"库记着 schema_version={pre_version}，但这些早该存在的表不见了：{lost}"
+                f"（数据库 {self.db_path}）。看起来是数据丢失 —— 拒绝启动；"
+                f"要重建请先备份并显式删掉库文件。")
+        conn.executescript(_SCHEMA)                       # ① 事务外（会隐式 COMMIT）
+        with self._write_tx():                            # ② 迁移（幂等）
+            row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
             if row is None:
-                self.conn.execute("INSERT INTO meta(key, value) VALUES('schema_version', ?)",
-                                  (str(SCHEMA_VERSION),))
+                conn.execute("INSERT INTO meta(key, value) VALUES('schema_version', ?)",
+                             (str(SCHEMA_VERSION),))
             else:
                 have = int(row["value"])
                 if have < SCHEMA_VERSION:
                     for ver in range(have + 1, SCHEMA_VERSION + 1):
                         for stmt in _MIGRATIONS.get(ver, []):
-                            _apply_migration(self.conn, stmt)
-                    self.conn.execute("UPDATE meta SET value = ? WHERE key='schema_version'",
-                                      (str(SCHEMA_VERSION),))
-            return self.schema_version
+                            _apply_migration(conn, stmt)
+                    conn.execute("UPDATE meta SET value = ? WHERE key='schema_version'",
+                                 (str(SCHEMA_VERSION),))
+            # ②.5 补齐"只在迁移里出现过"的索引（新建库不走迁移，会漏 —— 见 _ENSURE_INDEXES）
+            for stmt in _ENSURE_INDEXES:
+                conn.execute(stmt)
+        self._assert_schema_complete()                    # ③ fail-closed
+        return self.schema_version
+
+    def _assert_schema_complete(self) -> None:
+        """启动期结构自检：表/列/索引齐不齐、版本有没有倒挂。**不齐就拒启**。"""
+        conn = self._conn()
+        row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        have = int(row["value"]) if row else 0
+        if have > SCHEMA_VERSION:
+            raise SchemaError(
+                f"库结构版本倒挂：库里记着 {have}，代码只认到 {SCHEMA_VERSION}"
+                f"（库比代码新 —— 多半是用旧版代码打开了新版库）。拒绝启动。")
+        tables = {r["name"] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        missing = [t for t in _REQUIRED_SCHEMA if t not in tables]
+        if missing:
+            raise SchemaError(
+                f"库缺表 {missing}（数据库 {self.db_path}，schema_version={have}）。"
+                f"拒绝启动：缺表的库会让对应端点 500、其它端点正常，运维会往错方向查。")
+        bad: list[str] = []
+        for table, cols in _REQUIRED_SCHEMA.items():
+            have_cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+            lost = [c for c in cols if c not in have_cols]
+            if lost:
+                bad.append(f"{table} 缺列 {lost}")
+        indexes = {r["name"] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index'")}
+        lost_idx = [i for i in _REQUIRED_INDEXES if i not in indexes]
+        if lost_idx:
+            bad.append(f"缺索引 {lost_idx}")
+        if bad:
+            raise SchemaError(
+                "库结构不完整（数据库 " + str(self.db_path) + f"，schema_version={have}）："
+                + "；".join(bad) + "。拒绝启动。")
 
     @property
     def schema_version(self) -> int:
-        with self._lock:
-            row = self.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-            return int(row["value"]) if row else 0
+        row = self.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        return int(row["value"]) if row else 0
 
     # ------------------------------------------------------------ blob
     def _blob_path_of(self, user: str) -> Path:
-        """每个用户一个 blob 文件；**owner 沿用历史路径 `blob.json`**（老数据零迁移）。"""
-        return self.blob_path if user in ("", "owner", None) else self.data_dir / f"blob-{user}.json"
+        """每个用户一个 blob 文件；**owner 沿用历史路径 `blob.json`**（老数据零迁移）。
+
+        `user` 来自 HTTP 头（`Remote-User`）⇒ 它是**不可信输入落到路径上**的唯一一处。
+        三道闸（全部 fail-closed，非法抛 `ValueError`，由 bridge 映射成 400）：
+          ① 形状白名单（`_USER_RE`）：挡死 `..` / `/` / `\\` / NUL / 前导点 / 空 / 超长；
+          ② 拼出来的路径 `resolve()` 后必须仍在 `data_dir` 之内（挡"data_dir 里预置一条
+             指向站外的软链 `blob-alice.json`"这类攻击 —— 形状合法也救不了它）；
+          ③ 非法输入一律**不静默降级**成 owner（降级 = 用户 A 读到用户 B 的 blob）。
+        """
+        if user in ("", "owner", None):
+            path = self.blob_path
+        else:
+            if not isinstance(user, str) or not _USER_RE.match(user):
+                raise ValueError(f"非法的 user（不允许作为 blob 文件名）：{user!r}")
+            path = self.data_dir / f"blob-{user}.json"
+        if not path.resolve().is_relative_to(self.data_dir.resolve()):
+            raise ValueError(f"非法的 user（解析后越出 data_dir）：{user!r}")
+        return path
 
     def get_blob(self, user: str = "owner") -> dict:
         """返回**该用户**持有的完整 blob（含 server_version）。"""
         path = self._blob_path_of(user)
-        with self._lock:
+        with self._blob_lock:
             if not path.exists():
                 return {"server_version": 0, "data": {}}
             with open(path, encoding="utf-8") as f:
@@ -367,7 +590,7 @@ class Store:
     def _write_blob(self, blob: dict, user: str = "owner") -> None:
         """原子替换 + fsync（断电不产生半个文件）。**按用户落到各自的文件**。"""
         path = self._blob_path_of(user)
-        with self._lock:
+        with self._blob_lock:
             # ⚠️ 临时名**必须唯一**（复核报告 缺陷-14）：两个写者（服务 + 运维脚本 / 两个实例）
             # 用同一个 `blob.json.tmp` 时，先 `os.replace` 的那个会把文件移走，
             # 后一个就抛 `FileNotFoundError` ⇒ 写丢 + 连接被掐断。带 pid + 随机后缀即可。
@@ -393,7 +616,7 @@ class Store:
         """
         if not isinstance(incoming, dict):
             raise ValueError("incoming 必须是 dict")
-        with self._lock:
+        with self._blob_lock:
             current = self.get_blob(user)
             if int(base_version) != int(current["server_version"]):
                 raise ConflictError(current)
@@ -431,7 +654,7 @@ class Store:
         """§3.5：客户端改设置 = **显式 PUT 特殊段**（避免两设备互踩）。"""
         if not isinstance(settings, dict):
             raise ValueError("settings 必须是 dict")
-        with self._lock:                        # ADR-028：读-比-写同锁（同 put_blob）
+        with self._blob_lock:                   # ADR-028：读-比-写同锁（同 put_blob）
             current = self.get_blob(user)       # ← 必须是**该用户**的 blob（否则版本比 owner 的）
             if int(base_version) != int(current["server_version"]):
                 raise ConflictError(current)
@@ -470,7 +693,7 @@ class Store:
         else:
             correct = self._VERDICT_TO_CORRECT[verdict]
 
-        with self._lock, self._write_tx():
+        with self._write_tx():
             cur = self.conn.execute(
                 "INSERT INTO attempts(ts, qid, kid, verdict, correct, user_ms, device, user_id) "
                 "VALUES(?,?,?,?,?,?,?,?)",
@@ -489,8 +712,7 @@ class Store:
         if where:
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY id"
-        with self._lock:
-            return [dict(r) for r in self.conn.execute(sql, tuple(args)).fetchall()]
+        return [dict(r) for r in self.conn.execute(sql, tuple(args)).fetchall()]
 
     def list_attempt_stats(self, *, user: str | None = None) -> list[dict]:
         """按题聚合的只读视图：`[{qid, n, correct, wrong, pending, first_ts, last_ts}, …]`。
@@ -502,17 +724,16 @@ class Store:
         所以"错几次"必须**显式数 `correct = 0`**，不能用 `n - correct` ——
         后者会把 NULL 归进"错"（复核报告 缺陷-10 的缝：同一道题 qbank 列表说"做错"、详情说"待自评"）。
         """
-        with self._lock:
-            rows = self.conn.execute(
-                "SELECT qid, COUNT(*) AS n,"
-                " SUM(CASE WHEN correct = 1 THEN 1 ELSE 0 END) AS correct,"
-                " SUM(CASE WHEN correct = 0 THEN 1 ELSE 0 END) AS wrong,"
-                " SUM(CASE WHEN correct IS NULL THEN 1 ELSE 0 END) AS pending,"
-                " MIN(ts) AS first_ts, MAX(ts) AS last_ts FROM attempts"
-                + (" WHERE user_id = ?" if user else "") + " GROUP BY qid",
-                ((user,) if user else ()),
-            ).fetchall()
-            return [dict(r) for r in rows]
+        rows = self.conn.execute(
+            "SELECT qid, COUNT(*) AS n,"
+            " SUM(CASE WHEN correct = 1 THEN 1 ELSE 0 END) AS correct,"
+            " SUM(CASE WHEN correct = 0 THEN 1 ELSE 0 END) AS wrong,"
+            " SUM(CASE WHEN correct IS NULL THEN 1 ELSE 0 END) AS pending,"
+            " MIN(ts) AS first_ts, MAX(ts) AS last_ts FROM attempts"
+            + (" WHERE user_id = ?" if user else "") + " GROUP BY qid",
+            ((user,) if user else ()),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     # ------------------------------------------------------------ agent 复盘（ADR-017）
     def record_note(self, *, qid: str, kind: str, summary: str, reason: str | None = None,
@@ -527,7 +748,7 @@ class Store:
         """
         if not qid or not summary:
             raise ValueError("agent_notes 至少要 qid 与 summary")
-        with self._lock, self._write_tx():
+        with self._write_tx():
             cur = self.conn.execute(
                 "INSERT INTO agent_notes(qid, attempt_id, kind, summary, reason, author, src, ts, user_id) "
                 "VALUES(?,?,?,?,?,?,?,?,?)",
@@ -556,18 +777,16 @@ class Store:
         if where:
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY id"
-        with self._lock:
-            return [dict(r) for r in self.conn.execute(sql, tuple(args)).fetchall()]
+        return [dict(r) for r in self.conn.execute(sql, tuple(args)).fetchall()]
 
     def note_count(self) -> int:
-        with self._lock:
-            return int(self.conn.execute("SELECT COUNT(*) AS c FROM agent_notes").fetchone()["c"])
+        return int(self.conn.execute("SELECT COUNT(*) AS c FROM agent_notes").fetchone()["c"])
 
     # ------------------------------------------------------------ 每人一把 agent 凭据（多用户隔离）
     def record_report(self, *, qid: str, kind: str, note: str | None = None,
                       user: str = "owner") -> int:
         """把一条"这题有问题"的记录入队（ADR-022）。**旁表**，不动 `questions`（ADR-019 同纪律）。"""
-        with self._lock, self._write_tx():
+        with self._write_tx():
             cur = self.conn.execute(
                 "INSERT INTO question_reports(qid, user_id, kind, note, status, created_at)"
                 " VALUES(?,?,?,?,'open',?)",
@@ -577,13 +796,12 @@ class Store:
 
     def list_reports(self, *, status: str = "open", limit: int = 200) -> list[dict]:
         """修复队列（默认只看未处理的），按入队顺序。"""
-        with self._lock:
-            rows = self.conn.execute(
-                "SELECT id, qid, user_id, kind, note, status, created_at FROM question_reports"
-                " WHERE status = ? ORDER BY id LIMIT ?",
-                (status, max(1, int(limit))),
-            ).fetchall()
-            return [dict(r) for r in rows]
+        rows = self.conn.execute(
+            "SELECT id, qid, user_id, kind, note, status, created_at FROM question_reports"
+            " WHERE status = ? ORDER BY id LIMIT ?",
+            (status, max(1, int(limit))),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def set_agent_cred(self, *, user: str, raw: str, label: str | None = None) -> None:
         """给某用户登记一把 agent 凭据（**只存 sha256**）。
@@ -591,7 +809,7 @@ class Store:
         重登即轮换：同一 user 已有的未吊销凭据会被置 `revoked_at`（append-only 表的常规用法）。
         """
         h = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-        with self._lock, self._write_tx():
+        with self._write_tx():
             self.conn.execute("UPDATE agent_creds SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL",
                               (time.time(), user))
             self.conn.execute(
@@ -607,11 +825,10 @@ class Store:
         if not raw:
             return None
         h = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-        with self._lock:
-            row = self.conn.execute(
-                "SELECT user_id FROM agent_creds WHERE cred_hash=? AND revoked_at IS NULL", (h,)
-            ).fetchone()
-            return row["user_id"] if row else None
+        row = self.conn.execute(
+            "SELECT user_id FROM agent_creds WHERE cred_hash=? AND revoked_at IS NULL", (h,)
+        ).fetchone()
+        return row["user_id"] if row else None
 
     def record_difficulty(self, *, qid: str, difficulty: int, reason: str | None = None,
                           author: str = "agent", src: str = "agent",
@@ -627,7 +844,7 @@ class Store:
             raise ValueError(f"difficulty 必须是 1-4 的整数，收到 {difficulty!r}")
         if not qid:
             raise ValueError("qid 不能为空")
-        with self._lock, self._write_tx():
+        with self._write_tx():
             cur = self.conn.execute(
                 "INSERT INTO agent_difficulty(qid, difficulty, reason, author, src, ts) "
                 "VALUES(?,?,?,?,?,?)",
@@ -642,11 +859,10 @@ class Store:
         一旦回填历史数据（ts 与 id 不同序）就会取到"错的最后一条"）。
         """
         out: dict[str, dict] = {}
-        with self._lock:
-            rows = self.conn.execute(
-                "SELECT id, qid, difficulty, reason, author, src, ts "
-                "FROM agent_difficulty ORDER BY ts, id"     # 后写覆盖前者 ⇒ 最后一条 = 最新
-            ).fetchall()
+        rows = self.conn.execute(
+            "SELECT id, qid, difficulty, reason, author, src, ts "
+            "FROM agent_difficulty ORDER BY ts, id"     # 后写覆盖前者 ⇒ 最后一条 = 最新
+        ).fetchall()
         for r in rows:
             out[r["qid"]] = dict(r)
         return out
@@ -655,7 +871,7 @@ class Store:
     def load_questions(self, rows: list[dict]) -> int:
         """灌库（T6 的 `scripts/db_init.py` 调用）——幂等 upsert。"""
         n = 0
-        with self._lock, self._write_tx():
+        with self._write_tx():
             for r in rows:
                 self.conn.execute(
                     "INSERT INTO questions(id, bundle_version, kid, type, answer_type, stem, options,"
@@ -673,47 +889,89 @@ class Store:
 
     def get_question(self, qid: str) -> tuple[str, str] | None:
         """给判定器用的 lookup：返回 (answer_type, answer)，没有则 None。"""
-        with self._lock:
-            row = self.conn.execute(
-                "SELECT answer_type, answer FROM questions WHERE id = ?", (qid,)
-            ).fetchone()
-            return (row["answer_type"], row["answer"]) if row else None
+        row = self.conn.execute(
+            "SELECT answer_type, answer FROM questions WHERE id = ?", (qid,)
+        ).fetchone()
+        return (row["answer_type"], row["answer"]) if row else None
 
     def question_count(self) -> int:
-        with self._lock:
-            return int(self.conn.execute("SELECT COUNT(*) AS c FROM questions").fetchone()["c"])
+        return int(self.conn.execute("SELECT COUNT(*) AS c FROM questions").fetchone()["c"])
 
     # ------------------------------------------------------------ 语料出处（ADR-019）
+    #: v9 的 5 个**结构列**（旁表，不在 `questions`）。`backfill_structure.py` 写
+    #: chapter/section/topic/number_label，`split_question_types.py` 写 answer_source。
+    _PROVENANCE_V9_COLS = ("chapter", "section", "topic", "number_label", "answer_source")
+
     def record_provenance(self, rows: list[dict]) -> int:
-        """写入语料题出处（旁表，幂等 upsert）。`questions` 表**不加列**（ADR-019 决策 1）。"""
+        """写入语料题出处（旁表，幂等 upsert）。`questions` 表**不加列**（ADR-019 决策 1）。
+
+        v9 的 5 个结构列（`_PROVENANCE_V9_COLS`）**一并写入**，但 UPSERT 用
+        `COALESCE(excluded.X, question_provenance.X)`：
+
+        ⚠️ 为什么必须 COALESCE：既有调用方（`scripts/import_candidates.py`、`tests/test_api.py`、
+        `tests/test_daily_plan.py`）**不传**这 5 列。直接写 `chapter=excluded.chapter` 会让
+        "重新灌一次候选"把 `backfill_structure.py` / `split_question_types.py` 辛苦回填的
+        章/节/题型/题号/答案来源**整列抹成 NULL** —— 一次静默的数据回退。
+        COALESCE 的口径：**传了就覆盖，没传（或传 None）保持原值**。
+        """
         n = 0
-        with self._lock, self._write_tx():
+        cols = self._PROVENANCE_V9_COLS
+        set_extra = ", ".join(f"{c}=COALESCE(excluded.{c}, question_provenance.{c})" for c in cols)
+        with self._write_tx():
             for r in rows:
                 self.conn.execute(
                     "INSERT INTO question_provenance(qid, bank, book_title, page_idx, bbox, blocks,"
-                    " number_source, number_evidence, verify, segment_schema, whitelist_version, created_at)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"
+                    " number_source, number_evidence, verify, segment_schema, whitelist_version,"
+                    " created_at, chapter, section, topic, number_label, answer_source)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
                     " ON CONFLICT(qid) DO UPDATE SET bank=excluded.bank, book_title=excluded.book_title,"
                     " page_idx=excluded.page_idx, bbox=excluded.bbox, blocks=excluded.blocks,"
                     " number_source=excluded.number_source, number_evidence=excluded.number_evidence,"
                     " verify=excluded.verify, segment_schema=excluded.segment_schema,"
-                    " whitelist_version=excluded.whitelist_version",
+                    " whitelist_version=excluded.whitelist_version, " + set_extra,
                     (r["qid"], r["bank"], r.get("book_title"), r.get("page_idx"), r.get("bbox"),
                      r.get("blocks"), r["number_source"], r.get("number_evidence"), r["verify"],
-                     r["segment_schema"], r.get("whitelist_version"), time.time()),
+                     r["segment_schema"], r.get("whitelist_version"), time.time(),
+                     r.get("chapter"), r.get("section"), r.get("topic"), r.get("number_label"),
+                     r.get("answer_source")),
                 )
                 n += 1
             return n
 
     def list_provenance(self, *, qid: str | None = None) -> list[dict]:
         sql = ("SELECT qid, bank, book_title, page_idx, bbox, blocks, number_source,"
-               " number_evidence, verify, segment_schema, whitelist_version FROM question_provenance")
+               " number_evidence, verify, segment_schema, whitelist_version,"
+               " chapter, section, topic, number_label, answer_source FROM question_provenance")
         args: tuple = ()
         if qid:
             sql += " WHERE qid = ?"
             args = (qid,)
-        with self._lock:
-            return [dict(r) for r in self.conn.execute(sql + " ORDER BY qid", args).fetchall()]
+        return [dict(r) for r in self.conn.execute(sql + " ORDER BY qid", args).fetchall()]
+
+    # ------------------------------------------------------------ 判定器的 lookup（bridge 的收口点）
+    def question_for_judge(self, qid: str) -> dict | None:
+        """判定器需要的四列：`{answer_type, answer, type, kid}`；题不存在 → None。
+
+        为什么不复用 `get_question()`：它返回 `(answer_type, answer)` **二元组**，
+        被 `modules/coach`、`modules/feedback` 与 `tests/test_store.py` 断言着；判定链还要
+        `type`（题型影响判定分支）与 `kid`（落 attempt 用）。改老签名会一次拖三处调用方 + 测试。
+        """
+        row = self.conn.execute(
+            "SELECT answer_type, answer, type, kid FROM questions WHERE id = ?", (qid,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def attempt_user_of(self, attempt_id: int) -> str | None:
+        """某条作答的**归属用户**（`user_id` 为空 → `owner`）；没有这条记录 → None。
+
+        调用方（`modules/coach`）靠 None 区分「404 没有这条作答」与「400 不是你的」——
+        所以**必须**把两种情形分开返回，不能统一成 ""。
+        """
+        row = self.conn.execute(
+            "SELECT user_id FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+        if row is None:
+            return None
+        return row["user_id"] or "owner"
 
     def practice_pool(self) -> list[dict]:
         """**练习池**：排除 `verify='unverified'` 的语料题（ADR-019 决策 4 / DATA_PIPELINE §2）。
@@ -722,15 +980,14 @@ class Store:
         为什么不改 `list_questions()`：那个方法还有别的调用方（题库栏目要**看得见**未审核的题），
         两件事必须分开 —— "看得见"与"能拿来练"是两条不同的门。
         """
-        with self._lock:
-            rows = self.conn.execute(
-                "SELECT q.id, q.kid, q.type, q.answer_type, q.stem, q.options, q.answer, q.analysis,"
-                " q.difficulty, q.source FROM questions q"
-                " LEFT JOIN question_provenance p ON p.qid = q.id"
-                " WHERE COALESCE(p.verify, 'auto_verified') != 'unverified'"
-                " ORDER BY q.id"
-            ).fetchall()
-            return [dict(r) for r in rows]
+        rows = self.conn.execute(
+            "SELECT q.id, q.kid, q.type, q.answer_type, q.stem, q.options, q.answer, q.analysis,"
+            " q.difficulty, q.source FROM questions q"
+            " LEFT JOIN question_provenance p ON p.qid = q.id"
+            " WHERE COALESCE(p.verify, 'auto_verified') != 'unverified'"
+            " ORDER BY q.id"
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def verify_map(self) -> dict[str, str]:
         """qid → 验证状态（没有旁表行的生成器题视为 `auto_verified`）。
@@ -738,8 +995,7 @@ class Store:
         为什么要单独一个方法：题库栏目要**在界面上标出"未审核"**（ADR-019 代价 3）——
         这些题看得见、点得开，但**不进每日一练**，用户必须能一眼看出区别。
         """
-        with self._lock:
-            rows = self.conn.execute("SELECT qid, verify FROM question_provenance").fetchall()
+        rows = self.conn.execute("SELECT qid, verify FROM question_provenance").fetchall()
         return {r["qid"]: r["verify"] for r in rows}
 
     # ------------------------------------------------------------ 当天题单（ADR-027）
@@ -753,7 +1009,7 @@ class Store:
         **它认不出题单已经换了**（这正是本表要防的那类两处真值）。
         """
         payload = json.dumps(items or [], ensure_ascii=False)
-        with self._lock, self._write_tx():
+        with self._write_tx():
             prev = self.conn.execute(
                 "SELECT revision FROM daily_plan WHERE user_id=? AND day=?", (user, day)).fetchone()
             revision = int(prev["revision"]) + 1 if prev else 1
@@ -770,10 +1026,9 @@ class Store:
 
         `items` 是 `[{"qid": …, "reason": …}, …]`，**顺序即题单顺序**。
         """
-        with self._lock:
-            row = self.conn.execute(
-                "SELECT revision, rationale, src, ts, items FROM daily_plan"
-                " WHERE user_id=? AND day=?", (user, day)).fetchone()
+        row = self.conn.execute(
+            "SELECT revision, rationale, src, ts, items FROM daily_plan"
+            " WHERE user_id=? AND day=?", (user, day)).fetchone()
         if row is None:
             return None
         return {"revision": int(row["revision"]), "rationale": row["rationale"],
@@ -782,12 +1037,11 @@ class Store:
 
     def list_questions(self) -> list[dict]:
         """按 id 排序返回全部题目（题库视图；给 bridge 的 /api/daily 用）。"""
-        with self._lock:
-            rows = self.conn.execute(
-                "SELECT id, kid, type, answer_type, stem, options, answer, analysis,"
-                " difficulty, source FROM questions ORDER BY id"
-            ).fetchall()
-            return [dict(r) for r in rows]
+        rows = self.conn.execute(
+            "SELECT id, kid, type, answer_type, stem, options, answer, analysis,"
+            " difficulty, source FROM questions ORDER BY id"
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     #: 题库浏览视图的列 —— **结构上不含 answer / analysis**（ADR-017 决策 3）。
     #: 用"列白名单"而不是"调用方记得删"：漏删是静默泄露，漏加是当场报错。
@@ -795,23 +1049,21 @@ class Store:
 
     def list_question_views(self) -> list[dict]:
         """题库浏览用的题目行（不含答案与解析）。"""
-        with self._lock:
-            rows = self.conn.execute(
-                f"SELECT {self._VIEW_COLS} FROM questions ORDER BY id"
-            ).fetchall()
-            return [dict(r) for r in rows]
+        rows = self.conn.execute(
+            f"SELECT {self._VIEW_COLS} FROM questions ORDER BY id"
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def get_question_view(self, qid: str) -> dict | None:
         """单题浏览视图（不含答案与解析）；没有则 None。"""
-        with self._lock:
-            row = self.conn.execute(
-                f"SELECT {self._VIEW_COLS} FROM questions WHERE id = ?", (qid,)
-            ).fetchone()
-            return dict(row) if row else None
+        row = self.conn.execute(
+            f"SELECT {self._VIEW_COLS} FROM questions WHERE id = ?", (qid,)
+        ).fetchone()
+        return dict(row) if row else None
 
     def load_kp(self, rows: list[dict]) -> int:
         n = 0
-        with self._lock, self._write_tx():
+        with self._write_tx():
             for r in rows:
                 self.conn.execute(
                     "INSERT INTO kp(id, title, chapter, subject, exam, related) VALUES(?,?,?,?,?,?) "
@@ -829,19 +1081,43 @@ class Store:
         为什么需要它：`attempts`/`/api/daily` 里只有 `kid`（如 `l1n1`），
         没有这张目录，agent 只能说"你在 l1n1 上错得多"，说不出人话。
         """
-        with self._lock:
-            return [dict(r) for r in self.conn.execute(
-                "SELECT id, title, chapter, subject, exam, related FROM kp ORDER BY id"
-            ).fetchall()]
+        return [dict(r) for r in self.conn.execute(
+            "SELECT id, title, chapter, subject, exam, related FROM kp ORDER BY id"
+        ).fetchall()]
 
     def kp_count(self) -> int:
-        with self._lock:
-            return int(self.conn.execute("SELECT COUNT(*) AS c FROM kp").fetchone()["c"])
+        return int(self.conn.execute("SELECT COUNT(*) AS c FROM kp").fetchone()["c"])
 
     # ------------------------------------------------------------ 收尾
     def close(self) -> None:
-        with self._lock:
-            self.conn.close()
+        """关闭**所有线程建过**的连接（幂等）。
+
+        ⚠️ 关闭会跨线程发生（关停在主线程、连接是 request 线程建的）⇒ 连接必须是
+        `check_same_thread=False`（D1）。线程归属仍由 `_ConnBox` 的生存期保证：
+        存活的线程各自的连接在 `self._boxes`（弱引用）里，这里逐个关掉；
+        已退出的线程早就在 `__del__` 里关过并从注册表摘除了。
+        关掉之后再摸 `conn` 抛 `RuntimeError`（fail-closed，不许"关了又活过来"）。
+        """
+        if self._closed:
+            return
+        self._closed = True
+        with self._boxes_lock:
+            boxes = list(self._boxes)
+            self._boxes.clear()
+        for box in boxes:
+            box.close()
+        # 本线程的 thread-local 引用也清掉（否则 close 后本地还攥着一个已关连接）
+        if getattr(self._local, "box", None) is not None:
+            self._local.box = None
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def open_connections(self) -> int:
+        """当前**存活**的连接数（给 fd 泄漏回归用；弱引用集合，线程一退出就掉）。"""
+        with self._boxes_lock:
+            return len(list(self._boxes))
 
     def __enter__(self) -> "Store":
         return self
