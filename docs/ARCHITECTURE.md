@@ -557,6 +557,7 @@ math-drill/
 - **HTTP 面唯一持有者 = `bridge/api.py`**，且**它就是进程入口**（`python3 -m bridge.api`）。对齐决策人 whale-moe 的 `bridge/control_api.py` 章（一台轻服务器 = 静态资源 + JSON API）。**原 v2.2 的 `core/server.py` 已从树中删除**——它会造成 `core→bridge` 违规边（ADR-010）。`core/registry.py` 仍是被 bridge 调用的装载器。
 - **MANIFEST 不再声明 routes**（撤回 v2.1 §10.C#2 的「注册路由」表述），模块只声明回调 `rpc[]`（函数名清单）；bridge 统一以 **`/m/<module>/<rpc>`** 挂载；**bridge 自有端点恰好五个**：`/api/state`、`/api/judge`、`/api/daily`、**`/api/kp`**、**`/api/attempts`**（⚠️ 原「固定四个」为笔误；§1 图中的 `/api/questions` 是**离线打包路径**，非运行时端点——已修正）。
 - **引导端点 `/setup` 是唯一不过凭据门的入口**（v2.7 补，回应复核 B2；**v2.15 措辞对齐**：门里现在有两种凭据）：它就是「换取凭证」的入口，若也过门则永远拿不到 cookie（部署死锁）。它只受 §13.3 的独立限速，不参与统一过滤器；上一句的「恰好五个」专指 `/api/*` 自有端点，**不含 `/setup`**。
+- **片 4（2026-12-17）分层的落位**：`bridge/api.py` 仍是**唯一的 HTTP 持有者与进程入口**，但内部拆成七件（见 §11.9 的 bridge 段）。三条实现层面的契约跟着分层搬家：① **429 → 401 → 400** 的次序由 `middleware.py` 的 `DrillGateMiddleware`（限速 → 鉴权 → 请求体上限）保证，旧实现是 `_dispatch` 里的三段 `if`；② **方法不对 → 404 `not_found`（不是 405）** 由 `api.py` 的 `StarletteHTTPException` 处理器折出来（Starlette 默认是 405 + `Allow`）；③ **这一面永远不出 422** —— 请求体不用 pydantic 模型（FastAPI 的校验在读体之后且返 422），由闸门缓冲成字节、路由自己 `json.loads`。中间件一律**纯 ASGI**（`@app.middleware("http")` / `BaseHTTPMiddleware` 会整块吞掉响应体 ⇒ 片 5 之后同一进程里的教练 SSE 流会被缓冲到结束才吐）。
 - **安全后果（质检官警告的正解）**：全部 `/m/*` 与 `/api/*` 经 **bridge 单点凭据门 + rate-limit**（凭据 = 浏览器会话 cookie **或** 服务间 Bearer，二者互不可替代；**加鉴权路径不加端点**，见 ADR-015 决策 3）——test_api.py 现在可以写了（单一过滤器；**唯一例外见上一条**）。
 
 ### 11.6 文档卫生定案（S3 中三条 + 一行级全收）
@@ -605,10 +606,22 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │       ├── __init__.py            # ★ 导出面：`from core.exact import det, rank, rref, ...`（P1 钦定的调用形式；v2.8 实测：无此文件该 import 报 ImportError）
 │       ├── exact.py
 │       └── README.md
-├── bridge/
-│   └── api.py                     # ★ 进程入口（python3 -m bridge.api）：HTTP 唯一持有者
+├── bridge/                        # ★ 装配层（片 4 分七件；HTTP 面仍**只有它**持有）
+│   ├── api.py                     # ★ 进程入口（python3 -m bridge.api）+ FastAPI 装配：HTTP 唯一持有者
 │                                  #   （凭据门 + rate-limit + 挂载 /m/* 与**五个** /api/*；v2.15 措辞对齐、v2.20 更正"三个"这个陈旧计数）
 │                                  #   ⚠️ 模块路由入参 = JSON body ⊕ 查询串（ADR-017 决策 6）
+│                                  #   片 4 起只做装配：create_app / build / main + 异常处理器 + 中间件接线
+│   ├── config.py                  # config/server.toml → Config（pydantic-settings，**只挂 TOML 源**；无 env/CLI 覆盖）
+│   ├── auth.py                    # 身份判定单点：两条派生凭据（域分离）+ AuthContext + resolve_principal
+│                                  #   ★ merge_cookie_headers()：合并**全部** Cookie 头（HTTP/2 拆行；契约 G9.1）
+│   ├── middleware.py              # **纯 ASGI** 中间件（禁 BaseHTTPMiddleware：会吞教练的 SSE 流）：
+│                                  #   RequestContextMiddleware（X-Request-ID 全响应 · 访问日志只记无 query 的路径 · HEAD 掐 body · 兜底 500）
+│                                  #   DrillGateMiddleware（限速 → 鉴权 → 请求体上限：**这个次序就是契约**）
+│                                  #   RateLimiter（limits 的 MemoryStorage + FixedWindowRateLimiter）+ json_response()
+│   ├── static.py                  # StaticSite：路径合法性（dotfile / tests/** / 兄弟目录软链 403）+ MIME 表 + HTML no-cache
+│   ├── service.py                 # 业务数据面（Bridge / UserScopedStore）：判定 · 做题聚合 · 题单（片 5 的进程内适配器打这里）
+│   ├── drill_routes.py            # 研数路由（FastAPI APIRouter）：/setup · 五个 /api/* · /m/{rest} · 静态兜底（端点全同步 def）
+│   └── _legacy_http.py            # ⚠️ 临时：片 4 双服对拍的旧实现留档，**片 5 删**
 ├── modules/                       # 一切功能：每处 = manifest.json + module.py + [page.html] + README.md + tests/
 │   ├── practice/                  # [P1] 答题会话
 │   ├── daily/                     # [P1] 每日任务单
