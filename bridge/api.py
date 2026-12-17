@@ -300,9 +300,7 @@ class Bridge:
             return HTTPStatus.BAD_REQUEST, {"error": ErrorCode.MALFORMED_REQUEST.value,
                                             "message": "需要 qid 与 raw_answer（字符串）"}
 
-        row = self.store.conn.execute(
-            "SELECT answer_type, answer, type, kid FROM questions WHERE id=?", (qid,)
-        ).fetchone()
+        row = self.store.question_for_judge(qid)
         if row is None:
             return HTTPStatus.NOT_FOUND, {"error": ErrorCode.UNKNOWN_QID.value,
                                           "message": f"题库没有 {qid}"}
@@ -426,8 +424,10 @@ class Bridge:
             return []
         stats = {r["qid"]: r for r in self.store.list_attempt_stats(user=user)}
         # ADR-026：`kp` 多取一个 `title` —— 题单里每道题要能把 kid 翻成**人话**（agent 认得出"哪几道是概率"）。
+        # 走 `Store.list_kp()`（公开访问器）：**运行域不许碰 `store.conn`**（片 2 的机械护栏，
+        # tests/test_dep_rules.py 的 `.conn` 静态扫描）。表小，一次给全。
         kp = {r["id"]: {"chapter": r["chapter"], "subject": r["subject"], "title": r["title"]}
-              for r in self.store.conn.execute("SELECT id, chapter, subject, title FROM kp")}
+              for r in self.store.list_kp()}
         # ADR-026 修正：难度取**生效值**（agent 判定优先）—— 与题库页/控制台同一个口径。
         # 实测：`questions.difficulty` 原生列 6071/6120 为空、但 `agent_difficulty` 覆盖 6022 道；
         # 只看原生列 ⇒ 题单里 8/8 显示"难度没标"，而同一批题在题库页明明有难度（两处真值）。

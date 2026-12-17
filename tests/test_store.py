@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import sqlite3
@@ -22,7 +23,8 @@ from tempfile import TemporaryDirectory
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from core.store import SCHEMA_VERSION, ConflictError, Store  # noqa: E402
+from core.store import (SCHEMA_VERSION, ConflictError, SchemaError, Store,  # noqa: E402
+                        _REQUIRED_INDEXES, _REQUIRED_SCHEMA)
 
 
 class TestSchema(unittest.TestCase):
@@ -475,6 +477,420 @@ class TestQuestions(unittest.TestCase):
             row = s.conn.execute("SELECT gen_params FROM questions WHERE id='x'").fetchone()
             self.assertEqual(json.loads(row["gen_params"]), {"seed": 7})
             s.close()
+
+
+# ================================================================ 片 2：并发 / 路径 / 事务 / 自检
+#
+# 这一组守的是 **v2.75 片 2** 的五条加固：线程局部连接 · 显式 BEGIN IMMEDIATE ·
+# blob 路径 fail-closed · v9 五列往返 · 启动期结构自检。每条都配了"坏掉就会红"的负例，
+# 负例的注释里写明**为什么要这么测**（否则将来有人"简化"掉它，红不了）。
+
+
+def _dump_shape(data_dir) -> tuple:
+    """库的**形状**（表 → 列、索引名），用来比对"新建库"与"迁移库"是否收敛。"""
+    conn = sqlite3.connect(Path(data_dir) / "math-drill.db")
+    try:
+        tables = sorted(r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"))
+        cols = {t: tuple(r[1] for r in conn.execute(f"PRAGMA table_info({t})")) for t in tables}
+        idx = sorted(r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'"))
+        return tables, cols, idx
+    finally:
+        conn.close()
+
+
+class TestConnections(unittest.TestCase):
+    """线程局部连接（片 2 加固 ①）：同线程复用、跨线程隔离、**退出即回收**。"""
+
+    def test_same_thread_reuses_one_connection(self) -> None:
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            self.assertIs(s.conn, s.conn, "同一线程必须拿到同一条连接")
+            seen: list[int] = []
+            t = threading.Thread(target=lambda: seen.append(id(s.conn)))
+            t.start()
+            t.join()
+            self.assertNotIn(id(s.conn), seen, "另一个线程必须拿到**自己的**连接")
+
+    def test_connection_is_reclaimed_when_thread_exits(self) -> None:
+        """fd 不泄漏：30 个线程各摸一次连接后退出 ⇒ 注册表回到只含主线程的那一条。
+
+        判据为什么是"注册表大小"而不是 fd 数：注册表是 `weakref.WeakSet`，
+        线程退出 ⇒ per-thread dict 释放 ⇒ `_ConnBox.__del__` 关闭连接并自动摘除。
+        如果哪天有人把它换成 `list`/`set`（**强引用**），`__del__` 永不触发、这条立刻红。
+        """
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            base = s.open_connections()
+            for _ in range(30):
+                t = threading.Thread(target=lambda: s.conn.execute("SELECT 1").fetchone())
+                t.start()
+                t.join()
+            gc.collect()
+            self.assertLessEqual(s.open_connections(), base,
+                                 "线程退出后连接必须被回收（否则每请求漏一个 fd）")
+
+    def test_close_is_idempotent_and_fail_closed(self) -> None:
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            s.close()
+            s.close()                                   # 幂等：关两次不许炸
+            self.assertTrue(s.closed)
+            with self.assertRaises(RuntimeError):
+                s.conn                                  # 关了就别想再"活过来"
+            with self.assertRaises(RuntimeError):
+                s.schema_version                        # 任何 DB 访问一律 fail-closed
+            # blob 是**文件**面（不走连接），关库不影响它 —— 这是有意的：
+            # 关停顺序里 store.close() 之后读 blob 不会炸，但要写就得重开（生产中不会这么用）。
+            self.assertEqual(s.get_blob(), {"server_version": 0, "data": {}})
+
+    def test_close_reclaims_connections_from_other_threads(self) -> None:
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            gate = threading.Event()
+
+            def hold() -> None:
+                s.conn.execute("SELECT 1").fetchone()
+                gate.wait(5)
+
+            t = threading.Thread(target=hold)
+            t.start()
+            gate.set()
+            time.sleep(0.05)                            # 让子线程先把连接建出来
+            self.assertGreaterEqual(s.open_connections(), 1)
+            s.close()                                    # 主线程关掉子线程的连接（D1 的 check_same_thread=False）
+            t.join(5)
+            self.assertTrue(s.closed)
+
+
+class TestConcurrency(unittest.TestCase):
+    """显式 BEGIN IMMEDIATE（片 2 加固 ①）：并发写不互相打爆，也不丢更新。"""
+
+    def test_concurrent_attempt_writes_do_not_lock_out(self) -> None:
+        """8 线程 × 20 次写：全部成功、行数对得上。
+
+        旧形状（单连接 + RLock）在这里**也能过**，但它把所有读也串起来了；
+        新形状的判据是"能过且不靠一把全局锁"（由 TestConnections 的连接隔离证明）。
+        真正会红的是：`BEGIN IMMEDIATE` 写错成 `DEFERRED` ⇒ 并发下抛
+        `database is locked`（busy_timeout 对快照冲突无效）⇒ 这里立刻炸。
+        """
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            errors: list[str] = []
+
+            def writer(n: int) -> None:
+                for i in range(20):
+                    try:
+                        s.record_attempt(qid=f"q{n}-{i}", kid="c1",
+                                         result={"verdict": "server_true", "correct": True})
+                    except Exception as exc:               # noqa: BLE001
+                        errors.append(f"{type(exc).__name__}: {exc}")
+
+            threads = [threading.Thread(target=writer, args=(n,)) for n in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(errors, [], f"并发写不许失败：{errors[:3]}")
+            self.assertEqual(len(s.list_attempts()), 160)
+
+    def test_concurrent_put_blob_single_winner(self) -> None:
+        """6 个并发 PUT（同一 base_version）⇒ 恰好 1 个成功、5 个 409。"""
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            barrier = threading.Barrier(6)
+            out: list[str] = []
+
+            def writer(tag: str) -> None:
+                barrier.wait()
+                try:
+                    s.put_blob(0, {"cards": {tag: {"updated_at": 1}}})
+                    out.append("ok")
+                except ConflictError:
+                    out.append("conflict")
+
+            threads = [threading.Thread(target=writer, args=(f"d{i}",)) for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(sorted(out), ["conflict"] * 5 + ["ok"])
+            self.assertEqual(s.get_blob()["server_version"], 1, "只推进一版")
+
+    def test_concurrent_put_settings_single_winner(self) -> None:
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            barrier = threading.Barrier(4)
+            out: list[str] = []
+
+            def writer(tag: str) -> None:
+                barrier.wait()
+                try:
+                    s.put_settings(0, {"theme": tag})
+                    out.append("ok")
+                except ConflictError:
+                    out.append("conflict")
+
+            threads = [threading.Thread(target=writer, args=(f"t{i}",)) for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(sorted(out), ["conflict"] * 3 + ["ok"])
+
+
+class TestWriteTxReentrant(unittest.TestCase):
+    """片 2 加固 ①：重入只计数、异常必回滚。"""
+
+    def test_nested_write_tx_counts_once(self) -> None:
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            with s._write_tx():
+                with s._write_tx():                 # 内层不 BEGIN/COMMIT
+                    s.conn.execute("INSERT INTO kp(id, title) VALUES('n1','内层')")
+                self.assertTrue(s.conn.in_transaction, "内层退出后最外层事务必须还开着")
+            self.assertEqual(s.kp_count(), 1, "最外层提交后落库")
+            self.assertFalse(s.conn.in_transaction)
+
+    def test_failure_rolls_back_and_leaves_no_open_transaction(self) -> None:
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            with self.assertRaises(sqlite3.IntegrityError):
+                with s._write_tx():
+                    s.conn.execute("INSERT INTO kp(id, title) VALUES('dup','一')")
+                    s.conn.execute("INSERT INTO kp(id, title) VALUES('dup','二')")  # 主键冲突
+            self.assertFalse(s.conn.in_transaction, "失败后不许留下开着的事务")
+            self.assertEqual(s.kp_count(), 0, "整体回滚")
+
+
+class TestBlobPathSafety(unittest.TestCase):
+    """片 2 加固 ③：`user` 是不可信输入落在**文件路径**上的唯一入口。"""
+
+    ILLEGAL = ("../x", "a/b", "a\\b", ".hidden", "x" * 100, "a b", "a\x00b", "..")
+
+    def test_illegal_users_rejected(self) -> None:
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            for bad in self.ILLEGAL:
+                with self.assertRaises(ValueError, msg=f"{bad!r} 必须被拒绝"):
+                    s._blob_path_of(bad)
+                with self.assertRaises(ValueError, msg=f"{bad!r} 必须被拒绝（get_blob）"):
+                    s.get_blob(user=bad)
+
+    def test_legal_users_map_to_expected_files(self) -> None:
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            self.assertEqual(s._blob_path_of("owner"), s.blob_path)
+            self.assertEqual(s._blob_path_of(""), s.blob_path, '空串沿用历史路径（不破坏旧调用）')
+            for name in ("alice", "bob", "zhu", "u", "a_b", "a-b", "a.b"):
+                self.assertEqual(s._blob_path_of(name).name, f"blob-{name}.json")
+
+    def test_symlink_escape_rejected(self) -> None:
+        """形状合法也救不了：data_dir 里预置一条指向站外的软链 ⇒ 必须拒绝。
+
+        这是 `_blob_path_of` 的第二道闸（resolve 后必须仍在 data_dir 内）。
+        只查正则的话，这条会**通过**并把用户 alice 的 blob 写到站外文件上。
+        """
+        with TemporaryDirectory() as d, TemporaryDirectory() as outside:
+            target = Path(outside) / "victim.json"
+            target.write_text("{}", encoding="utf-8")
+            (Path(d) / "blob-alice.json").symlink_to(target)
+            s = Store(d)
+            self.addCleanup(s.close)
+            with self.assertRaises(ValueError):
+                s._blob_path_of("alice")
+
+
+class TestProvenanceV9(unittest.TestCase):
+    """片 2 加固 ④：v9 的 5 个结构列要能写进去、读回来，且**不许被重灌抹掉**。"""
+
+    BASE = {"bank": "t", "book_title": "某书", "page_idx": 1, "bbox": None, "blocks": None,
+            "number_source": "ocr", "number_evidence": None, "verify": "agent_rated",
+            "segment_schema": 1, "whitelist_version": "v1"}
+
+    def test_five_columns_roundtrip(self) -> None:
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            row = dict(self.BASE, qid="q1", chapter="第八章 行列式", section="§1",
+                       topic="题型1", number_label="【1.1】", answer_source="book_analysis")
+            self.assertEqual(s.record_provenance([row]), 1)
+            got = s.list_provenance(qid="q1")[0]
+            self.assertEqual((got["chapter"], got["section"], got["topic"],
+                              got["number_label"], got["answer_source"]),
+                             ("第八章 行列式", "§1", "题型1", "【1.1】", "book_analysis"))
+
+    def test_v9_columns_survive_a_reimport_without_them(self) -> None:
+        """`import_candidates.py` 重灌时**不传**这 5 列 ⇒ 回填成果必须原样留着。
+
+        没有 `COALESCE(excluded.X, question_provenance.X)` 时，这条会红：
+        整列被写成 NULL，而 UI 上"章/题型/题号"会无声消失（数据回退，最坏的一类）。
+        """
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            s.record_provenance([dict(self.BASE, qid="q1", chapter="第八章 行列式",
+                                      section="§1", topic="题型1", number_label="【1.1】",
+                                      answer_source="book_analysis")])
+            s.record_provenance([dict(self.BASE, qid="q1")])          # 重灌：不带 5 列
+            got = s.list_provenance(qid="q1")[0]
+            self.assertEqual(got["chapter"], "第八章 行列式", "重灌不许抹掉回填的章")
+            self.assertEqual(got["answer_source"], "book_analysis")
+
+    def test_explicit_value_still_overwrites(self) -> None:
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            s.record_provenance([dict(self.BASE, qid="q1", chapter="旧")])
+            s.record_provenance([dict(self.BASE, qid="q1", chapter="新")])
+            self.assertEqual(s.list_provenance(qid="q1")[0]["chapter"], "新")
+
+
+class TestSchemaFailClosed(unittest.TestCase):
+    """片 2 加固 ⑤：半活状态不许静默起来。"""
+
+    def test_lost_table_refuses_start(self) -> None:
+        """库记着 v9，但 v9 早该存在的表没了 ⇒ 拒绝启动。
+
+        为什么不是"自动重建一张空表"：那会把**数据丢失**伪装成"服务正常"，
+        控制台上表现为题库/题单空掉，而日志一句抱怨都没有。
+        """
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            s.close()
+            conn = sqlite3.connect(Path(d) / "math-drill.db")
+            conn.execute("DROP TABLE daily_plan")
+            conn.commit()
+            conn.close()
+            with self.assertRaises(SchemaError) as cm:
+                Store(d)
+            self.assertIn("daily_plan", str(cm.exception))
+
+    def test_missing_column_refuses_start(self) -> None:
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            s.close()
+            conn = sqlite3.connect(Path(d) / "math-drill.db")
+            conn.execute("ALTER TABLE questions DROP COLUMN analysis")
+            conn.commit()
+            conn.close()
+            with self.assertRaises(SchemaError) as cm:
+                Store(d)
+            self.assertIn("questions", str(cm.exception))
+            self.assertIn("analysis", str(cm.exception))
+
+    def test_version_ahead_refuses_start(self) -> None:
+        """版本倒挂（库比代码新）：用旧代码打开新库 ⇒ 拒启，别按旧假设去写。"""
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            s.close()
+            conn = sqlite3.connect(Path(d) / "math-drill.db")
+            conn.execute("UPDATE meta SET value='99' WHERE key='schema_version'")
+            conn.commit()
+            conn.close()
+            with self.assertRaises(SchemaError) as cm:
+                Store(d)
+            self.assertIn("倒挂", str(cm.exception))
+
+    def test_missing_index_is_detected_and_self_healed(self) -> None:
+        """索引缺失：**自检能判**，而启动路径会先幂等补回来（自愈优于拒启）。
+
+        所以负例直接打在 `_assert_schema_complete()` 上 —— 这正是"启动时补、补完再验"
+        的分工：补得回来就补，补不回来（例如列缺失）才拒绝。
+        """
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            s.conn.execute("DROP INDEX idx_agent_notes_qid")
+            with self.assertRaises(SchemaError) as cm:
+                s._assert_schema_complete()
+            self.assertIn("idx_agent_notes_qid", str(cm.exception))
+            s.close()
+            s2 = Store(d)                       # 重开：_SCHEMA 的幂等 DDL 把它补回来
+            self.addCleanup(s2.close)
+            names = {r["name"] for r in s2.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'")}
+            self.assertIn("idx_agent_notes_qid", names)
+
+    def test_expected_shape_matches_a_fresh_db(self) -> None:
+        """自检清单不许漂：`_REQUIRED_SCHEMA` / `_REQUIRED_INDEXES` == 全新库真实形状。
+
+        没有这条，将来有人加列只改 `_SCHEMA` ⇒ 清单变旧 ⇒ 自检形同虚设（还是绿的）。
+        """
+        with TemporaryDirectory() as d:
+            Store(d).close()
+            _tables, cols, indexes = _dump_shape(d)
+            self.assertEqual({t: tuple(c) for t, c in cols.items()},
+                             {t: tuple(c) for t, c in _REQUIRED_SCHEMA.items()})
+            self.assertEqual(indexes, sorted(_REQUIRED_INDEXES))
+
+    def test_migrated_shape_equals_fresh_shape(self) -> None:
+        """**T8b**：真·v1 老库跑完 `ensure_schema()` 之后，形状必须与新建库**逐项相同**。
+
+        两个真值源（`_SCHEMA` 给新库、`_MIGRATIONS` 给老库）分叉过一次（两个索引只在迁移里，
+        新建库从来没有）—— 这条就是那次的回归护栏。
+        """
+        with TemporaryDirectory() as fresh, TemporaryDirectory() as legacy:
+            Store(fresh).close()
+            conn = sqlite3.connect(Path(legacy) / "math-drill.db")
+            conn.executescript(LEGACY_V1_DDL)
+            conn.execute("INSERT INTO meta(key, value) VALUES('schema_version','1')")
+            conn.commit()
+            conn.close()
+            Store(legacy).close()
+            self.assertEqual(_dump_shape(legacy), _dump_shape(fresh),
+                             "迁移库与新建库的形状必须收敛（表/列/索引逐项相同）")
+
+
+class TestJudgeLookups(unittest.TestCase):
+    """片 2 加固 ②：运行域三处 `.conn` 收口后的两个新访问器。"""
+
+    def test_question_for_judge(self) -> None:
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            s.load_questions([{"id": "q1", "kid": "c1n1", "type": "blank",
+                               "answer_type": "rational", "answer": "-3"}])
+            row = s.question_for_judge("q1")
+            self.assertEqual((row["answer_type"], row["answer"], row["type"], row["kid"]),
+                             ("rational", "-3", "blank", "c1n1"))
+            self.assertIsNone(s.question_for_judge("nope"))
+            self.assertEqual(s.get_question("q1"), ("rational", "-3"),
+                             "老访问器的签名/形状不许被这条改动波及")
+
+    def test_attempt_user_of(self) -> None:
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            rid = s.record_attempt(qid="q1", kid=None,
+                                   result={"verdict": "server_true", "correct": True},
+                                   user="alice")
+            self.assertEqual(s.attempt_user_of(rid), "alice")
+            self.assertIsNone(s.attempt_user_of(99999), "没有这条作答 ⇒ None（调用方转 404）")
+
+    def test_attempt_user_of_defaults_to_owner(self) -> None:
+        """`user=""` ⇒ 落 `'owner'`（历史行为），读回也是 `'owner'`。
+
+        ⚠️ `attempts.user_id` 是 `NOT NULL`，所以访问器里那句 `or "owner"` 是**防御性**的
+        （只有 v5 之前的库才可能出现 NULL），不是主路径 —— 这里不去伪造 NULL 行
+        （伪造需要绕开约束，改的是一个测不到的形态，没意义）。
+        """
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            rid = s.record_attempt(qid="q1", kid=None,
+                                   result={"verdict": "server_true", "correct": True}, user="")
+            self.assertEqual(s.attempt_user_of(rid), "owner")
 
 
 if __name__ == "__main__":

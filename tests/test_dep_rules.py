@@ -6,6 +6,8 @@
      H2「禁 YAML」的机械化执行点（sys.stdlib_module_names 判定，不靠人眼白名单）。
   2. 单点检查：`importlib` 只允许出现在矩阵声明的 dynamic_loader（core/registry.py）。
   3. 清单对齐：modules/ 与 generators/ 下每个目录必须有 manifest.json，且 name == 目录名。
+  4. **连接归属**（v2.75 片 2）：运行域（`bridge/` `modules/` `generators/`）不许出现
+     `.conn` 属性访问 —— 连接归 `core/store.py` 独占，运行域只能走 `Store` 的公开访问器。
 
 跑法：python3.12 -m unittest tests.test_dep_rules -v   （或 python3.12 tests/test_dep_rules.py）
 """
@@ -21,6 +23,14 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 DOMAINS = ("core", "modules", "generators", "bridge", "contracts")
+
+#: 运行域：**不许碰 `store.conn`**（片 2 的三处收口就是把它清零的那次）。
+#: 为什么要有这条机械护栏：`store.conn.execute(...)` 在单连接时代"能用"，看起来无害，
+#: 于是会不断有人抄它；而它绕过了 Store 的访问器契约（列白名单 / 按人过滤 / 事务边界）。
+#: 人工评审逮不住这种复制粘贴，AST 逮得住。
+RUNTIME_DOMAINS = ("bridge", "modules", "generators")
+#: 允许列表：真需要裸连接时在这里登记**文件+理由**（目前为空 —— 保持为空才是对的）
+CONN_ALLOW: dict[str, str] = {}
 
 
 def _load_matrix() -> dict:
@@ -59,6 +69,54 @@ def _imports(path: Path) -> list[tuple[int, str, int]]:
             elif node.module:
                 found.append((node.lineno, node.module.split(".")[0], 0))
     return found
+
+
+def _conn_attribute_hits(paths) -> list[str]:
+    """返回 `[(相对路径:行号, 形如 x.conn)]` —— AST 层看 `Attribute(attr="conn")`。"""
+    hits: list[str] = []
+    for py in paths:
+        tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "conn":
+                try:
+                    where = py.relative_to(REPO).as_posix()
+                except ValueError:          # 负例用的是临时目录里的文件
+                    where = str(py)
+                hits.append(f"{where}:{node.lineno}")
+    return hits
+
+
+def _runtime_py_files() -> list[Path]:
+    out: list[Path] = []
+    for d in RUNTIME_DOMAINS:
+        out += sorted(p for p in (REPO / d).rglob("*.py") if "tests" not in p.parts)
+    return out
+
+
+class TestRuntimeConnBan(unittest.TestCase):
+    """④ 连接归属：运行域不许 `.conn` 裸访问（片 2 加固 ②的机械化执行点）。"""
+
+    def test_no_runtime_conn_access(self) -> None:
+        hits = [h for h in _conn_attribute_hits(_runtime_py_files())
+                if h.rsplit(":", 1)[0] not in CONN_ALLOW]
+        self.assertEqual(hits, [],
+                         "运行域禁止 `store.conn` 裸访问（走 Store 的公开访问器）：\n  "
+                         + "\n  ".join(hits))
+
+    def test_guard_catches_injected_source(self) -> None:
+        """**负例**：护栏自己必须有效 —— 内存里塞一段带 `store.conn` 的源码，必被命中。
+
+        这条不是仪式：本项目已经出现过"校验器与被校验对象用了同一个错假设，于是一起绿"
+        （DSH 插件桩自检那条）。护栏也要有自己的负例。
+        """
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "sneaky.py"
+            p.write_text("def f(store):\n    return store.conn.execute('SELECT 1')\n",
+                         encoding="utf-8")
+            hits = _conn_attribute_hits([p])
+        self.assertEqual(len(hits), 1, f"注入的 `store.conn` 必须被逮住，实际 {hits}")
+        self.assertTrue(hits[0].endswith(":2"), f"行号要对得上，实际 {hits[0]}")
 
 
 class TestDepRules(unittest.TestCase):

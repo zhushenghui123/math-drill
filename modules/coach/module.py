@@ -72,10 +72,12 @@ def _note(store, payload: dict) -> dict:
     if attempt_id is not None:
         if not isinstance(attempt_id, int):
             raise ValueError("attempt_id 必须是整数")
-        row = store.conn.execute("SELECT user_id FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
-        if row is None:
+        # 归属校验走 `Store.attempt_user_of()`（公开访问器）—— 运行域不许碰 `store.conn`。
+        # 两种失败必须分开：没有这条作答 → KeyError（404）；不是你的 → ValueError（400）。
+        owner = store.attempt_user_of(attempt_id)
+        if owner is None:
             raise KeyError(f"没有 id={attempt_id} 的作答记录")
-        if (row["user_id"] or "owner") != user:
+        if owner != user:
             raise ValueError("attempt_id 不属于当前用户（不许给别人的作答写评语）")
 
     note_id = store.record_note(qid=qid, kind=kind, summary=summary, reason=reason,
