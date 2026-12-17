@@ -4,6 +4,12 @@
 #   · ExecStart **不带绑定参数**：绑定/端口只读 config/server.toml（单源）
 #   · MATH_DRILL_TOKEN_FILE **必须在**：token 缺失或为空 → 进程拒绝启动（fail-closed）
 #   · 只绑 127.0.0.1（公网面只由 Caddy 提供）
+#
+# ⚠️ 2026-12-17 片 6：**单进程**（ADR-061）。一个 `python -m bridge.api` 同时托
+#    研数 HTTP 面与 `/coach-api/*` —— 教练不再是独立的 `agent-v2` 进程（原 127.0.0.1:8770
+#    那个单元应当停用，否则 8770 上留一个旧服务、两套库同时被写）。
+#    进程内的教练→研数调用走 `bridge/coach_adapter.py`（不经 HTTP ⇒
+#    不再需要 `MATH_DRILL_CRED_FILE` 那份 0600 的 agent 凭据文件）。
 
 [Unit]
 Description=math-drill（考研数学自适应练题）
@@ -16,11 +22,24 @@ Type=simple
 User=math-drill
 Group=math-drill
 WorkingDirectory=/opt/math-drill
-ExecStart=/usr/bin/python3 -m bridge.api
+# 虚拟环境（`uv sync --frozen --no-dev` 装的那份；见 README「装依赖」与 §12.1）
+ExecStart=/opt/math-drill/.venv/bin/python -m bridge.api
 
 # 凭据注入（§13.1）：路径由 systemd 给，值只存在于 /etc/math-drill/token（600）
 Environment=PYTHONUNBUFFERED=1
 Environment=MATH_DRILL_TOKEN_FILE=/etc/math-drill/token
+
+# ---- 教练侧（片 5 之后在同一个进程里，但**环境变量契约不变**：`V2_*`）----
+# 反代身份闸（ADR-021 / ADR-057）：只认 Authelia 注入的 `Remote-User`，且必须等于它。
+# 这一档**必须**配 —— 不配就退回教练的"本机零配置模式"（进程内不再校验身份，
+# 只剩 Caddy 那一道）。它与 `V2_ACCESS_TOKEN` **启动期互斥**。
+Environment=V2_REQUIRE_PROXY_USER=zhu
+# 写接口的 Origin 白名单（ADR-057）：未设时只放行回环地址 ⇒ 线上写动作会 403。
+Environment=V2_ALLOWED_ORIGINS=https://math.zhu2006.xyz
+# 上游与密钥：**不入本文件**（H7）。`EnvironmentFile` 指向一份 0600 的文件，
+# 里面是 `V2_UPSTREAM_URL=… / V2_MODEL=… / V2_API_KEY=…`（键名与独立进程时代完全一样）。
+# 前面那个 `-` = 文件不存在时不报错（本机开发可以没有它；生产必须有）。
+EnvironmentFile=-/etc/math-drill/coach.env
 
 Restart=on-failure
 RestartSec=5

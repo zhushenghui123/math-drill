@@ -17,10 +17,13 @@ math.zhu2006.xyz {
 		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
 	}
 
-	# 教练（agent-v2）后端代理（ADR-057）：
+	# 教练（`/coach-api/*`）—— ⚠️ 2026-12-17 片 6（ADR-061）：**与研数同一个进程**。
 	# - 不走 @browser 豁免：无条件过 Authelia，阻断「伪造 Authorization + Remote-User」绕过；
 	# - route 块显式锁死顺序：① 剥离客户端自带 Remote-* 头 → ② Authelia forward_auth 写入真实身份 →
-	#   ③ 仅改写前缀 /coach-api → /api（保留 query string）→ ④ 反代 127.0.0.1:8770（flush_interval -1 保 SSE）
+	#   ③ 反代 127.0.0.1:8081（**同一个端口**；flush_interval -1 保 SSE）
+	# ⚠️ **不再** `uri strip_prefix /coach-api` + `rewrite * /api{path}`：那两步是"两个进程
+	#    两个 app"时代的产物。单进程里 `bridge/api.py` 自己把 `/coach-api/<x>` 映射到教练的
+	#    `/api/<x>`（`CoachApiMount`）—— 这里再改写一次会得到 `/api/api/...` 全线 404。
 	handle /coach-api/* {
 		route {
 			request_header -Remote-User
@@ -31,9 +34,7 @@ math.zhu2006.xyz {
 				uri /api/authz/forward-auth
 				copy_headers Remote-User Remote-Groups Remote-Email Remote-Name
 			}
-			uri strip_prefix /coach-api
-			rewrite * /api{path}
-			reverse_proxy 127.0.0.1:8770 {
+			reverse_proxy 127.0.0.1:8081 {
 				flush_interval -1
 			}
 		}
@@ -44,6 +45,7 @@ math.zhu2006.xyz {
 	#    （ADR-021 想给"带 Authorization 的服务间请求"放行），但该 matcher 只判断「有没有这个头」、
 	#    **不校验其有效性** ⇒ 任何客户端带 `Authorization: x` 就绕过 Authelia。
 	#    线上已改为**无条件** forward_auth；本片段同步（2026-12-16）。
+	# ⚠️ 与上面 `/coach-api/*` **同一个后端端口**（单进程，ADR-061）
 	handle {
 		forward_auth 127.0.0.1:9091 {
 			uri /api/authz/forward-auth
