@@ -319,8 +319,13 @@ class APITestCase(ServerCase):
         (leak / "leak.txt").write_text("SHOULD-NOT-BE-SERVED", encoding="utf-8")
         (leak / ".env").write_text("SECRET=1", encoding="utf-8")
 
+        # ⚠️ 双斜杠 `//api/*` 也要在内：`/{full_path:path}` 收到的是带前导 `/` 的
+        #    `/api/leak.txt`，而闸门又因为 `//api/x` 不以 `/api/` 开头整段跳过 ——
+        #    两头都不设防（2026-12-17 复核实测 `//api/leak.txt` 直接 200 端出文件）。
         for path in ("/api/leak.txt", "/api/sub/leak.txt", "/api/.env", "/api/nope",
-                     "/api/state/deeper"):
+                     "/api/state/deeper",
+                     "//api/leak.txt", "//api/.env", "//api/sub/leak.txt", "//api",
+                     "//m/leak.txt"):
             with self.subTest(path=path):
                 status, body, _ = _req(self.url(path), cookie=self.cookie)
                 self.assertEqual(status, 404, f"{path} 必须 404（不是 403、更不是 200）")
@@ -330,6 +335,12 @@ class APITestCase(ServerCase):
         # 顺带确认这道闸**没把静态面本身弄坏**：`/assets/*` 照旧 200
         status, _, _ = _req(self.url("/assets/app-test1234.js"), cookie=self.cookie)
         self.assertEqual(status, 200, "别把正常静态资源一起掐死")
+
+        # NUL 字节（`/%00`）不该把 `lstat` 的系统调用报错原文回显给匿名请求者
+        status, body, _ = _req(self.url("/%00"))
+        self.assertEqual(status, 403, f"/%00 应 403：{status} {body}")
+        self.assertNotIn("lstat", json.dumps(body, ensure_ascii=False),
+                         "底层 lstat 的报错文案不该出现在响应里")
 
     # ---- ③ /setup
     def test_04_setup_wrong_token_then_rate_limited(self) -> None:
@@ -615,6 +626,25 @@ class APITestCase(ServerCase):
                              "已发出的响应不许被第二个响应覆盖/污染")
         finally:
             self.app.router.routes.remove(probe)
+
+    def test_10m_base_version_must_be_a_number(self) -> None:
+        """显式 `"base_version": null` 是入参错 ⇒ 400；别掉进 `int(None)` 的 500 里。
+
+        缺字段的语义仍然是 -1（契约 G5.2），但 `null` 不是"没给" —— 是给错了。
+        """
+        for bad in (None, True, [], {}):
+            with self.subTest(base_version=bad):
+                status, body, _ = _req(self.url("/api/state"), method="POST",
+                                       cookie=self.cookie,
+                                       body={"base_version": bad, "data": {"x": 1}})
+                self.assertEqual(status, 400, f"base_version={bad!r} 应 400，实际 {status}")
+                self.assertEqual(body.get("error"), "malformed_request")
+
+        # 缺字段仍是 -1（老契约 G5.2）：库在 v0 ⇒ 与 -1 不符 ⇒ **409 + latest**
+        status, body, _ = _req(self.url("/api/state"), method="POST", cookie=self.cookie,
+                               body={"data": {"x": 1}})
+        self.assertEqual(status, 409, f"缺 base_version 应照旧当 -1（⇒409）：{status} {body}")
+        self.assertEqual(body.get("error"), "conflict")
 
     def test_10d_daily_difficulty_uses_effective_value(self) -> None:
         """口径一致：题单的 `difficulty` = **生效值**（agent 判定优先），与题库页同源。

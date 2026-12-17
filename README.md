@@ -125,10 +125,12 @@ MATH_DRILL_TOKEN_FILE=/path/to/token .venv/bin/python -m bridge.api
 python3 scripts/refcheck.py                      # 文档自洽（C1–C4）
 python3 scripts/refcheck.py --selftest           # 护栏自己的负例自测
 python3 scripts/corpus_audit.py --db "$PWD/data/math-drill.db"   # 语料审计（24 条断言；--db 必给，默认值是作者本机路径）
-python3 -m unittest discover -s tests            # 后端 313 项（含统一进程集成 6 项）
+.venv/bin/python -m unittest discover -s tests   # 后端 323 项（含统一进程集成 9 项）
 .venv/bin/python -m pytest tests/coach -q        # 教练 676 项（pytest 风格，**故意不在** tests/ 顶层）
 .venv/bin/python -m coach.evals.runner --mode deterministic   # 离线评测 30/30
-.venv/bin/python tests/contract_diff.py --target ".venv/bin/python -m bridge.api" --strict-new  # 黑盒契约 87 条
+# ⚠️ `--target` 必须给**绝对路径**：对拍引擎以"仓影分身"为 cwd 起进程，相对路径的
+#    `.venv/bin/python` 会 FileNotFoundError
+.venv/bin/python tests/contract_diff.py --target "$PWD/.venv/bin/python -m bridge.api" --strict-new  # 黑盒契约 87 条
 node web/tests/run-all.js                        # 旧版前端 647 项
 cd frontend && npm run typecheck && npm test     # 新控制台 615 项 / 38 文件
 cd dsh/math-drill-plugin && node --test tests/*.test.mjs   # 插件 33 项
@@ -170,8 +172,10 @@ cd dsh/math-drill-plugin && node --test tests/*.test.mjs   # 插件 33 项
 控制台里有第 6 个入口 **教练**（`#/coach`）——一个把「讲题 / 排题 / 写回」串成对话的 agent 前端：
 
 - **可选、且默认关**：构建期开关 `VITE_COACH_ENABLED=1` 才出现。没开就没有这个入口、路由也不注册（fail-closed）
-- **前并后分**：前端在 `frontend/src/coach/`（与其它页面同一套壳、同一个路由）；**后端是独立进程**，
-  经同源前缀 `/coach-api/*` 反代过去（见 `deploy/caddy.block`），本仓不放它的代码
+- **同一进程**（ADR-061）：前端在 `frontend/src/coach/`（与其它页面同一套壳、同一个路由）；
+  后端代码就在本仓的 `coach/`，由**同一个 Python 进程**挂在同源前缀 `/coach-api/*` 下
+  （`bridge/api.py` 的 `CoachApiMount` 在进程内把 `/coach-api/<x>` 改写成 `/api/<x>`）；
+  教练调研数走进程内的 `bridge/coach_adapter.py`，不经 HTTP，也不再需要 agent 凭据文件
 - **流式对话**：SSE 逐帧渲染（思考块 / 工具卡片 / 正文），公式走 KaTeX；切到别的页面不中断
 - **写操作要人批**：agent 想写难度 / 评语 / 题单时，先弹审批条（「批准本次」/「拒绝」）；拒绝会明确显示「已拒绝」而不是「失败」
 - **站内深链**：题库详情页点「请教练讲这题」→ 跳到 `#/coach?qid=…`，**只预填不自动发送**
@@ -183,8 +187,10 @@ cd dsh/math-drill-plugin && node --test tests/*.test.mjs   # 插件 33 项
 ## 🏗️ 架构
 
 ```text
-core/           命脉：装载器 · 存储 · 判定 · 精确算术（不含 HTTP）
-bridge/         HTTP 唯一持有者 + 进程入口（python3 -m bridge.api）
+core/           命脉：装载器 · 存储 · 判定 · 精确算术（不含 HTTP，**零第三方依赖**）
+bridge/         HTTP 唯一持有者 + 进程入口（.venv/bin/python -m bridge.api）
+coach/          教练域（对话循环 / 工具 / 审批 / SSE；单进程后挂在 /coach-api/*）
+                依赖方向由 contracts/dep_matrix.toml 机械执法：coach 只准依赖自己与 contracts
 modules/        功能块（每块 = manifest + module.py + README + tests）
 generators/     题源插件（同上四件套：生成题 → bundle → 入库）
 contracts/      跨域契约真值（数据叶，各域只读依赖）
@@ -231,7 +237,9 @@ modules/<name>/
 ## ❓ FAQ
 
 **要 GPU 吗？**
-不需要。服务端是纯 stdlib，跑在 2C/4G 的小机器上；OCR 语料是离线一次性工作，不参与运行时。
+不需要。2C/4G 的小机器就够：**核心域（判定 / 存储 / 选题）零第三方依赖**（纯 stdlib），
+HTTP 面与教练域才用第三方（FastAPI / SQLAlchemy / sympy 等 12 个运行期依赖，见
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。OCR 语料是离线一次性工作，不参与运行时。
 
 **前端明明要用 Node，为什么说「运行时零依赖」？**
 Node 只在**构建期**用（`npm run build` 出静态产物）。跑起来的是一个 Python 进程 + 一堆静态文件，

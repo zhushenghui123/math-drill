@@ -38,9 +38,10 @@ import structlog
 from limits import RateLimitItemPerMinute, RateLimitItemPerSecond
 from limits.storage import MemoryStorage
 from limits.strategies import FixedWindowRateLimiter
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response
 
-from bridge.auth import Principal, context_from_scope, resolve_principal
+from bridge.auth import Principal, context_from_scope, decide_without_lookup, resolve_principal
 from bridge.config import MAX_BODY_BYTES
 
 Scope = MutableMapping[str, Any]
@@ -52,6 +53,10 @@ Send = Callable[[Message], Awaitable[None]]
 JSON_CT = "application/json; charset=utf-8"
 
 access_log = structlog.get_logger("bridge.access")
+
+#: "数据库忙（写锁未释放）"的固定文案（`G10.2` 逐字；客户端按可重试语义处理）。
+#: **单源**：api.py 的异常处理器与闸门里这份 503 用的是同一句话。
+LOCKED_MESSAGE = "数据库忙（写锁未释放）—— 稍后重试"
 
 
 class MalformedRequest(ValueError):
@@ -208,14 +213,29 @@ class RequestContextMiddleware:
         path = access_path(str(scope.get("path", "")))
         rid = _request_id(scope)
         started = time.perf_counter()
-        seen: dict[str, Any] = {"status": None, "started": False}
+        seen: dict[str, Any] = {"status": None, "started": False, "rid": rid}
+
+        # 把 rid **注入进请求头**：下游还有自己的日志中间件（教练的
+        # `coach/logging_setup` 就有一个），它拿不到这个 id 就会再造一个 ——
+        # 于是同一次请求出现两个 `request_id`（实测：响应头的那个只能对上内层日志，
+        # 按响应头去 grep `/var/log/math-drill.log` 找不到外层 `http.access` 那条）。
+        # 先摘掉客户端那个（此刻已通过形状校验的 rid 就是唯一真值）。
+        req_headers = [(k, v) for k, v in (scope.get("headers") or [])
+                       if k.lower() != b"x-request-id"]
+        req_headers.append((b"x-request-id", rid.encode("latin-1")))
+        scope = {**scope, "headers": req_headers}
 
         async def send_wrapper(message: Message) -> None:
             if message.get("type") == "http.response.start":
                 seen["started"] = True
                 seen["status"] = message.get("status")
                 headers = list(message.get("headers") or ())
-                if not any(k.lower() == b"x-request-id" for k, _ in headers):
+                got = next((v.decode("latin-1") for k, v in headers
+                            if k.lower() == b"x-request-id"), "")
+                if got:
+                    # 下游自己设了头 ⇒ 以它为准（日志与响应头必须是同一个 id）
+                    seen["rid"] = got
+                else:
                     headers.append((b"x-request-id", rid.encode("latin-1")))
                 message = {**message, "headers": headers}
             elif message.get("type") == "http.response.body" and method == "HEAD":
@@ -231,8 +251,8 @@ class RequestContextMiddleware:
             #    而这里的局部变量就是 `scope`（含 `Cookie: md_session=…` /
             #    `Authorization: Bearer …`）：实测一次异常刷出约 1MB 的凭据明文。
             #    `traceback.format_exc()` 的**字符串**里没有局部变量 ⇒ 只带栈与行号。
-            self.log.error("http.unhandled", method=method, path=path, request_id=rid,
-                           trace=traceback.format_exc())
+            self.log.error("http.unhandled", method=method, path=path,
+                           request_id=seen["rid"], trace=traceback.format_exc())
             if not seen["started"]:
                 # 还没发过头 ⇒ 还能给一个合规的 500（已发过头时**绝不能**再发第二个响应）
                 await json_response(500, {"error": "internal"})(scope, receive, send_wrapper)
@@ -241,7 +261,7 @@ class RequestContextMiddleware:
                 "http.access", method=method, path=path,
                 status=seen["status"] if seen["status"] is None else int(seen["status"]),
                 duration_ms=round((time.perf_counter() - started) * 1000.0, 3),
-                request_id=rid,
+                request_id=seen["rid"],
             )
 
 
@@ -269,7 +289,17 @@ class DrillGateMiddleware:
 
         bridge = self.bridge
         ctx = context_from_scope(scope)
-        principal = self._principal(ctx)
+        try:
+            principal = await self._principal(ctx)
+        except sqlite3.OperationalError as exc:
+            # 闸门在 Starlette 的 `ExceptionMiddleware` **外面** ⇒ api.py 里那些
+            # "把异常翻成契约形状"的处理器一个都拦不到这里。503/500 得自己给。
+            if is_busy_error(exc):
+                await json_response(503, {"error": "locked",
+                                          "message": LOCKED_MESSAGE})(scope, receive, send)
+            else:
+                await json_response(500, {"error": "internal"})(scope, receive, send)
+            return
 
         # ① 限速（先于鉴权；桶键来自**已验证**身份，未验证者一律 IP 桶）
         if not bridge.limiter.hit_api(principal.bucket):
@@ -308,13 +338,28 @@ class DrillGateMiddleware:
         await self.app(scope, _replay(receive, body), send)
 
     # ---- 内部
-    def _principal(self, ctx) -> Principal:
+    async def _principal(self, ctx) -> Principal:
+        """身份判定：**同步的 SQLite 绝不许跑在主事件循环上**（2026-12-17 架构师 P1）。
+
+        ①②③ 里的"边缘身份 / cookie / 实例级 Bearer"都是纯内存，直接算；
+        只有"每人一把的 agent_creds"要查库 —— 那一段丢进线程池。
+        在此之前，**任何**带 Bearer 的请求（攻击者随手编一个也算）都会在主循环线程上
+        做同步 SQLite I/O：库被独占锁时整条循环连同同进程的 `/coach-api/*` SSE 流
+        一起冻住（实测 5.0s），而且异常绕过 Starlette 的 `ExceptionMiddleware`
+        （闸门在它**外面**）⇒ 503 `locked` 变成 500 `internal`，可重试语义丢失。
+        """
         b = self.bridge
-        return resolve_principal(
-            ctx, cookie_name=b.cfg.cookie_name, cookie_value=b.cookie_value,
-            agent_value_=b.agent_value, user_of_agent_cred=b.store.user_of_agent_cred,
-            owner_user=getattr(b.cfg, "owner_user", "owner"),
-        )
+        kwargs = dict(cookie_name=b.cfg.cookie_name, cookie_value=b.cookie_value,
+                      agent_value_=b.agent_value,
+                      owner_user=getattr(b.cfg, "owner_user", "owner"))
+        fast = decide_without_lookup(ctx, **kwargs)
+        if fast is not None:
+            return fast
+        # `run_in_threadpool`：同步的 `sqlite3` **只在线程池里**被调（见上）。异常由
+        # `__call__` 接住并翻成 503/500（`resolve_principal` 自己不认识 HTTP）。
+        return await run_in_threadpool(
+            resolve_principal, ctx,
+            user_of_agent_cred=b.store.user_of_agent_cred, **kwargs)
 
     async def _read_body(self, scope: Scope, receive: Receive) -> tuple[bytes, bool]:
         """读请求体；超过上限就**停手**（不把内存读完）并回报 `too_big`。"""

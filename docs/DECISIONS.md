@@ -2237,7 +2237,8 @@ jiaocai-1 **158** + jiaocai-2 **62** ·
 （本 ADR 落地的 `deploy/caddy.block` 在 git 历史里能逐字找到旧块）。
 
 **验收（全部门禁在根真实重跑，原始输出见总交验报告）**：`uv lock --check` · 生产 venv 39 分发且
-5 禁包 NOT FOUND · `unittest discover -s tests` **313 OK** · `pytest tests/coach tests/test_unified_server.py`
-**682 passed** · `coach.evals.runner --mode deterministic` **30/30** ·
+5 禁包 NOT FOUND · `unittest discover -s tests` **323 OK** · `pytest tests/coach tests/test_unified_server.py`
+**685 passed（0 warnings）** · `coach.evals.runner --mode deterministic` **30/30** ·
+教练侧的变异 harness **61/61 转红**（首次全量） ·
 `contract_diff --strict-new` **PASS 87 / FAIL 0 / GAP 0** · `refcheck.py` + `--selftest` 全绿 ·
 `ruff check --select F,E9 bridge core modules coach tests` 全绿。

@@ -111,8 +111,15 @@ def build_router(bridge: Bridge) -> APIRouter:
         """版本仲裁写：`base_version` 与库里不符 → **409 + latest**（blob_merge 契约）。"""
         user = _principal(request).user
         payload = parse_json_payload(request)
+        base = payload.get("base_version", -1)
+        # ⚠️ 显式 `"base_version": null` 会走到 `int(None)` → TypeError → **500**。
+        #    缺字段的语义是 -1（契约 G5.2），但 `null` 是**搞错了入参**，该给 400。
+        if isinstance(base, bool) or not isinstance(base, (int, str)):
+            return json_response(HTTPStatus.BAD_REQUEST,
+                                 {"error": ErrorCode.MALFORMED_REQUEST.value,
+                                  "message": "base_version 必须是整数"})
         try:
-            blob = bridge.store.put_blob(payload.get("base_version", -1),
+            blob = bridge.store.put_blob(base,
                                          payload.get("data", {}), user=user)
         except ConflictError as exc:
             return json_response(HTTPStatus.CONFLICT,
@@ -217,7 +224,13 @@ def build_router(bridge: Bridge) -> APIRouter:
         而旧实现的语义是**一律 `404 {"error":"not_found"}`**（契约 G1.5 逐条咬这一条）。
         注意只掐"未知的"：`/api/state` 这些自有端点在上面已经被精确路由接走了。
         """
-        if full_path.startswith(("api/", "m/")):
+        # ⚠️ 先**归一化前导斜杠**再判：`/{full_path:path}` 收到 `//api/x` 时
+        #    Starlette 给的 `full_path` 是 **`/api/x`（带前导 `/`）** —— 直接
+        #    `startswith(("api/", "m/"))` 判不出来，于是穿透（实测 `//api/leak.txt`
+        #    200 端出文件、`//api/.env` 403）。uvicorn 保留 `//`，闸门又因为
+        #    `//api/x` 不以 `/api/` 开头而整段跳过 ⇒ 两头都不设防。
+        norm = full_path.lstrip("/")
+        if norm in ("api", "m") or norm.startswith(("api/", "m/")):
             return json_response(HTTPStatus.NOT_FOUND, {"error": "not_found"})
         fp, status = bridge.site.resolve("/" + full_path)
         if status != HTTPStatus.OK or fp is None:

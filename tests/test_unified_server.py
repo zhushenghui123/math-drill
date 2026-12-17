@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import io
 import json
 import os
 import sys
@@ -316,6 +317,45 @@ class UnifiedCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(drill_statuses, [200, 200, 200],
                          f"SSE 进行中研数端点必须照常 200，实际 {drill_statuses}")
 
+    async def test_06_request_id_is_one_across_response_header_and_both_logs(self) -> None:
+        """同一次 `/coach-api/*` 请求：响应头、外层 `http.access`、教练 `http_request`
+        必须是**同一个** `request_id`。
+
+        缺陷原文（2026-12-17 复核）：外层自己造了一个 id、教练的日志中间件又造了一个 ——
+        于是按响应头 `X-Request-ID` 去 grep 日志，只能匹配到其中一条。
+        修法：外层把 id **注入进请求头**给下游（下游认它就不再另造），并以下游设的
+        响应头为准回填日志里的 id。
+        """
+        from coach.logging_setup import configure_logging
+
+        buf = io.StringIO()
+        configure_logging(fmt="json", stream=buf)
+        self.addCleanup(configure_logging)
+
+        req = urllib.request.Request(self.url("/coach-api/auth/status"))
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            rid = resp.headers.get("X-Request-ID")
+        self.assertTrue(rid, "响应必须带 X-Request-ID")
+
+        rows = []
+        for line in buf.getvalue().splitlines():
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+        access = [r for r in rows if r.get("event") == "http.access"
+                  and str(r.get("path", "")).startswith("/coach-api")]
+        coach = [r for r in rows if r.get("event") == "http_request"
+                 and str(r.get("path", "")).startswith("/api/auth")]
+        self.assertTrue(access, f"缺一条外层 http.access：{[r.get('event') for r in rows]}")
+        self.assertTrue(coach, f"缺一条教练 http_request：{[r.get('event') for r in rows]}")
+        self.assertEqual(access[-1].get("request_id"), rid,
+                         "响应头与外层日志的 request_id 不是同一个")
+        self.assertEqual(coach[-1].get("request_id"), rid,
+                         "响应头与教练日志的 request_id 不是同一个（下游另造了一个 id）")
+
 
 class CoachMountRewriteCase(unittest.IsolatedAsyncioTestCase):
     """`CoachApiMount` 的**路径改写**：`path` 与 `raw_path` 必须一起改对。
@@ -358,6 +398,14 @@ class CoachMountRewriteCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(got["path"], "/api/sessions/a b/c%2Fd")
         self.assertEqual(got["raw_path"], b"/api/sessions/a%20b/c%2Fd")
         self.assertLessEqual(got["raw_path"].count(b"/coach-api"), 0)
+
+    async def test_percent_encoded_prefix_still_strips(self):
+        """`%63oach-api` 与 `coach-api` 是同一条路径 —— `raw_path` 的剥法不能靠字面量比。"""
+        got = await self._rewrite(self._scope("/coach-api/auth/status",
+                                              b"/%63oach-api/auth/status"))
+        self.assertEqual(got["path"], "/api/auth/status")
+        self.assertEqual(got["raw_path"], b"/api/auth/status",
+                         "编码写法下 raw_path 没剥干净（字面量 startswith 不命中）")
 
     async def test_bare_mount_prefix(self):
         """`/coach-api` 本体（剩余段为空）→ `/api/`。"""

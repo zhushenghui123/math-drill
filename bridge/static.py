@@ -94,6 +94,11 @@ class StaticSite:
 
     def resolve(self, url_path: str) -> tuple[Path | None, int]:
         """返回 (文件路径 | None, HTTP 状态)。403 = 越权；404 = 不存在。"""
+        # ⚠️ NUL 字节（`GET /%00`）**在碰文件系统之前**就 403：不拦的话
+        #    `Path.lstat` 会抛 `ValueError: lstat: embedded null character in path`，
+        #    经 400 的 `malformed_request` 处理器把**系统调用的报错原文**回显给匿名请求者。
+        if "\x00" in url_path:
+            return None, HTTPStatus.FORBIDDEN
         rel = url_path.lstrip("/") or "index.html"
         rel = rel.split("?", 1)[0]
         parts = [p for p in rel.split("/") if p]

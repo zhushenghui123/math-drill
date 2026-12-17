@@ -56,6 +56,7 @@ from bridge.auth import agent_value, session_value
 from bridge.config import REPO, Config, MAX_BODY_BYTES, load_config, load_token
 from bridge.drill_routes import build_router
 from bridge.middleware import (
+    LOCKED_MESSAGE,
     DrillGateMiddleware,
     RateLimiter,
     RequestContextMiddleware,
@@ -69,10 +70,6 @@ from core.store import Store
 from contracts.answer_types import ErrorCode
 
 log = structlog.get_logger("bridge.server")
-
-#: "数据库忙（写锁未释放）"的固定文案（`G10.2` 逐字；客户端按可重试语义处理）
-_LOCKED_MESSAGE = "数据库忙（写锁未释放）—— 稍后重试"
-
 
 # ---------------------------------------------------------------- 异常 → 契约形状
 
@@ -112,7 +109,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     async def _sqlite(request: Request, exc: sqlite3.OperationalError) -> Response:
         if is_busy_error(exc):
             log.warning("db_busy", path=request.url.path, error=str(exc))
-            return json_response(503, {"error": "locked", "message": _LOCKED_MESSAGE})
+            return json_response(503, {"error": "locked", "message": LOCKED_MESSAGE})
         # 结构性故障（表缺失/库损坏/迁移没跑）：**不是**"稍后重试"能好的事
         log.error("db_error", path=request.url.path, error=str(exc),
                   trace=traceback.format_exc())
@@ -129,6 +126,28 @@ def install_exception_handlers(app: FastAPI) -> None:
 
 
 # ---------------------------------------------------------------- 装配
+
+def _raw_tail(raw: bytes, decoded_chars: int) -> bytes:
+    """跳过 `raw_path` 里对应 `decoded_chars` 个**解码后字符**的前缀，返回剩余字节。
+
+    ⚠️ 为什么不能直接拿 `root_path.encode()` 当字面量比：
+    同一条路径有不止一种写法 —— `%63oach-api` 解码后就是 `coach-api`，
+    但 `raw.startswith(b"/coach-api")` 不命中。字面量比较不命中时要么漏剥
+    （`b"/api" + raw` → `/api/%63oach-api/...`，`path` 对、`raw_path` 错位），
+    要么剥错位置。按"解码后字符数"走一遍没有这个歧义：
+    `%XX` 三字节算一个字符，其余一字节算一个字符。
+    """
+    i = 0
+    n = len(raw)
+    consumed = 0
+    while consumed < decoded_chars and i < n:
+        if raw[i:i + 1] == b"%" and i + 2 < n:
+            i += 3
+        else:
+            i += 1
+        consumed += 1
+    return raw[i:]
+
 
 class CoachApiMount:
     """把 `/coach-api/<x>` 交给教练 app 的 `/api/<x>`（**冻结的前端**请求的就是这个形状）。
@@ -176,8 +195,7 @@ class CoachApiMount:
             #    `b"/api/coach-api/auth/status"` —— `path` 对了、`raw_path` 错位。
             #    先剥前缀再拼。`raw_path` 是**已编码**字节，所以剥的是前缀的字节形态，
             #    尾部（`%20` 等编码）原样保留。
-            prefix = root_path.encode("latin-1")
-            tail = raw[len(prefix):] if prefix and raw.startswith(prefix) else raw
+            tail = _raw_tail(raw, len(root_path))
             # 剩余段为空时 `path` 被补了个 `/`（`rest or "/"`）—— `raw_path` 跟着补，
             # 否则 `raw_path` 与 `path` 在这一处又不一致
             rewritten["raw_path"] = b"/api" + (tail or b"/")
@@ -253,8 +271,14 @@ def build(repo: Path | str = REPO, *, phase: str = "1") -> tuple[Config, Bridge]
     cfg = load_config(repo)
     token = load_token(cfg)
     store = Store(cfg.data_dir)
-    registry = Registry(repo, phase=phase)
-    registry.load_all()
+    try:
+        registry = Registry(repo, phase=phase)
+        registry.load_all()
+    except BaseException:
+        # registry 装不起来（模块坏了 / 相位不匹配）⇒ 别把 store 的连接晾在那儿
+        with contextlib.suppress(Exception):
+            store.close()
+        raise
     return cfg, Bridge(cfg, token, store, registry)
 
 
@@ -287,8 +311,10 @@ async def build_coach_state(cfg: Config, bridge: Bridge):
     from coach.main import apply_env_configuration
     from bridge.coach_adapter import configure_coach_math_tools
 
-    state = await build_state(str(Path(cfg.data_dir) / "coach.db"))
-
+    # ⚠️ **先校鉴权、后建库**（与 `coach/main.py` 同序）：反过来会先造出空
+    #    `coach.db` 并拉起 `aiosqlite` 的 `_connection_worker` 线程，然后才因
+    #    `V2_ACCESS_TOKEN` / `V2_REQUIRE_PROXY_USER` 互斥而 `SystemExit` ——
+    #    那个线程没有回收路径，空库还会干扰"要不要跑迁移"的判断。
     try:
         access_token = read_access_token()
         require_proxy_user = read_require_proxy_user()
@@ -298,19 +324,39 @@ async def build_coach_state(cfg: Config, bridge: Bridge):
     except AuthConfigError as exc:
         # 只报配置问题本身（路径/八进制权限/歧义），不回显口令内容
         raise SystemExit(f"教练侧鉴权配置有问题：{exc}") from None
-    state.access_token = access_token
-    state.require_proxy_user = require_proxy_user
 
-    detail = configure_coach_math_tools(state, bridge)
-    log.info("coach.math_tools", detail=detail)
-    apply_env_configuration(state)
+    state = await build_state(str(Path(cfg.data_dir) / "coach.db"))
+    try:
+        state.access_token = access_token
+        state.require_proxy_user = require_proxy_user
+        detail = configure_coach_math_tools(state, bridge)
+        log.info("coach.math_tools", detail=detail)
+        apply_env_configuration(state)
+    except BaseException:
+        # 建完再炸（工具接线 / `V2_*` 解析）⇒ 必须把 engine 与 httpx 客户端收回去，
+        # 否则 aiosqlite 线程与未关闭的客户端留在进程里（启动失败路径最容易漏）。
+        await _dispose_coach_state(state)
+        raise
     return state
+
+
+async def _dispose_coach_state(state) -> None:      # noqa: ANN001
+    """启动失败的收尾：关掉异步引擎与 httpx 客户端（**不**吞掉原始异常）。"""
+    with contextlib.suppress(Exception):
+        await state.http_client.aclose()
+    with contextlib.suppress(Exception):
+        await state.engine.dispose()
 
 
 async def amain() -> int:
     """`main()` 的异步本体：**建 store/registry/教练状态 + 起 uvicorn 全在一个事件循环里**。"""
     cfg, bridge = build()
-    coach_state = await build_coach_state(cfg, bridge)
+    try:
+        coach_state = await build_coach_state(cfg, bridge)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            bridge.store.close()
+        raise
     app = create_app(cfg, bridge, coach_state=coach_state)
     log.info("server.starting", host=cfg.bind_host, port=cfg.port,
              modules=len(bridge.registry.loaded), static_root=str(bridge.static_root),

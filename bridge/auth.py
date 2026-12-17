@@ -101,6 +101,21 @@ def _header_values(scope: Mapping[str, Any], name: str) -> list[str]:
     return out
 
 
+def _edge_user(values: Iterable[str]) -> str | None:
+    """`Remote-User` 的**可信取值**：去空白后非空、且**只能有一个**不同值。
+
+    ⚠️ 两条都要（与 `coach/auth.py` 的反代身份闸同口径）：
+      · **纯空白**：`Remote-User:   ` 经 HTTP/1.1 解析器会被剥成空串，但 ASGI / HTTP2 /
+        直接构造的 `ctx` 里可能是 `" "` —— `bool(" ")` 为真、`" ".strip() or "owner"`
+        又会静默回落成 `owner` ⇒ 一个空白头白白换来 `with_answer=True` 的 browser 档。
+      · **多头歧义**：两条 `Remote-User` 给了不同的人，就不知道该信谁 —— 一律不当可信。
+    """
+    cleaned = {v.strip() for v in values if v and v.strip()}
+    if len(cleaned) != 1:
+        return None
+    return cleaned.pop()
+
+
 def context_from_scope(scope: Mapping[str, Any]) -> AuthContext:
     """ASGI `scope` → `AuthContext`（**唯一**读 raw header 的地方）。"""
     client = scope.get("client") or ("", 0)
@@ -109,7 +124,7 @@ def context_from_scope(scope: Mapping[str, Any]) -> AuthContext:
     return AuthContext(
         cookies=merge_cookie_headers(_header_values(scope, "cookie")),
         authorization=auths[0] if auths else "",
-        remote_user=remote_users[0] if remote_users else None,
+        remote_user=_edge_user(remote_users),
         client_ip=str(client[0]),
     )
 
@@ -146,36 +161,68 @@ def resolve_principal(
     这里把该头认成浏览器身份，**但只信回环来源**（服务只绑 `127.0.0.1`）。
     """
 
+    fast = decide_without_lookup(
+        ctx, cookie_name=cookie_name, cookie_value=cookie_value,
+        agent_value_=agent_value_, owner_user=owner_user)
+    if fast is not None:
+        return fast
+
+    # ③ 服务间 Bearer 的**查表**那一档（每人一把的 `agent_creds`）
     bearer = ctx.bearer
-    cookie = ctx.cookies.get(cookie_name, "") if ctx.cookies else ""
-
-    # ① 反代注入的身份（只信回环来源）
-    if ctx.remote_user and ctx.client_ip == TRUSTED_EDGE_ADDR:
-        who = ctx.remote_user.strip() or "owner"
-        # ⚠️ 桶键是 **ip**（不是 agent 桶）：`identity()` 先判边缘鉴权 ⇒ 它是 browser 档，
-        #    而旧实现的桶键只有在 `identity == "agent"` 时才走哈希桶。这里必须一致，
-        #    否则「过 Authelia 的浏览器请求」会与「服务间请求」抢同一个桶。
-        return Principal("browser", _map_owner(who, owner_user), "ip:" + ctx.client_ip)
-
-    # ② 浏览器会话 cookie
-    if cookie and hmac.compare_digest(cookie, cookie_value):
-        # 桶按 IP（浏览器没有"每人一把凭据"的概念；cookie 是派生值、不该进桶键）
-        return Principal("browser", "owner", "ip:" + ctx.client_ip)
-
-    # ③ 服务间 Bearer（旧的实例级那把归 owner + 每人一把的 agent_creds）
     if bearer:
-        # ⚠️ 先比实例级那把：命中即 owner，**零次查库**。旧写法把 `user_of_agent_cred()`
-        #    在 `or` 里调一次、在取 `who` 时又调一次 —— 每请求两条 SQL 打同一张表，
-        #    而且实例级那把也要白查一次库才知道自己不在表里。这里**最多一次**。
-        matched = hmac.compare_digest(bearer, agent_value_)
-        who = "owner" if matched else (user_of_agent_cred(bearer) or "")
-        if matched or who:
+        who = user_of_agent_cred(bearer) or ""
+        if who:
             # 桶键用**请求里实际带的那把**凭据做哈希 ⇒ 每人一个桶
             #（否则所有人共用一个桶、互相挤额度）；表内**不存凭据原文**。
             return Principal("agent", _map_owner(who, owner_user), "agent:" + _hash_bucket(bearer))
 
     # ④ 其余一律匿名（回落 IP 桶）
     return Principal("anon", "owner", "ip:" + ctx.client_ip)
+
+
+def decide_without_lookup(
+    ctx: AuthContext,
+    *,
+    cookie_name: str,
+    cookie_value: str,
+    agent_value_: str,
+    owner_user: str = "owner",
+) -> Principal | None:
+    """**不碰数据库**就能定的档位（①边缘 ②cookie ③实例级 Bearer）；定不了 ⇒ `None`。
+
+    ## 为什么单独摘出来（2026-12-17 架构师 P1 复核）
+
+    `resolve_principal` 的 ③ 档要查 `agent_creds` 表。而调用它的是
+    `DrillGateMiddleware.__call__` —— 那是 **async def，跑在主事件循环上**。
+    于是**任何带任意 Bearer 的请求**（包括攻击者随手编的）都会在主循环线程上
+    做一次同步 SQLite I/O：库被独占锁时，整条循环（连同同进程里所有 `/coach-api/*`
+    的 SSE 流）被冻住，实测 5 秒。同步的 `Store` 只该在**线程池**里被调。
+
+    所以判据拆成两段：这一段是纯内存，主循环上直接跑；`None` 的**只剩**"需要查表"
+    这一种情况，中间件据此决定要不要 `await run_in_threadpool(...)`。
+    规则本体仍然单点在这儿（不查表 / 查表两段合起来 = 原来的 ①②③④）。
+    """
+    cookie = ctx.cookies.get(cookie_name, "") if ctx.cookies else ""
+    remote_user = (ctx.remote_user or "").strip()
+
+    # ① 反代注入的身份（只信回环来源 / 非空白 / 无多头歧义）
+    if remote_user and ctx.client_ip == TRUSTED_EDGE_ADDR:
+        # ⚠️ 桶键是 **ip**（不是 agent 桶）：`identity()` 先判边缘鉴权 ⇒ 它是 browser 档，
+        #    而旧实现的桶键只有在 `identity == "agent"` 时才走哈希桶。这里必须一致，
+        #    否则「过 Authelia 的浏览器请求」会与「服务间请求」抢同一个桶。
+        return Principal("browser", _map_owner(remote_user, owner_user), "ip:" + ctx.client_ip)
+
+    # ② 浏览器会话 cookie
+    if cookie and hmac.compare_digest(cookie, cookie_value):
+        # 桶按 IP（浏览器没有"每人一把凭据"的概念；cookie 是派生值、不该进桶键）
+        return Principal("browser", "owner", "ip:" + ctx.client_ip)
+
+    # ③ 实例级那把服务间 Bearer：命中即 owner，**零次查库**
+    bearer = ctx.bearer
+    if bearer and hmac.compare_digest(bearer, agent_value_):
+        return Principal("agent", "owner", "agent:" + _hash_bucket(bearer))
+
+    return None
 
 
 def _map_owner(who: str, owner_user: str) -> str:
