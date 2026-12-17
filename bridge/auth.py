@@ -222,6 +222,12 @@ def decide_without_lookup(
     if bearer and hmac.compare_digest(bearer, agent_value_):
         return Principal("agent", "owner", "agent:" + _hash_bucket(bearer))
 
+    # ④ 连 Bearer 都没有 ⇒ 查表也查不出任何东西，**直接匿名**，别为这个白跑一次线程池
+    #    （匿名请求是最多的：每个静态面之外的未登录请求都走这条）
+    if not bearer:
+        return Principal("anon", "owner", "ip:" + ctx.client_ip)
+
+    # 只剩一种情况定不了：带了 Bearer 但既不是实例级那把、也知道它可能在表里
     return None
 
 

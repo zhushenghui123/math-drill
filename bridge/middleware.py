@@ -54,6 +54,10 @@ JSON_CT = "application/json; charset=utf-8"
 
 access_log = structlog.get_logger("bridge.access")
 
+#: 与 `bridge/api.py` **同名**的 logger —— 闸门里的 db_busy / db_error 与异常处理器
+#: 那两条落在同一个事件流里（同一个 `event` 名，日志侧不用区分"哪一层报的"）。
+log = structlog.get_logger("bridge.server")
+
 #: "数据库忙（写锁未释放）"的固定文案（`G10.2` 逐字；客户端按可重试语义处理）。
 #: **单源**：api.py 的异常处理器与闸门里这份 503 用的是同一句话。
 LOCKED_MESSAGE = "数据库忙（写锁未释放）—— 稍后重试"
@@ -293,11 +297,17 @@ class DrillGateMiddleware:
             principal = await self._principal(ctx)
         except sqlite3.OperationalError as exc:
             # 闸门在 Starlette 的 `ExceptionMiddleware` **外面** ⇒ api.py 里那些
-            # "把异常翻成契约形状"的处理器一个都拦不到这里。503/500 得自己给。
+            # "把异常翻成契约形状"的处理器一个都拦不到这里。503/500 得自己给，
+            # **日志也得自己打**（否则线上只看得到 http.access status=500，
+            # 看不到 SQLite 到底报了什么 —— api.py 那边是有 db_busy / db_error 的）。
+            where = access_path(str(scope.get("path", "")))
             if is_busy_error(exc):
+                log.warning("db_busy", path=where, error=str(exc))
                 await json_response(503, {"error": "locked",
                                           "message": LOCKED_MESSAGE})(scope, receive, send)
             else:
+                log.error("db_error", path=where, error=str(exc),
+                          trace=traceback.format_exc())
                 await json_response(500, {"error": "internal"})(scope, receive, send)
             return
 

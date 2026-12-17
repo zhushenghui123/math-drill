@@ -22,6 +22,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+import structlog
+
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
@@ -137,6 +139,22 @@ class CredLookupOffLoopCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent.status, 401, "不认的 Bearer 仍是匿名 ⇒ 401")
         self.assertEqual(app.calls, 0, "401 不该进下游")
 
+    async def test_anonymous_requests_never_dispatch_to_the_pool(self):
+        """**完全没有凭据**的请求连线程池都不该进（匿名是最常见的一档）。
+
+        缺陷原文（2026-12-17 复核 P2）：`decide_without_lookup` 对"啥也没带"也返回
+        `None` ⇒ 闸门照样 `await run_in_threadpool(resolve_principal, …)`，进了工作线程
+        才发现根本没 Bearer、直接返回 anon —— 一次纯浪费的线程切换。
+        """
+        def lookup(cred: str):                            # noqa: ANN202
+            raise AssertionError("匿名请求不该查表")
+
+        app, sent = _App(), _Collect()
+        mw = DrillGateMiddleware(app, bridge=_bridge(lookup))
+        await mw(_scope(), _Recv(), sent)                 # 无 cookie / 无 Bearer / 无 Remote-User
+        self.assertEqual(sent.status, 401, "匿名带坏 JSON 也是 401（契约 G2/G3）")
+        self.assertEqual(app.calls, 0)
+
     async def test_memory_only_paths_never_touch_the_table(self):
         """反代身份 / cookie / 实例级 Bearer 都是纯内存 ⇒ **零次**查表、**零次**线程切换。"""
         def lookup(cred: str):                            # noqa: ANN202
@@ -169,20 +187,31 @@ class GateSqliteErrorCase(unittest.IsolatedAsyncioTestCase):
         return sent, app
 
     async def test_busy_is_503_locked(self):
-        sent, app = await self._drive(sqlite3.OperationalError("database is locked"))
+        with structlog.testing.capture_logs() as logs:
+            sent, app = await self._drive(sqlite3.OperationalError("database is locked"))
         self.assertEqual(sent.status, 503,
                          "写锁未释放必须是可重试的 503（闸门在 ExceptionMiddleware 外面，没人替它翻）")
         body = sent.body.decode("utf-8")
         self.assertIn('"error": "locked"', body.replace('":"', '": "'))
         self.assertIn(LOCKED_MESSAGE, body)
         self.assertEqual(app.calls, 0)
+        # 闸门自己打的诊断：线上排障只看得到 http.access 是不够的（2026-12-17 复核 P2）
+        busy = [e for e in logs if e.get("event") == "db_busy"]
+        self.assertTrue(busy, f"缺一条 db_busy 诊断日志：{[e.get('event') for e in logs]}")
+        self.assertIn("locked", str(busy[-1].get("error", "")))
+        self.assertEqual(busy[-1].get("path"), "/api/state")
 
     async def test_structural_is_500_internal(self):
-        sent, app = await self._drive(sqlite3.OperationalError("no such table: agent_creds"))
+        with structlog.testing.capture_logs() as logs:
+            sent, app = await self._drive(sqlite3.OperationalError("no such table: agent_creds"))
         self.assertEqual(sent.status, 500, "结构性故障给 503 会让客户端永久重试")
         self.assertIn('"error"', sent.body.decode("utf-8"))
         self.assertIn("internal", sent.body.decode("utf-8"))
         self.assertEqual(app.calls, 0)
+        errs = [e for e in logs if e.get("event") == "db_error"]
+        self.assertTrue(errs, f"缺一条 db_error 诊断日志：{[e.get('event') for e in logs]}")
+        self.assertIn("agent_creds", str(errs[-1].get("error", "")))
+        self.assertIn("trace", errs[-1], "结构性故障要带 trace（不带局部变量，只有栈与行号）")
 
 
 class EdgeIdentityHygieneCase(unittest.TestCase):
@@ -206,9 +235,11 @@ class EdgeIdentityHygieneCase(unittest.TestCase):
         """`decide_without_lookup` 也必须拒它（否则主循环上先把它当 browser 定了）。"""
         ctx = AuthContext(cookies={}, authorization="", client_ip="127.0.0.1",
                           remote_user=" ")
-        self.assertIsNone(decide_without_lookup(
+        got = decide_without_lookup(
             ctx, cookie_name="md_session", cookie_value=SESSION_VALUE,
-            agent_value_=INSTANCE_CRED), "纯空白 Remote-User 不该走内存快路径")
+            agent_value_=INSTANCE_CRED)
+        self.assertIsNotNone(got)
+        self.assertNotEqual(got.identity, "browser", "纯空白 Remote-User 不该被定成 browser")
 
     def test_conflicting_remote_user_headers_are_dropped(self):
         scope = _scope(headers_extra=[(b"remote-user", b"zhu"), (b"remote-user", b"alice")])
