@@ -713,6 +713,8 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │   ├── test_registry.py           # [T3] MANIFEST 校验与装载（被测对象 `core/registry.py` 是 T3 产出；T0 建骨架，v2.9 改标——原标 [T0] 会造成"越界/空壳/红"三解）
 │   ├── test_clean_stems.py        # 语料题面清洗器行为契约（DATA_PIPELINE §10；含"短条目不许吃掉长条目""`i<n` 不许被当 HTML 标签"两条反向断言）
 │   ├── test_corpus_mechanics.py    # 语料机械化三步的字符串级回归（选项起点 / 答案字母 / balanced / structurally_complete / array_overflow / strip_title_fragments 的 span 合并），272 项
+│   ├── contract_diff.py           # **黑盒契约对拍**（片 1 立，施工单 §2.5 的机器化）：自己起临时"仓影分身" + 随机端口 + 独立 data_dir/静态根，不碰工作区；单端口基线 / 双端口逐项对拍
+│   ├── contract_cases.py          # 上面那台的**用例表**（MUST = 现状基线必须逐字不变；NEW = 第 2.5 节明文要求、现状缺失的三项，只许装这三项）
 │   └── test_picker.py             # [P2b 先写]
 ├── scripts/                       # gen_bundles.py（打包 bundle）· db_init.py（**建表 + schema_version + 灌 bundle**，T7 部署前置）· backup_check.sh · refcheck.py（**文档自洽护栏，规格见 §14**） · mint_agent_cred.py（下发 **per-user** agent 凭据，ADR-021） · verify_and_import.sh（跑批收尾：核对条数 → 补齐缺口 → 灌库；规格见 DATA_PIPELINE §10/§9）
 │                                  #   ★ 数据管线（ADR-019）：segment_corpus.py（② A 组基线·纯正则）· segment_ab.py（② A/B 实验台）
