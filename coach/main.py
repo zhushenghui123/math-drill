@@ -15,7 +15,8 @@ import asyncio
 import contextlib
 import os
 import secrets
-from collections.abc import AsyncIterator, Mapping
+from typing import Any
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from contextlib import asynccontextmanager
 
@@ -422,8 +423,13 @@ def _bearer_from_headers(headers: dict[str, str]) -> str | None:
     return None
 
 
-def build_app(state: AppState, *, on_startup=None):
-    app = create_app(state)
+def coach_lifespan(state: AppState) -> Callable[[Any], Any]:
+    """教练的启动/关停（**独立进程与统一进程共用同一段**）。
+
+    统一进程（`bridge/api.py`）把这段套在自己的 lifespan 里 —— 两处各写一份的后果是
+    "崩溃恢复只在独立模式跑"这种只在一半路径上成立的修复。返回一个
+    `asynccontextmanager` 工厂（`app.router.lifespan_context = coach_lifespan(state)`）。
+    """
 
     @asynccontextmanager
     async def lifespan(_app) -> AsyncIterator[None]:
@@ -489,9 +495,88 @@ def build_app(state: AppState, *, on_startup=None):
         if state.engine is not None:
             await state.engine.dispose()
 
+    return lifespan
+
+
+def build_app(state: AppState, *, on_startup=None):
+    """教练独立进程的 app（`create_app` + 上面那段 lifespan）。"""
+    app = create_app(state)
     # 替换 create_app 里的 lifespan（那里只有一个 sync 的清理钩子）
-    app.router.lifespan_context = lifespan
+    app.router.lifespan_context = coach_lifespan(state)
     return app
+
+
+
+#: 上游默认（没配就是它 —— 真实上游会 401，这是刻意的：宁可见到 401 也不要猜一个地址）
+DEFAULT_UPSTREAM_URL: str = "http://upstream.invalid/v1/chat/completions"
+#: 模型名默认
+DEFAULT_MODEL: str = "placeholder"
+
+
+def apply_env_configuration(
+    state: AppState,
+    environ: Mapping[str, str] | None = None,
+    *,
+    upstream: str | None = None,
+    model: str | None = None,
+    register_probe: bool = True,
+) -> None:
+    """把 `V2_*` 环境变量接到 `state`（**独立进程与统一进程共用同一段**）。
+
+    为什么抽出来：统一进程（`bridge/api.py`）要跑同一套环境变量语义 —— 上游地址、
+    模型名、`V2_API_KEY` → Authorization、`V2_HEADER_*` 注入、探针开关、审批超时。
+    各写一份的后果是"口味漂移"：改了一侧、另一侧静默保持旧行为。
+
+    ⚠️ 调用顺序有约束：**探针注册必须在本函数之前跑过工具注册**（
+    `configure_math_tools` 会重置 `state.registry`，顺序反了会把 `probe_write` 清掉）。
+    所以 `register_probe=False` 留给"想自己控顺序"的调用方。
+    """
+    env = environ if environ is not None else os.environ
+    state.upstream_url = upstream or env.get("V2_UPSTREAM_URL") or DEFAULT_UPSTREAM_URL
+    state.model = model or env.get("V2_MODEL") or DEFAULT_MODEL
+
+    # 凭据纪律：**只从环境变量取，不接受命令行参数**。
+    # 命令行会进 shell history 和 `ps` 输出；环境变量至少不进历史。
+    # 这里不打印、不记录它的任何内容 —— 只在缺失时给一句提示。
+    _key = env.get("V2_API_KEY")
+    if _key:
+        state.upstream_headers = {
+            **state.upstream_headers,
+            "Authorization": f"Bearer {_key}",
+        }
+    else:
+        log.warning("upstream.no_api_key", detail="真实上游大概率会返回 401")
+
+    # ⚠️ 有些网关要求**会话标识**头才能路由（OpenCode Go 的 `x-opencode-session`
+    #    就是：缺了会返回 400 MissingSessionID）。这不是"某个厂商的怪癖"，而是
+    #    一类网关的常见需求（按会话做粘性路由/计费归属），所以做成通用能力：
+    #    用 `V2_HEADER_<NAME>=<value|:generate>` 声明要注入的头。
+    #    `:generate` 表示每次进程启动生成一个新值（一个进程 = 一个会话），
+    #    值是随机 hex，不含任何凭据。
+    for _env_key, _env_val in list(env.items()):
+        if not _env_key.startswith("V2_HEADER_"):
+            continue
+        _name = _env_key[len("V2_HEADER_") :].lower().replace("_", "-")
+        if _env_val == ":generate":
+            _env_val = f"ses_{secrets.token_hex(16)}"
+        state.upstream_headers = {**state.upstream_headers, _name: _env_val}
+        log.info("upstream.header_injected", header=_name)
+
+    if register_probe and env.get("V2_ENABLE_PROBE") == "1":
+        from coach.probe_tools import make_probe_write
+
+        _probe_spec, _probe_impl = make_probe_write()
+        state.registry.register(_probe_spec, _probe_impl)
+        log.info(
+            "probe.registered",
+            tool=_probe_spec.name,
+            root=env.get("V2_PROBE_ROOT") or "未配置（每次调用都会 fail-closed）",
+        )
+
+    _timeout = parse_approval_timeout(env.get("V2_APPROVAL_TIMEOUT"))
+    if _timeout is not None:
+        state.loop_config.approval_timeout = _timeout
+        log.info("approval.timeout_enabled", seconds=_timeout)
 
 
 async def main() -> None:
@@ -503,7 +588,7 @@ async def main() -> None:
     ap.add_argument("--db", default="coach.db")
     ap.add_argument(
         "--upstream",
-        default=os.environ.get("V2_UPSTREAM_URL", "http://upstream.invalid/v1/chat/completions"),
+        default=os.environ.get("V2_UPSTREAM_URL", DEFAULT_UPSTREAM_URL),
         help="上游 chat completions 地址",
     )
     ap.add_argument(
@@ -513,7 +598,7 @@ async def main() -> None:
     )
     ap.add_argument(
         "--model",
-        default=os.environ.get("V2_MODEL", "placeholder"),
+        default=os.environ.get("V2_MODEL", DEFAULT_MODEL),
         help="上游要求的模型名（也可用 V2_MODEL 环境变量）",
     )
     ap.add_argument(
@@ -568,8 +653,6 @@ async def main() -> None:
         raise SystemExit(str(exc)) from None
 
     state = await build_state(args.db)
-    state.upstream_url = args.upstream
-    state.model = args.model
     state.access_token = access_token
     state.require_proxy_user = require_proxy_user
     if access_token is not None:
@@ -584,36 +667,6 @@ async def main() -> None:
     elif args.trust_proxy_auth:
         log.info("auth.delegated_to_proxy", host=args.host)
 
-    # 凭据纪律：**只从环境变量取，不接受命令行参数**。
-    # 命令行会进 shell history 和 `ps` 输出；环境变量至少不进历史。
-    # 这里不打印、不记录它的任何内容 —— 只在缺失时给一句提示。
-    _key = os.environ.get("V2_API_KEY")
-    if _key:
-        state.upstream_headers = {
-            **state.upstream_headers,
-            "Authorization": f"Bearer {_key}",
-        }
-    elif not args.fake_upstream_body:
-        log.warning("upstream.no_api_key", detail="真实上游大概率会返回 401")
-
-    # ⚠️ 有些网关要求**会话标识**头才能路由（OpenCode Go 的
-    #    `x-opencode-session` 就是：缺了会返回 400 MissingSessionID）。
-    #
-    #    这不是"某个厂商的怪癖"，而是一类网关的常见需求 —— 它要按会话
-    #    做粘性路由/计费归属。所以我们做成通用能力：
-    #    用 `V2_HEADER_<NAME>=<value|:generate>` 声明要注入的头。
-    #
-    #    `:generate` 表示每次进程启动生成一个新值（一个进程 = 一个会话），
-    #    值是随机 hex，不含任何凭据。
-    for _env_key, _env_val in os.environ.items():
-        if not _env_key.startswith("V2_HEADER_"):
-            continue
-        _name = _env_key[len("V2_HEADER_") :].lower().replace("_", "-")
-        if _env_val == ":generate":
-            _env_val = f"ses_{secrets.token_hex(16)}"
-        state.upstream_headers = {**state.upstream_headers, _name: _env_val}
-        log.info("upstream.header_injected", header=_name)
-
     # ---- 研数工具（配了凭据才接）----
     #
     # ⚠️ 必须在探针段**之前**：`configure_math_tools` 在凭据有效时会**重置**
@@ -622,39 +675,9 @@ async def main() -> None:
     if _math_msg is not None:
         log.info("math_tools.registered", detail=_math_msg)
 
-    # ---- 探针工具（唯一会写磁盘的工具，默认不出现）----
-    #
-    # 一个会写磁盘的工具，出现在工具清单里的条件应该是"有人明确打开了它"，
-    # 不是一个数据变量恰好有值。所以用**一个显式开关**，而不是
-    # "V2_PROBE_ROOT 非空就自动注册"。
-    #
-    # 它是 M2-0 验审批闸门的仪器：不注册它，`request_approval` /
-    # `resolve_approval` 在生产路径上**没有任何消费方**（S1 造好的底座悬空）。
-    if os.environ.get("V2_ENABLE_PROBE") == "1":
-        from coach.probe_tools import make_probe_write
-
-        _probe_spec, _probe_impl = make_probe_write()
-        state.registry.register(_probe_spec, _probe_impl)
-        log.info(
-            "probe.registered",
-            tool=_probe_spec.name,
-            root=os.environ.get("V2_PROBE_ROOT") or "未配置（每次调用都会 fail-closed）",
-        )
-
-    # ---- 审批等待超时（默认**不超时**）----
-    #
-    # 为什么默认关：DSH 自己也没有超时。本地单用户交互下，"我要去接杯水再点批准"
-    # 的代价远低于"审批被误判成失败、整轮作废"。超时只给测试（防 hang）
-    # 与将来的无人值守模式用。
-    #
-    # ⚠️ 非法值必须**启动即退出**，不能静默忽略：这个变量唯一的用途就是把
-    #    "永远没人点"变成"可断言的失败"。它被写错时（`0.2s`、负数），
-    #    静默忽略的后果是相关测试变成 **hang** —— 而 hang 是最难归因的失败形态
-    #    （S1 里就有一条变异表现为超时而不是断言失败）。
-    _timeout = parse_approval_timeout(os.environ.get("V2_APPROVAL_TIMEOUT"))
-    if _timeout is not None:
-        state.loop_config.approval_timeout = _timeout
-        log.info("approval.timeout_enabled", seconds=_timeout)
+    # 环境变量接线（上游/模型/密钥/额外头/探针/审批超时）—— **必须在工具注册之后**：
+    # 工具注册会重置 `state.registry`，探针挂早了会被清掉。
+    apply_env_configuration(state, upstream=args.upstream, model=args.model)
 
     # ⚠️ 测试专用：`--fake-upstream-body FILE` 让进程用一个**假的**上游
     #    回答（文件内容是原始 SSE 字节）。
