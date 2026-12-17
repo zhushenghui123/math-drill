@@ -90,35 +90,6 @@ math-drill/                    ← 工作名（命名开放：可换 kanm-drill 
 │   ├── gen_bundles.py         # 生成器 CLI → data/bundle-vN.json（可复现 seed）
 │   ├── db_init.py             # schema_version 初始化 + kp 表灌入
 │   └── backup_check.sh        # sqlite .backup + integrity_check（systemd timer）
-├── coach/                          # ★ 教练域（ADR-061；片 3 合仓：原 `Agent project/v2/server/` 快照迁入）
-│                                  #   **七域之一**：`coach → core/modules/generators/bridge` 在 `contracts/dep_matrix.toml` 里全 false
-│                                  #   进程内与研数说话的唯一通道 = `bridge/coach_adapter.py`（桥在 bridge 侧）
-│   ├── api.py                     # FastAPI 应用：HTTP/SSE 契约（create_app / AppState；sessions/runs/events/approvals/meta + /healthz）
-│   ├── main.py                    # 教练**独立**进程入口（`python -m coach.main`，8770）；上线形态是单进程（见 bridge/api.py）
-│   ├── auth.py                    # 身份闸：口令 Bearer / `v2_session` cookie / 反代 `Remote-User` 白名单（check_auth_config / check_bind_safety）
-│   ├── models.py                  # 六张表（sessions/messages/runs/run_events/approvals/attempts）+ PRAGMA + 单活唯一索引
-│   ├── migrations.py              # 教练库的显式版本 + 幂等 + 启动期 fail-closed 自检
-│   ├── txn.py                     # write_txn：写事务边界（跨 await 不持事务）
-│   ├── events.py                  # EventBus / EventLog / ActiveRunBuffer / replay_then_live（三态事件 + after=N 续播）
-│   ├── loop.py                    # run_loop：托管 Run 的驱动（工具调用 → 审批 → 收尾）
-│   ├── run_manager.py             # RunManager：创建 / 取消 / 收敛 / 审批
-│   ├── transport.py               # 上游 SSE 传输（httpx 流式 + 三态语义）
-│   ├── tools.py                   # ToolRegistry / default_registry（echo · slow）
-│   ├── math_tools.py              # ★ 研数 8 个工具（MathDrillClient：HTTP 打 bridge 的 /api/* 与 /m/*，Bearer 凭据）
-│   ├── probe_tools.py             # probe_write（审批闸门仪器，默认不注册）
-│   ├── sympy_tool.py              # math_verify（SymPy 隔离子进程；教练第 9 个工具）
-│   ├── sympy_worker.py            # 子进程侧（只 import 白名单模块）
-│   ├── context_budget.py          # 上下文预算门控 + token 计数（tiktoken）+ pairing_violations
-│   ├── model_info.py              # 模型元信息探测（上游 /models）
-│   ├── logging_setup.py           # 结构化脱敏日志（configure_logging / RequestContextMiddleware）
-│   ├── static_web.py              # 教练独立进程的静态托管（统一进程里用 bridge 自己的静态面）
-│   ├── __init__.py
-│   └── evals/                     # 离线评测（pydantic-evals；30 题 6 维度，`--mode deterministic` 30/30）
-│       ├── runner.py              # 跑手（deterministic = 脚本化假上游 / live = 真模型）
-│       ├── evaluators.py          # 确定性打分器（全布尔判据，零 LLM-as-a-judge）
-│       ├── fake_math_drill.py     # 假研数（MockTransport；评测永不打真服务）
-│       ├── cases.json             # 30 条**合成**用例（题号 eval_001..eval_030）
-│       └── __init__.py
 ├── tests/
 │   ├── test_exact.py          # 已有（迁移到 unittest 统一）
 │   ├── test_judge.py          # 10 例回归 + 类型边界攻击组 [Day-1 先红后绿]
@@ -364,6 +335,7 @@ math-drill/                    ← 工作名（命名开放：可换 kanm-drill 
 | **v2.41** | 2026-10-12 | **今日题单给 agent 补「它在哪、练没练过」（ADR-026）上生产**。① 起因：agent 拿到「眼睛」（v2.40）后立刻报缺口 —— `math_drill_today` 只给 kid 码与题号，它「按学过/没学过分堆」在数据上不成立；它实测猜错过一次：以为 `imp.jmdw-gailv.*` 里的 `gailv` 是概率，实际归**线代·第十章 向量组**（那个 slug 是**来源书**，不是科目）⇒ 「靠题号猜科目」这条路是死的。② **API**：`/api/daily` 每题加 5 个字段 —— `chapter` / `subject` / `kidTitle` / `done` / `wrong`（**端点集合不变**，仍五个；只是响应加字段，ADR-016 活载体不动）。取数集中在 `Bridge._daily_question_json`：`kp` 多选一个 `title`，`done/wrong` 复用题单**已经算好**的该用户作答统计 —— 不新增查询。③ ⚠️ **上线实测抓到一处口径分裂（同批修掉）**：`difficulty` 必须取**生效值**（agent 判定优先）。第一版读的是题库原生列 `questions.difficulty` —— 那一列实测 **6071/6120 为空**，而 `agent_difficulty` 覆盖 **6022** 道 ⇒ 同一批题「题库页有难度、题单里没标」（8/8 全错）。修后题单带 `difficultyBase` + `difficultySource`，实测输出由「难度没标×8」变成「3×2、2×4、1×2」。④ **红线未松**：`answer`/`analysis` 仍只看 `with_answer`（agent 身份不给）；`stem` 仍在响应里，agent 侧由 `summarizeDaily` **不渲染** —— 实测 agent 视角 `answer=undefined` ✓。⑤ **插件渲染**：原聚合三行保留不动，**新增**一段逐题行（科目 · 章 ｜ 考点 ｜ 难度（来源） ｜ 作答状态）；对缺字段的老服务端是**退化**行为（回 kid 码、不编造状态），已进测试。⑥ **实测**（真机，工具路径）：8 题逐题行全部带科目/章/考点人话/难度（agent 评）/未做；首题 `imp.tongji-quanjie-1.s0531` = 高等数学 · 第七章 微分方程 · 可降阶的高阶方程与全微分方程 · 难度 3（agent 评）。⚠️ 8 题里 **1 题「未归类」**（其 kid 不在 68 考点树里）—— 语料侧待补，不是本次引入。⑦ 部署面：`bridge/api.py`（备份 `/var/backups/math-drill/pre-dailymeta-*/`）+ 插件树 rsync + agent skill 同步 → 重启 `math-drill` 与 `dsh-math`；冒烟 **5/5**；`dsh-web` 全程 active。⑧ 测试：Python **169**（+6）· web **581** · 插件 **28**（+1）· refcheck C1–C4 全绿。**回滚** = `pre-dailymeta-*/api.py` 覆盖回去 + `systemctl restart math-drill`；插件侧 rsync 回上一版 + restart `dsh-math`。 |
 | **v2.40** | 2026-10-12 | **题库筛选参数 + agent 排题的「眼睛」（ADR-025）上生产**。① **API**：`/m/qbank/list` 加三个参数 —— `difficulty`（按**生效难度** 1-4，agent 判定优先）/ `exclude_qids`（逗号串或 list，**上限 500**）/ `learned`（只看"本用户做过题的**章**"）；**不加端点**（bridge 自有端点仍**五个**，ADR-016 代价 1 的六处活载体与 C2b 都不动）。② **两套纪律并存（有意）**：老参数 `_bool_of` 认不出就"不过滤"（上线在先、调用方依赖）；**新参数一律 fail-closed**（越界/认不出 ⇒ `ValueError` ⇒ **400**）—— 上线前实测过同型假绿：这仨当时"传了等于没传、还不报错"，谁接谁做出假绿工具。③ **C1（可解释的空结果）**：带 `difficulty` 时响应多一个 `counts.difficultyUnrated`（不带时不存在）——"筛出 0 题"要能分清是筛没了还是数据没有难度。④ **UI**：类型页加**一个**控件「只看我学过的」（与"全部/未做/做错"是 **AND**，不是第四档互斥；难度筛选**不进 UI** —— 库里绝大多数题还没难度）。⑤ **插件**：新增**只读**工具 `math_drill_pick`（透传九项）⇒ 工具表 **3 读 2 写 → 4 读 2 写**、客户端门面 4 读 → 5 读（`createToolClient` 与工厂同形的断言同步扩）；`summarizePick` **连 `stem` 都不给模型**（服务端本来就不回 answer/analysis；题面仍是控制台的事）。⑥ ⚠️ **仍然不做**写题单接口（端点 5→6，架构级）：agent 现在能筛题却**不能落账**，排完只能讲给用户、由用户在控制台按章找 —— 这个落差是 ADR-025 代价 1 明确认下的。⑦ **实测**（真机，agent 凭据）：基线 200（`matched=708`）· `difficulty=2` 200（`difficultyUnrated=0`）· `difficulty=0`/`abc` **400** · `learned=true` 200（`matched=133`）· `learned=maybe` **400** · `exclude_qids=<首个 qid>` 该题消失 · `exclude_qids` 501 个 **400** · **匿名 `/m/qbank/list` 401 / Bearer 200 / 坏参数 Bearer 400**（回环直连实测）。⑧ **agent 侧**：实例那份 skill（`/home/mathdsh/.dsh/skills/math-drill-console/`）同步为"六个工具"，并加一条"筛题只给候选、落账仍在控制台，不许说'我已经把今天的题排好了'"。⑨ 部署面：控制台 `modules/qbank/{module.py,README.md}` + `web/js/qbank.js`（备份 `/var/backups/math-drill/pre-pick-*/`）→ 重启 `math-drill`；插件树 rsync + skill 拷贝 → 重启 `dsh-math`，本地仓 ↔ 实例 **11 文件 md5 全同**，冒烟 **5/5**（state/kp/attempts/daily/**qbank**）。⑩ 测试：Python **163**（+8）· web **581**（+3）· 插件 **27**（+3）· refcheck C1–C4 全绿。**回滚** = `pre-pick-*/` 三个文件 cp 回去 + `systemctl restart math-drill`；插件侧 rsync 回 `48f0027` 那版 + `systemctl restart dsh-math`。 |
 | **v2.39** | 2026-10-08 | **DSH 插件收敛为「只做数据面」（ADR-024）**：删掉客户端半边（状态条 / 小组件 / `lib/client.js` / `tsdown` / 平台表 / 只读摘要路由 / 两半共用契约），`inject` 由 `[tools, webServer]` 收成 `['tools']`，`package.json` 去掉 `dsh.client` 与 `lib`。保留：三个读工具 + 两个写白名单工具（ADR-018/023）+ `/math` 命令 + 凭据纪律。插件测试 **37 → 23** 条（删掉的都是客户端半边用例）。理由：展示都在控制台里，插件重复一遍是多余的（决策人原话）。 |
+| **v2.39** | 2026-12-17 | **单仓单进程统一现代架构（ADR-061）—— 片 1–6**。① **片 1** 依赖真值止血（删 `alembic`/`argon2-cffi`，补 `aiosqlite`/`starlette`/`pydantic-settings`/`limits`，`uv.lock` 落地）+ **黑盒契约对拍引擎**入仓（`tests/contract_diff.py` / `contract_cases.py`：87 条 = MUST 84 + NEW 3）；② **片 2** `core/store.py` 原位加固（一线程一连接 + 显式 `BEGIN IMMEDIATE` + blob 路径闸 + v9 五列 + 启动期 fail-closed 自检 + 运行域 `.conn` AST 禁令），unittest 276 → 302；③ **片 3** 教练域合仓 `coach/`（原 `Agent project/v2/server/` 快照）+ 根 `pyproject.toml`/`uv.lock` + **7×7 依赖矩阵**（新增 `coach` 域：`coach → core/modules/generators/bridge` **全 false**）+ 分域第三方白名单；④ **片 4** Drill HTTP 层迁 FastAPI（`bridge/` 分七件；**429→401→400** 由纯 ASGI `DrillGateMiddleware` 保证、**方法不对→404 不是 405**、**永不出 422**）+ 双服对拍 **MUST 84 条 0 diff**、`--strict-new` **87/0/0**；⑤ **片 5** 单进程合流：`/coach-api/*` 挂进同一 app（`CoachApiMount`）+ 进程内 `bridge/coach_adapter.py`（`identity=agent`/`with_answer=False` **硬编码**）+ 删 `_legacy_http.py`；⑥ **片 6** 部署件（单进程 unit + caddy 不再 strip_prefix）+ `THIRD_PARTY_NOTICES` 12 依赖表 + README/OPEN_SOURCE/BRIEF 口径统一 + **ADR-061**。⑦ 门禁：unittest **313** · coach pytest **676** · evals **30/30** · 契约 **87/0/0** · refcheck C1–C4 + selftest 全绿 · ruff F,E9 全绿。 |
 | **v2.38** | 2026-10-08 | **agent 复盘/评分写回（ADR-023）**。① 新模块 `modules/coach`（`rpc:["note","list"]`，只走 `/m/*` ⇒ bridge 自有端点**仍是五个**）；② 落 `agent_notes` 旁表（ADR-020 原话「复用即可、不加表」），带 `user_id`、属**个人类**（只有本人可见）；③ **同批补一个既有泄漏**：`list_notes()` 原先不按人过滤，而 qbank 详情页直接渲染它 ⇒ 多用户下会串账；现在 `list_notes(user=…)` + `UserScopedStore` 注入（`list_notes` 进注入表）；④ 红线：不碰 `questions`（判分依据）、不进 blob、类型白名单 `grade/review`（`practiceable` 不在其列）、篇幅上限 500、`attempt_id` 必须属于当前用户；⑤ 测试 Python **155**（+5）· refcheck C1–C4 全绿。 |
 | **v2.37** | 2026-10-08 | **报错回流（ADR-022）：做题时一键入队**。① 新模块 `modules/feedback`（`rpc: ["file","list"]`，只走 `/m/*` ⇒ bridge 自有端点**仍是五个**）；② 旁表 `question_reports`（`schema_version 6 → 7`，**不给 questions 加列**）；③ 原因**白名单** `stem/answer/ocr/other` + `note` 上限 500（校验从严：404 题不存在 / 400 白名单与长度）；④ 归属靠 bridge 注入的保留键 `_user`，**在合并入参之后写** ⇒ 客户端同名值被覆盖（防冒充，有结构断言）；⑤ 前端：题库详情页三个按钮（题干有误 / 答案·解析有误 / OCR 噪声）+ `api.js` 的 `feedbackFile`（唯一 HTTP 出口不变）；⑥ 测试 Python **150**（+5）· refcheck C1–C4 全绿。 |
 | **v2.36** | 2026-10-08 | **每人一把 agent 凭据（多用户隔离最后一个缺口）+ 每日选题器 P2b + 难度入库链路**。① **`agent_creds` 表**（`schema_version 5 → 6`）：`user_id / cred_hash(sha256 唯一) / label / created_at / revoked_at`，**只存哈希**；`set_agent_cred()` 重登即轮换（旧的置 `revoked_at`），`user_of_agent_cred()` 原文→用户。② **bridge 三处**：`identity()` 的 Bearer 分支认这张表（**旧的实例级凭据仍归 `owner`**，不打断既有部署）；`user_of()` 由凭据解出**主人**（管理员名映射 `owner`）；`bucket_key()` 改为**按请求里实际带的凭据**分桶（原先共用一个桶、互相挤额度）。③ 下发工具 `scripts/mint_agent_cred.py`（原文只在**下发这一刻**出现，落 600 文件或不落）。④ **10-07 晚同批**：`import_candidates.py` 接 `agent_difficulty`（幂等：只在与最新一条不同时写 append-only 表）⇒ 1288 条难度落库、练习池 212 → **963**；选题器 `core/picker.py` + `modules/picker/module.py`（门面）⇒ 8 题从「挤在同一章」变成**铺开 8 个章**（旧实现实测只铺 2 个）；`refcheck` 新增 **C4 部署件入树**（含假阳性负例）+ `deploy/{authelia,dsh-math}` 树登记。⑤ 跑批提速：batch 20 / 并发 16（实测 2.2×）+ 每批退避重试 3 次抗 502 + 看门狗每 10 分钟快照。⑥ 测试 Python **145** · refcheck C1–C4 全绿。 |
@@ -621,7 +593,8 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │   ├── static.py                  # StaticSite：路径合法性（dotfile / tests/** / 兄弟目录软链 403）+ MIME 表 + HTML no-cache
 │   ├── service.py                 # 业务数据面（Bridge / UserScopedStore）：判定 · 做题聚合 · 题单（片 5 的进程内适配器打这里）
 │   ├── drill_routes.py            # 研数路由（FastAPI APIRouter）：/setup · 五个 /api/* · /m/{rest} · 静态兜底（端点全同步 def）
-│   └── _legacy_http.py            # ⚠️ 临时：片 4 双服对拍的旧实现留档，**片 5 删**
+│   ├── coach_adapter.py           # ★ 片 5：进程内适配器（唯一同时碰 core/bridge 与 coach 的桥；
+│                                  #   `identity=agent` / `with_answer=False` **硬编码**，九个方法与 `MathDrillClient` 同构）
 ├── modules/                       # 一切功能：每处 = manifest.json + module.py + [page.html] + README.md + tests/
 │   ├── practice/                  # [P1] 答题会话
 │   ├── daily/                     # [P1] 每日任务单
@@ -775,17 +748,59 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │       ├── test/                  #   harness（Provider 三件套）/ fixtures（对齐真实响应形状）/ setup
 │       └── __tests__/             #   Vitest **615** 项（38 文件，含 `src/coach/__tests__/`）：同步 / SM-2 / 结构化输入（含符号条光标）/ 摘要排版（含 5 条审计回归）/ 草稿纸（含内存加固）/ 五页护栏 / 教练深链（`frontend/src/__tests__/coachLink.test.tsx`，ADR-057 改为站内路由）；`autoLatex.test.ts`（45 条，ADR-043/044）
 │                                  #   教练侧新增：`CoachPage.test.tsx`（门面/懒启动/深链去重/保活/提示条）、`CoachApprovalBar.test.tsx`、`CoachToolCard.test.tsx`、`CoachMarkdown.test.tsx`、`transport.test.ts`（SSE 0 重连）
-├── tests/                         # 跨域与内核测试（unittest）
+├── coach/                          # ★ 教练域（ADR-061；片 3 合仓：原 `Agent project/v2/server/` 快照迁入）
+│                                  #   **七域之一**：`coach → core/modules/generators/bridge` 在 `contracts/dep_matrix.toml` 里全 false
+│                                  #   进程内与研数说话的唯一通道 = `bridge/coach_adapter.py`（桥在 bridge 侧）
+│   ├── api.py                     # FastAPI 应用：HTTP/SSE 契约（create_app / AppState；sessions/runs/events/approvals/meta + /healthz）
+│   ├── main.py                    # 教练**独立**进程入口（`python -m coach.main`，8770）；上线形态是单进程（见 bridge/api.py）
+│   ├── auth.py                    # 身份闸：口令 Bearer / `v2_session` cookie / 反代 `Remote-User` 白名单（check_auth_config / check_bind_safety）
+│   ├── models.py                  # 六张表（sessions/messages/runs/run_events/approvals/attempts）+ PRAGMA + 单活唯一索引
+│   ├── migrations.py              # 教练库的显式版本 + 幂等 + 启动期 fail-closed 自检
+│   ├── txn.py                     # write_txn：写事务边界（跨 await 不持事务）
+│   ├── events.py                  # EventBus / EventLog / ActiveRunBuffer / replay_then_live（三态事件 + after=N 续播）
+│   ├── loop.py                    # run_loop：托管 Run 的驱动（工具调用 → 审批 → 收尾）
+│   ├── run_manager.py             # RunManager：创建 / 取消 / 收敛 / 审批
+│   ├── transport.py               # 上游 SSE 传输（httpx 流式 + 三态语义）
+│   ├── tools.py                   # ToolRegistry / default_registry（echo · slow）
+│   ├── math_tools.py              # ★ 研数 8 个工具（MathDrillClient：HTTP 打 bridge 的 /api/* 与 /m/*，Bearer 凭据）
+│   ├── probe_tools.py             # probe_write（审批闸门仪器，默认不注册）
+│   ├── sympy_tool.py              # math_verify（SymPy 隔离子进程；教练第 9 个工具）
+│   ├── sympy_worker.py            # 子进程侧（只 import 白名单模块）
+│   ├── context_budget.py          # 上下文预算门控 + token 计数（tiktoken）+ pairing_violations
+│   ├── model_info.py              # 模型元信息探测（上游 /models）
+│   ├── logging_setup.py           # 结构化脱敏日志（configure_logging / RequestContextMiddleware）
+│   ├── static_web.py              # 教练独立进程的静态托管（统一进程里用 bridge 自己的静态面）
+│   ├── __init__.py
+│   └── evals/                     # 离线评测（pydantic-evals；30 题 6 维度，`--mode deterministic` 30/30）
+│       ├── runner.py              # 跑手（deterministic = 脚本化假上游 / live = 真模型）
+│       ├── evaluators.py          # 确定性打分器（全布尔判据，零 LLM-as-a-judge）
+│       ├── fake_math_drill.py     # 假研数（MockTransport；评测永不打真服务）
+│       ├── cases.json             # 30 条**合成**用例（题号 eval_001..eval_030）
+│       └── __init__.py
+├── tests/                         # 跨域与内核测试（unittest；**19 个 .py** —— 全部列出，不留"8/19"这种账）
 │   ├── test_exact.py              # 原型迁移后落此（T0.5）
 │   ├── test_judge.py              # [T1] 10 例回归 + 6 例边界 + 性质测试
-│   ├── test_store.py  test_api.py # [T2/T3]
-│   ├── test_dep_rules.py          # [T0] 依赖纪律 §11.4.1 三项检查
+│   ├── test_store.py              # [T2] 存储内核（片 2 加固后 302 项里的主体：连接/并发/写事务/blob 路径/v9 五列/自检）
+│   ├── test_api.py                # [T3] bridge 端点契约（**真 uvicorn 线程**起服；片 4 迁到 FastAPI 后仍是真端口 + 真 HTTP）
+│   ├── test_dep_rules.py          # [T0] 依赖纪律 §11.4.1：7×7 矩阵 + 分域第三方白名单 + `.conn` 禁令（各带负例自证）
 │   ├── test_registry.py           # [T3] MANIFEST 校验与装载（被测对象 `core/registry.py` 是 T3 产出；T0 建骨架，v2.9 改标——原标 [T0] 会造成"越界/空壳/红"三解）
 │   ├── test_clean_stems.py        # 语料题面清洗器行为契约（DATA_PIPELINE §10；含"短条目不许吃掉长条目""`i<n` 不许被当 HTML 标签"两条反向断言）
-│   ├── test_corpus_mechanics.py    # 语料机械化三步的字符串级回归（选项起点 / 答案字母 / balanced / structurally_complete / array_overflow / strip_title_fragments 的 span 合并），272 项
+│   ├── test_corpus_mechanics.py   # 语料机械化三步的字符串级回归（选项起点 / 答案字母 / balanced / structurally_complete / array_overflow / strip_title_fragments 的 span 合并），272 项
+│   ├── test_picker.py             # [P2b 先写]
+│   ├── test_coach_module.py       # 模块 rpc `note` / `list`（复盘写回，ADR-023）
+│   ├── test_qbank_module.py       # 模块 rpc `list` / `detail` / `stem` / `set_difficulty`（ADR-017/018）
+│   ├── test_feedback_module.py    # 模块 rpc `file` / `list`（报错回流，ADR-022）；含「`_user` 必须在入参合并之后写入」的源码锚点断言
+│   ├── test_daily_plan.py         # agent 排的题单优先（ADR-027）+ `UserScopedStore` 的按人注入
+│   ├── test_wrong_filter_behavior.py  # 「做过但从没做对过」的口径（含三态 pending 不算错）
+│   ├── test_agent_creds.py        # 每人一把 agent 凭据（schema v6 / 重登轮换 / 桶键按凭据分）
+│   ├── test_kp_parse.py           # 考点表解析（data-knowledge.js → kp 行）
+│   ├── test_backup_check.py       # deploy/backup_check.sh 的验收口径
+│   ├── test_go_redirect.py        # deploy/dsh-math/go-redirect.py（一键入口，零鉴权但那页只有 token 链接）
+│   ├── test_log_redaction.py      # ★ 访问日志**不得出现 query 串**（单元 + **端到端**：真服务 + 真日志流，token 一字不进）
+│   ├── test_unified_server.py     # ★ 片 5 单进程集成：适配器与 HTTP 同构 · 答案隔离（遍历 registry 工具）· SSE 不吞流 · SIGTERM 优雅停机
+│   ├── server_harness.py          # 测试夹具：在**线程**里起真 uvicorn（`port=0` + `LiveServer`），不是 `TestClient`（ASGI 直连会把线缆级契约顺手做对）
 │   ├── contract_diff.py           # **黑盒契约对拍**（片 1 立，施工单 §2.5 的机器化）：自己起临时"仓影分身" + 随机端口 + 独立 data_dir/静态根，不碰工作区；单端口基线 / 双端口逐项对拍
-│   ├── contract_cases.py          # 上面那台的**用例表**（MUST = 现状基线必须逐字不变；NEW = 第 2.5 节明文要求、现状缺失的三项，只许装这三项）
-│   └── test_picker.py             # [P2b 先写]
+│   └── contract_cases.py          # 上面那台的**用例表**（MUST = 现状基线必须逐字不变；NEW = 第 2.5 节明文要求、现状缺失的三项，只许装这三项）
 ├── scripts/                       # gen_bundles.py（打包 bundle）· db_init.py（**建表 + schema_version + 灌 bundle**，T7 部署前置）· backup_check.sh · refcheck.py（**文档自洽护栏，规格见 §14**） · mint_agent_cred.py（下发 **per-user** agent 凭据，ADR-021） · verify_and_import.sh（跑批收尾：核对条数 → 补齐缺口 → 灌库；规格见 DATA_PIPELINE §10/§9）
 │                                  #   ★ 数据管线（ADR-019）：segment_corpus.py（② A 组基线·纯正则）· segment_ab.py（② A/B 实验台）
 │                                  #     · segment_hybrid.py（② **生产**：机械锚点+模型语义+校验）· annotate_kp.py（④ 68 考点标注）
@@ -982,7 +997,9 @@ math.zhu2006.xyz {
 |---|---|---|---|
 | **运行时常量**（绑定地址/端口、cookie 名与 TTL、限速参数、数据目录、τ） | **`config/server.toml`** | ✅ **随仓库提交**（非机密） | 由 `bridge/api.py` 启动时读取（tomllib）；另备 `config/server.example.toml` 供对照。**绑定类参数无 CLI / env 覆盖**（单源：`bind_host` / `port` / `data_dir` 一律以 toml 为准；systemd 单元不带参数，见 §12.1） |
 | **访问 token** | **`/etc/math-drill/token`**（`chmod 600`，属主 `math-drill`） | ⛔ **绝不入仓**（H7） | 路径经 systemd `Environment=MATH_DRILL_TOKEN_FILE=...` 注入；**文件缺失或为空 → 进程拒绝启动**（不设默认 token） |
-| **LLM key** | 客户端 localStorage（用户自持） | ⛔ 绝不入仓 | 服务端不代理、不存储（`explain_llm` 红线） |
+| **LLM key** | 客户端 localStorage（用户自持）；**教练侧**的上游 key = `V2_API_KEY`，落 `/etc/math-drill/coach.env`（600，由 systemd `EnvironmentFile` 注入） | ⛔ 绝不入仓 | 研数侧服务端不代理、不存储（`explain_llm` 红线）；教练侧只在进程内作上游鉴权头，**不打印、不进日志**（`V2_*` 契约与独立进程时代一字未改） |
+| **教练库** | **`<data_dir>/coach.db`**（与 `math-drill.db` **两个文件**） | ⛔ 绝不入仓（`*.db` 在 .gitignore） | 两域各有自己的迁移账本（`PRAGMA user_version` vs `schema_version`）与并发假设 ⇒ 不共表、不共版本号（ADR-061） |
+| **教练的身份闸** | `V2_REQUIRE_PROXY_USER=<管理员名>`（**必须配**）+ `V2_ALLOWED_ORIGINS=https://<域名>` | ✅ 键值**非机密**（用户名/域名），随 systemd 单元入仓 | 只认 Authelia 注入的 `Remote-User`；与 `V2_ACCESS_TOKEN` **启动期互斥**；不配就退回"本机零配置"（只剩 Caddy 一道门）——所以生产**必须**配（ADR-057/061） |
 
 `config/server.toml` 字段（契约，实现按此读）：
 

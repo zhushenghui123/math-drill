@@ -7,13 +7,20 @@
 <p align="center">
   <a href="#"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License"/></a>
   <a href="#"><img src="https://img.shields.io/badge/python-3.12-blue.svg" alt="Python 3.12"/></a>
-  <a href="#"><img src="https://img.shields.io/badge/backend-stdlib--only-lightgrey.svg" alt="stdlib only"/></a>
+  <a href="#"><img src="https://img.shields.io/badge/core-stdlib--only-lightgrey.svg" alt="core stdlib only"/></a>
+  <a href="#"><img src="https://img.shields.io/badge/backend-FastAPI%20(single%20process)-009688.svg" alt="FastAPI single process"/></a>
   <a href="#"><img src="https://img.shields.io/badge/console-React%2019%20%2B%20Vite-61dafb.svg" alt="React 19 + Vite"/></a>
 </p>
 
 研数把「做题」这件事拆成四件可验证的事：**题目从哪来**（题源生成器 + 自建语料）、
 **怎么判**（服务端确定性判定，判定链路里没有 LLM）、**今天练什么**（按天确定的选题器 + 错题复习队列）、
-**错在哪**（题卡、考点、agent 复盘）。手机浏览器可用，服务端零第三方依赖。
+**错在哪**（题卡、考点、agent 复盘）。手机浏览器可用。
+
+> **依赖口径（ADR-061，2026-12-17 起）**：**领域层仍然零第三方依赖** —— `core/` `modules/`
+> `generators/` `contracts/` 只 import 标准库（`tests/test_dep_rules.py` 用 AST 机械执法）。
+> **装配层与教练域**用 FastAPI + SQLAlchemy 等 12 个运行期依赖（清单见
+> [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。一个 `python -m bridge.api`
+> 同时托研数 HTTP 面与 `/coach-api/*`（教练），不再有第二个进程。
 
 ## 目录
 
@@ -56,7 +63,10 @@
 - **难度以 agent 的判断为准**：agent 讨论过这道题后写回难度，题库原生值保留留痕（append-only）
 
 **工程**
-- 服务端**零第三方依赖**（纯 stdlib `http.server` + `sqlite3`）；前端是现代工具链但**只产出静态产物**（生产机运行时仍零 Node）
+- **领域层零第三方依赖**（`core/` `modules/` `generators/` `contracts/` 只有 stdlib：`sqlite3` + `hmac` + `json` + `fractions` + `tomllib`）—— AST 白名单机械执法；**装配层/教练域**用 FastAPI + SQLAlchemy 等 12 个依赖（见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
+  前端是现代工具链但**只产出静态产物**（生产机运行时仍零 Node）
+- **单进程单仓**（ADR-061）：教练（原独立 `agent-v2` 进程）并进同一个 FastAPI 应用，挂 `/coach-api/*`；
+  两个 SQLite 文件仍分开（`math-drill.db` / `coach.db`）。进程内教练调研数走 `bridge/coach_adapter.py`（不走 HTTP）
 - 五道护栏：文档自洽 `refcheck.py`（树↔契约 / 单源值 / 自陈数字 / 部署件入树，带 `--selftest` 负例）·
   语料审计 `corpus_audit.py` · Python 套件 · 前端套件（新/旧双轨）· DSH 插件套件
 - 一切皆模块：**加功能 = 加一个目录**（`manifest` + `module.py` + `README` + `tests`），内核不动
@@ -74,12 +84,16 @@
 
 ## 🚀 快速开始
 
-只依赖 **Python 3.12+**（服务端）与 **Node 22+**（构建前端 / 跑测试）。
+服务端要 **Python 3.12+** 与 [`uv`](https://docs.astral.sh/uv/)（装依赖）；前端构建要 **Node 22+**。
 
 **顺序不能换**：`bridge` 是 **fail-closed** 的 —— 静态根里没有 `index.html` 就拒绝启动，
 所以「先建库、再构建前端、最后起服务」。
 
 ```bash
+# 0) 装依赖（**一根命令**：依赖真值在 pyproject.toml，锁在 uv.lock —— 见 THIRD_PARTY_NOTICES.md）
+uv sync --frozen --extra dev --extra eval     # 开发（含 pytest/ruff/评测）
+#   生产：uv sync --frozen --no-dev            # 只有 12 个运行期依赖（实测 39 个分发）
+
 # 1) 改配置：config/server.toml 已在仓里，只需改这一行（`data_dir`；端口同文件）
 #    ⚠️ 不要 `cp config/server.example.toml config/server.toml` —— 那个 example 只有两行注释，抄了会把配置写空
 #    data_dir = "/var/lib/math-drill"   →   data_dir = "$PWD/data"
@@ -93,7 +107,11 @@ python3 scripts/db_init.py --repo "$PWD" --data-dir "$PWD/data" --load-bundle "$
 cd frontend && npm ci && npm run build && cd ..
 
 # 4) 起服务（token 只从文件读；`MATH_DRILL_TOKEN_FILE` 未设/为空 → 拒绝启动）
-MATH_DRILL_TOKEN_FILE=/path/to/token python3 -m bridge.api
+#    ⚠️ **单进程**：这一个命令同时托研数 HTTP 面与 `/coach-api/*`（教练，ADR-061）
+MATH_DRILL_TOKEN_FILE=/path/to/token .venv/bin/python -m bridge.api
+#    教练侧的上游/密钥走 `V2_*` 环境变量（`V2_UPSTREAM_URL` / `V2_MODEL` / `V2_API_KEY`）；
+#    生产还要 `V2_REQUIRE_PROXY_USER=zhu` 与 `V2_ALLOWED_ORIGINS=https://<你的域名>`
+#    （见 deploy/math-drill.service）。不配上游密钥也能起 —— 教练会明确报 401，不会假装能用
 
 # 5) 打开 http://127.0.0.1:8081/ （手机浏览器同网段也能用）
 ```
@@ -107,7 +125,10 @@ MATH_DRILL_TOKEN_FILE=/path/to/token python3 -m bridge.api
 python3 scripts/refcheck.py                      # 文档自洽（C1–C4）
 python3 scripts/refcheck.py --selftest           # 护栏自己的负例自测
 python3 scripts/corpus_audit.py --db "$PWD/data/math-drill.db"   # 语料审计（24 条断言；--db 必给，默认值是作者本机路径）
-python3 -m unittest discover -s tests            # 后端 276 项
+python3 -m unittest discover -s tests            # 后端 313 项（含统一进程集成 6 项）
+.venv/bin/python -m pytest tests/coach -q        # 教练 676 项（pytest 风格，**故意不在** tests/ 顶层）
+.venv/bin/python -m coach.evals.runner --mode deterministic   # 离线评测 30/30
+.venv/bin/python tests/contract_diff.py --target ".venv/bin/python -m bridge.api" --strict-new  # 黑盒契约 87 条
 node web/tests/run-all.js                        # 旧版前端 647 项
 cd frontend && npm run typecheck && npm test     # 新控制台 615 项 / 38 文件
 cd dsh/math-drill-plugin && node --test tests/*.test.mjs   # 插件 33 项

@@ -2141,3 +2141,103 @@ jiaocai-1 **158** + jiaocai-2 **62** ·
 
 **自检**：`python3 scripts/refcheck.py`（C1 树↔契约：本文在树里且每一条反引号路径都在树）
 → 全绿；`python3 scripts/corpus_audit.py` → `FAIL 0`（24 断言）。
+
+## ADR-061 · 单仓单进程统一现代架构：FastAPI 装配层 · 7×7 域隔离 · 双 SQLite · 契约冻结对拍（2026-12-17）
+
+> ⚠️ **编号 060 空着是故意的**：它预留给 Git 工作流那条 ADR（还没落笔）。本 ADR 不占用它。
+> **部分取代** ADR-005（服务端零第三方依赖）与 ADR-057（教练留在独立仓库 + 独立进程）；
+> 与 ADR-061 同批落地的还有 6 个施工片（详见 ARCHITECTURE §11 的 v2.39 账本行）。
+
+**背景（两个工程，两套真相）**
+
+研数（`bridge + core + modules + generators`）与教练（`Agent project` 的 `v2/` 服务）在 2026-12-17 之前是
+**两个仓库、两个进程、两套依赖声明**。三条代价已经实际发生：① 教练调研数要**HTTP 打自己**
+（同一台机器上自己当客户端），还得维护一份 0600 的 agent 凭据文件，轮换 token 时两侧要同步；
+② 同一份「研数 HTTP 契约」有两个消费者（前端、教练的 `MathDrillClient`），任何一端改口径都要靠人记；
+③ 依赖真值有两份，教练那份的 `alembic`/`argon2-cffi` 都是**零 import 的死依赖**（实测）。
+
+**决策（六件，按施工片顺序）**
+
+1. **依赖真值只留一份**（片 1）：根 `math-drill/pyproject.toml` + `uv.lock`；生产用
+   `uv sync --frozen --no-dev`（实测 **39 个分发**，`alembic`/`argon2-cffi`/`pydantic-evals`/
+   `pydantic-ai-slim`/`httpx2` **全部 NOT FOUND**）。评测依赖（`pydantic-evals`，会拖进约 15 个包）
+   **必须在 `eval` extra 里**，生产 venv 一个都不会有。
+2. **领域层继续零第三方依赖**（片 3）：`core/` `modules/` `generators/` `contracts/` 只 import 标准库，
+   由 `contracts/dep_matrix.toml` 的 **7×7 矩阵 + 分域第三方白名单** 机械执法（新表 `[third_party]`，
+   四域是**空表**）。`bridge/` `coach/` 的第三方白名单另列，并且**每个白名单条目必须在根
+   `pyproject.toml` 里被声明**（`test_whitelist_is_declared_in_pyproject`）—— 否则"我 import 的其实是
+   别人的传递依赖"没人看得见。
+3. **教练成为第七域 `coach/`**（片 3）：`coach → core / modules / generators / bridge` **全部 false**。
+   它不是"风格偏好"：教练有**独立的 DB、独立的事件流、独立的鉴权**，一旦能静态 import 进研数领域，
+   两域就无法分别部署/分别回滚，本 ADR 的回滚方案也跟着失效。两域说话的唯一合法通道是
+   `bridge/coach_adapter.py`（桥在 **bridge** 一侧）。
+4. **Drill HTTP 层换 FastAPI，但 wire 契约 100% 冻结**（片 4）：
+   · 冻结的判据不是"我觉得没变"，而是 `tests/contract_cases.py` 的 **87 条**（MUST 84 + NEW 3）；
+     片 1 先把它做成**黑盒对拍引擎**（自起"仓影分身" + 随机端口，不碰工作区），片 4 换实现时用它做
+     **双服逐项对拍：MUST 84 条 0 diff**；换完之后 `--strict-new` 必须 **87/0/0**。
+   · 三条最容易在重写里丢的行为，全部变成**结构**而不是注释：`429 → 401 → 400` 的次序在
+     `DrillGateMiddleware` 里就是三段代码的先后；方法不对是 **404 不是 405**（异常处理器折出来）；
+     **这一面永远不出 422**（请求体不用 pydantic 模型 —— FastAPI 的校验在读体之后且返 422）。
+   · 中间件**一律纯 ASGI**：`@app.middleware("http")` / `BaseHTTPMiddleware` 会整块吞掉响应体，
+     而同一进程里挂着教练的 SSE 流（片 5 的 `test_05` 用**时间差**把这条咬住：首帧必须早于终帧 0.3s）。
+   · 两条 NEW 缺陷顺手修掉：**多行 `Cookie` 头合并**（HTTP/2 拆行时旧实现只读第一行 ⇒ "明明登录了却 401"）、
+     **chunked 请求体超 1MB → 400**（旧实现整块当空体）；第三条 NEW 是**全响应带 `X-Request-ID`**。
+5. **单进程合流**（片 5）：一个 `python -m bridge.api` 同时托研数 HTTP 面与 `/coach-api/*`。
+   · `/coach-api/<x>` → 教练的 `/api/<x>` 由 `CoachApiMount` 在进程内改写（**冻结的前端**请求的是
+     `/coach-api/sessions`，反代时代这一步是 Caddy 干的）—— ⚠️ Starlette 1.x 的 `Mount` **不再改写
+     `scope["path"]`**，必须用 `get_route_path()`；
+   · 进程内适配器 `InProcessMathDrillClient` 与 `MathDrillClient` **九个方法同构**，异常语义照抄
+     （含**写操作的 `unconfirmed=True`** —— 三态不许塌成 `False`，否则会诱导模型重试一次可能已成功的写）；
+   · ★ **答案隔离是结构性的**：HTTP 面 `with_answer = (identity == "browser")`，适配器里
+     `with_answer=False` **硬编码且没有参数能改** —— 两层各写死一次，且
+     `tests/test_unified_server.py` 的 test_03 遍历 **registry 里模型真能调的工具**逐个查返回体；
+   · 独立进程 `python -m coach.main` **保留**（离线 evals 与单域调试用），`coach/math_tools.py` 的 HTTP
+     客户端也保留 ⇒ **30/30 离线评测不变**。
+6. **部署件与文档账本同批收口**（片 6）：systemd 切 `.venv/bin/python -m bridge.api`；Caddy 的
+   `/coach-api/*` 与主站**同一个后端端口**，且**不再** `strip_prefix` + `rewrite`（那是两个 app 时代
+   的产物，再改一次会得到 `/api/api/...` 全线 404）；`THIRD_PARTY_NOTICES.md` 列出 12 个运行期依赖的
+   版本与许可；README 的"零第三方依赖"徽章改为"**核心领域零依赖 + FastAPI 统一后端**"。
+
+**为什么双 SQLite 而不是合库**：两域各有自己的迁移账本（研数 `schema_version` 走自研 `_MIGRATIONS`，
+教练走 `PRAGMA user_version` + fail-closed DDL 自检）与并发模型（研数：一线程一连接 + 显式
+`BEGIN IMMEDIATE`；教练：SQLAlchemy 异步池）。合表 = 两套迁移争一个版本号，且一边的锁策略会
+污染另一边。文件放同一个 `data_dir`（`math-drill.db` / `coach.db`），备份与权限同一套。
+
+**为什么"不造轮子"而不是自研**：Web 框架（fastapi/starlette/uvicorn）、配置（pydantic-settings）、
+限速（limits —— 就是 slowapi 的底座）、日志（structlog）、异步 ORM（sqlalchemy+aiosqlite）
+都是"装上去就用、错了能查上游"的成熟件；自研版本已经被这套代码自己证伪过（旧 `RateLimiter`
+是无锁、永不淘汰的 dict；旧 `load_config` 对错键静默）。**但有三处仍然手写**，且都在证据里写明
+"现成方案为何不适用"：`refcheck.py`（文档自洽护栏，通用链接检查器表达不了"真值树↔契约"语义）、
+`contract_diff.py`（黑盒契约对拍，没有工具认识本项目特有的 wire 契约）、`core/store.py`
+（领域层的持久内核，ADR-005 的"领域层零依赖"要求它只能是 stdlib）。
+
+**代价（记在明处）**
+
+1. **生产机多了一个 `.venv`**（39 个分发）与 `uv` 这一层工具链；`uv sync --frozen` 是发版步骤的一部分。
+2. **"2 年不腐烂"的论据被结构性削弱**（与 ADR-024 同类支出）：现在有 12 个第三方包要看上游。
+   缓解：依赖都锁在 `uv.lock`，且领域层仍然零依赖 ⇒ **换 Web 框架不动领域逻辑**。
+3. **FastAPI/Starlette 的默认行为会偷偷改契约**：405 代替 404、422 代替 400、`application/json`
+   不带 `charset`。三条都被契约用例咬住了，但**下一次升级框架要重跑 `contract_diff`**（这是它的用途）。
+4. **进程内适配器让"隔着一层 HTTP"的隐式契约消失了**：以前教练调研数走的是真 HTTP，超时/429/
+   401 都有明确语义；现在同一个函数栈里，异常得自己翻译（`_call()` 那段就是为此存在）。
+5. **两个进程变一个** ⇒ 教练的模型探测（启动期一次）与研数的静态根校验（启动期 fail-closed）
+   现在会**互相影响启动**：任一失败整进程起不来。这是有意的（fail-closed），但要接受
+   "教练没配好也能让研数起不来"这个新故障模式。
+6. **教练的自有前端（`v2/web/`）不进本仓**：它的 `dist` 与 `index.html` 留在 `Agent project`，
+   统一进程不再托管它（`coach/static_web.py` 只在独立模式用）。
+
+**回滚（1 分钟，见 ARCHITECTURE §12 / 总交验报告）**
+
+回滚**不靠 git revert**（这是本地提交，没 push）：`.venv` 换成旧依赖即可让
+`python -m bridge.api`（旧实现）…… ⚠️ 严格说：片 4 之后**旧实现不在仓里**了
+（`_legacy_http.py` 片 5 已删）。所以生产回滚的正确粒度是**整个 release 目录**：
+把 `git` 的上一版 checkout 到新目录 → 装它的依赖 → 改 `ExecStart` 指过去 + 重启。
+单进程时代的额外一步：**把教练的旧 systemd 单元重新 `enable --now`**（`127.0.0.1:8770`），
+并把 Caddy 的 `/coach-api/*` 块恢复成"`strip_prefix` + `rewrite /api{path}` + 反代 8770"
+（本 ADR 落地的 `deploy/caddy.block` 在 git 历史里能逐字找到旧块）。
+
+**验收（全部门禁在根真实重跑，原始输出见总交验报告）**：`uv lock --check` · 生产 venv 39 分发且
+5 禁包 NOT FOUND · `unittest discover -s tests` **313 OK** · `pytest tests/coach tests/test_unified_server.py`
+**682 passed** · `coach.evals.runner --mode deterministic` **30/30** ·
+`contract_diff --strict-new` **PASS 87 / FAIL 0 / GAP 0** · `refcheck.py` + `--selftest` 全绿 ·
+`ruff check --select F,E9 bridge core modules coach tests` 全绿。
