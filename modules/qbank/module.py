@@ -332,7 +332,9 @@ def _list(store, payload: dict) -> dict:
             **diff,
             # 题面**给**（卡片要显示它）；答案与解析不在白名单里，结构上出不来。
             "stem": q.get("stem"),
-            "done": done,
+            # ⚠️ 这里曾经**又写了一遍** `"done": done`（同一个 dict 字面量里出现两次，
+            #    ruff F601）。两次的值一字不差 ⇒ 行为无变化，但"重复键"是那种
+            #    "哪天有人只改了第一处"就会静默失效的写法，2026-12-17 删掉重复的那一份。
             "attempts": n_att,
             "correct": n_ok,
             "lastDay": _day(st["last_ts"]) if st else None,

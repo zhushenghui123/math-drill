@@ -8,7 +8,6 @@
 """
 
 from fractions import Fraction
-from math import gcd
 
 
 # ---------------------------------------------------------------- 基础构造
