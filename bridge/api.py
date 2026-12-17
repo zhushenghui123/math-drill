@@ -37,6 +37,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import sqlite3
 import traceback
@@ -49,6 +50,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.routing import Mount, get_route_path
 
 from bridge.auth import agent_value, session_value
 from bridge.config import REPO, Config, MAX_BODY_BYTES, load_config, load_token
@@ -128,12 +130,56 @@ def install_exception_handlers(app: FastAPI) -> None:
 
 # ---------------------------------------------------------------- 装配
 
-def create_app(cfg: Config, bridge: Bridge, *, close_store_on_shutdown: bool = True) -> FastAPI:
+class CoachApiMount:
+    """把 `/coach-api/<x>` 交给教练 app 的 `/api/<x>`（**冻结的前端**请求的就是这个形状）。
+
+    ## 为什么不直接 `app.mount("/coach-api", coach_app)`（实测会 404）
+
+    冻结的前端只认一个前缀：`COACH_API_PREFIX + path`，而 `path` 是 `/sessions`、
+    `/meta`、`/runs/<id>/events`（**没有** `/api` 这一段）。反代时代这一次改写是 Caddy 干的
+    （`uri strip_prefix /coach-api` + `rewrite * /api{path}`）；**合成一个进程之后改写必须进进程**，
+    否则前端每一条请求都会 404，而且看起来像"教练没挂上"。
+
+    ## ⚠️ Starlette 1.x 的 `Mount` **不再改写 `scope["path"]`**
+
+    它把"剥掉的那段"体现在 `scope["root_path"]` 上（`root_path = 旧 root_path + 匹配前缀`），
+    子路由再相对 `root_path` 求 route path。所以这里不能读 `scope["path"]` 当剩余段，
+    要用 `get_route_path(scope)`（= `path` 去掉 `root_path` 前缀）。**这条是实测的**：
+    照旧写法（`scope["path"]` 直接拼）会得到 `/api/coach-api/auth/status` → 一路 404。
+
+    另外：`Mount` 的子 app **不会**跑自己的 lifespan（Starlette 只跑顶层 app 的那份），
+    所以教练的崩溃恢复 / 模型探测 / 关停清理由统一 lifespan 直接调
+    `coach.main.coach_lifespan(state)`。
+    """
+
+    def __init__(self, app) -> None:                     # noqa: ANN001 —— 教练的 FastAPI 应用
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:   # noqa: ANN001
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        rest = get_route_path(scope) or "/"
+        if not rest.startswith("/"):
+            rest = "/" + rest
+        rewritten = {**scope, "path": "/api" + rest,
+                     # 还原成挂载前的 root_path：教练 app 的路由是绝对路径（`/api/...`），
+                     # 让它带着 `/coach-api` 的 root_path 去匹配只会绕远（且 `url_for` 会算错）
+                     "root_path": scope.get("app_root_path", "") or ""}
+        raw = scope.get("raw_path")
+        if raw is not None:
+            rewritten["raw_path"] = b"/api" + raw
+        await self.app(rewritten, receive, send)
+
+
+def create_app(cfg: Config, bridge: Bridge, *, close_store_on_shutdown: bool = True,
+               coach_state=None) -> FastAPI:                   # noqa: ANN001
     """装配 FastAPI 应用（`cfg` 只为文档与签名完整；一切实际取值都在 `bridge` 上）。
 
     ⚠️ `redirect_slashes=False`：**尾斜杠不重定向**（契约 G1.4：`/api/state/` → 404 且无 Location）。
     ⚠️ `docs_url/redoc_url/openapi_url=None`：FastAPI 默认会多挂三个端点
     （`/docs`、`/redoc`、`/openapi.json`）—— 那是**多出来的端点**，端点集合是冻结的。
+    ⚠️ `coach_state` 非空 ⇒ 同一个进程里再挂 `/coach-api/*`（片 5 的单进程合流）。
     """
     app = FastAPI(
         title="math-drill", version="0.2.0",
@@ -152,15 +198,37 @@ def create_app(cfg: Config, bridge: Bridge, *, close_store_on_shutdown: bool = T
     app.add_middleware(DrillGateMiddleware, bridge=bridge, max_body=MAX_BODY_BYTES)
     app.add_middleware(RequestContextMiddleware)
 
-    if close_store_on_shutdown:
+    if coach_state is not None:
+        # ⚠️ 必须 `insert(0, ...)` 到路由表**最前面**：研数那条静态兜底路由是
+        #    `/{full_path:path}`（吃下一切路径），mount 追加在后面就永远匹配不到 ⇒
+        #    `/coach-api/*` 会全部变成 `404 {"error":"not_found"}`（且看起来像"没挂上"）。
+        from coach.api import create_app as create_coach_app
+
+        app.router.routes.insert(
+            0, Mount("/coach-api", app=CoachApiMount(create_coach_app(coach_state)))
+        )
+
+    if close_store_on_shutdown or coach_state is not None:
         @asynccontextmanager
         async def lifespan(_app: FastAPI):
-            # 关闭时把连接还干净（`Store.close()` 幂等；片 5 起这里还要收教练的引擎）
+            """统一 lifespan：教练的启动/关停 + 研数 store 的收尾。
+
+            ⚠️ 教练那半段**直接复用** `coach.main.coach_lifespan`（崩溃恢复、模型探测、
+            优雅关闭活跃 Run、还 http client、`engine.dispose()`）—— 统一进程里自己
+            再写一份的话，那些修复只会在一半路径上生效。
+            """
+            store_ctx = contextlib.nullcontext()
+            if coach_state is not None:
+                from coach.main import coach_lifespan
+
+                store_ctx = coach_lifespan(coach_state)(_app)
             try:
-                yield
+                async with store_ctx:                    # type: ignore[attr-defined]
+                    yield
             finally:
-                with contextlib.suppress(Exception):
-                    bridge.store.close()
+                if close_store_on_shutdown:
+                    with contextlib.suppress(Exception):
+                        bridge.store.close()
 
         app.router.lifespan_context = lifespan
 
@@ -178,26 +246,85 @@ def build(repo: Path | str = REPO, *, phase: str = "1") -> tuple[Config, Bridge]
     return cfg, Bridge(cfg, token, store, registry)
 
 
+async def build_coach_state(cfg: Config, bridge: Bridge):
+    """建教练的 `AppState`（**单进程合流**：`/coach-api/*` 用得上它）。
+
+    库文件是 `data_dir/coach.db` —— 与 `math-drill.db` **分开两个文件**：
+    两域各有自己的迁移账本（`schema_version` vs `PRAGMA user_version`）与并发假设
+    （前者一线程一连接 + `BEGIN IMMEDIATE`，后者 SQLAlchemy 异步池），
+    合表 = 两套迁移争一个版本号。
+
+    基线（`coach.api.build_state`）已经做了：异步引擎 + PRAGMA + `ensure_schema`
+    fail-closed 自检 + EventBus/EventLog/ActiveRunBuffer/RunManager。
+    这里再补三件**统一进程**必须做的事：
+
+      ① 鉴权配置（与教练独立进程**同一套语义**：口令 or 反代 `Remote-User`，
+         互斥、fail-closed；非 loopback 且没有任何凭据 ⇒ 拒启）
+      ② 研数工具挂**进程内适配器**（`bridge/coach_adapter.py`），不再是 HTTP 客户端
+      ③ `V2_*` 环境变量接线（上游/模型/密钥/额外头/探针/审批超时）——
+         **必须在 ② 之后**：注册工具会重置 `state.registry`，探针挂早了会被清掉
+    """
+    from coach.api import build_state
+    from coach.auth import (
+        AuthConfigError,
+        check_auth_config,
+        check_bind_safety,
+        read_access_token,
+        read_require_proxy_user,
+    )
+    from coach.main import apply_env_configuration
+    from bridge.coach_adapter import configure_coach_math_tools
+
+    state = await build_state(str(Path(cfg.data_dir) / "coach.db"))
+
+    try:
+        access_token = read_access_token()
+        require_proxy_user = read_require_proxy_user()
+        check_auth_config(access_token=access_token, require_proxy_user=require_proxy_user)
+        check_bind_safety(cfg.bind_host, access_token=access_token,
+                          trust_proxy_auth=False, require_proxy_user=require_proxy_user)
+    except AuthConfigError as exc:
+        # 只报配置问题本身（路径/八进制权限/歧义），不回显口令内容
+        raise SystemExit(f"教练侧鉴权配置有问题：{exc}") from None
+    state.access_token = access_token
+    state.require_proxy_user = require_proxy_user
+
+    detail = configure_coach_math_tools(state, bridge)
+    log.info("coach.math_tools", detail=detail)
+    apply_env_configuration(state)
+    return state
+
+
+async def amain() -> int:
+    """`main()` 的异步本体：**建 store/registry/教练状态 + 起 uvicorn 全在一个事件循环里**。"""
+    cfg, bridge = build()
+    coach_state = await build_coach_state(cfg, bridge)
+    app = create_app(cfg, bridge, coach_state=coach_state)
+    log.info("server.starting", host=cfg.bind_host, port=cfg.port,
+             modules=len(bridge.registry.loaded), static_root=str(bridge.static_root),
+             coach="mounted at /coach-api")
+    server = uvicorn.Server(uvicorn.Config(app, host=cfg.bind_host, port=cfg.port,
+                                           log_config=None, access_log=False))
+    await server.serve()
+    return 0
+
+
 def main() -> int:
     """进程入口：`python3 -m bridge.api`（绑定与端口只读 config/server.toml）。"""
     # ⚠️ **最早处**配置日志：之后的每一行（含 uvicorn 的）都要用同一套链。
     #    给 uvicorn 传 `log_config=None` 才不会被它的默认 logging 配置顶掉。
     configure_logging()
-    cfg, bridge = build()
-    app = create_app(cfg, bridge)
-    log.info("server.starting", host=cfg.bind_host, port=cfg.port,
-             modules=len(bridge.registry.loaded), static_root=str(bridge.static_root))
-    uvicorn.run(app, host=cfg.bind_host, port=cfg.port, log_config=None, access_log=False)
-    return 0
+    return asyncio.run(amain())
 
 
 #: 对外名字（**显式 re-export**：`dsh/README.md` 的离线命令按 `bridge.api.load_config /
 #: load_token / agent_value` 取；`tests/` 按 `Bridge` / `UserScopedStore` 取）。
 #: 写在这里而不是散落的 `noqa` 注释上：注释会被下一次编辑悄悄删掉，`__all__` 是声明。
 __all__ = [
-    "Bridge", "Config", "RateLimiter", "UserScopedStore",
-    "agent_value", "build", "configure_logging", "create_app", "install_exception_handlers",
-    "load_config", "load_token", "main", "session_value",
+    "Bridge", "CoachApiMount", "Config", "RateLimiter", "UserScopedStore",
+    "agent_value", "amain", "build", "build_coach_state", "configure_logging",
+    "create_app", "install_exception_handlers", "load_config", "load_token", "main",
+    "session_value",
 ]
 
 
