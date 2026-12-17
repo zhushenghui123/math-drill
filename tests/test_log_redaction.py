@@ -22,9 +22,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import dataclasses
 import io
 import json
+import structlog
 import sys
 import unittest
 import urllib.error
@@ -37,7 +40,7 @@ sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from bridge.api import Bridge, create_app, load_config  # noqa: E402
-from bridge.middleware import access_path  # noqa: E402
+from bridge.middleware import RequestContextMiddleware, access_path  # noqa: E402
 from coach.logging_setup import configure_logging  # noqa: E402
 from core.registry import Registry  # noqa: E402
 from core.store import Store  # noqa: E402
@@ -104,6 +107,89 @@ class AccessLogStreamCase(unittest.TestCase):
         self.assertTrue(any(row.get("event") == "http.access" and row.get("path") == "/setup"
                             for row in parsed),
                         f"缺一条结构化访问日志：{lines[:3]}")
+
+
+SFX_HEADER_TOKEN = "Bearer SECRETBEARER-not-a-real-secret"
+SFX_COOKIE_TOKEN = "md_session=SECRETCOOKIE-not-a-real-secret"
+
+
+async def _explode(scope, receive, send):           # noqa: ANN001, ANN202
+    """一个必然炸的 ASGI app：局部变量里就攥着带凭据的请求头（真实路由就是这样）。"""
+    secret = b"".join(v for k, v in scope.get("headers") or ()
+                      if k.lower() == b"cookie").decode("latin-1")
+    bearer = b"".join(v for k, v in scope.get("headers") or ()
+                      if k.lower() == b"authorization").decode("latin-1")
+    raise RuntimeError(f"boom from a test route ({len(secret)}/{len(bearer)} bytes)")
+
+
+class UnhandledErrorLogCase(unittest.TestCase):
+    """端到端：**未处理异常**的那条日志不得把请求凭据打出来。
+
+    缺陷原文（2026-12-17 架构师复核实测）：兜底 500 走 `log.exception(...)` ——
+    异常**对象**交给渲染器。而 structlog 的默认配置里 `ConsoleRenderer` 的
+    `exception_formatter` 是 `RichTracebackFormatter(show_locals=True)`：
+    它会把 traceback 每一帧的**局部变量**整个 dump 出来。真实路由的栈帧里有
+    `scope` / `request`，于是 `Cookie: md_session=…`、`Authorization: Bearer …`
+    明文落进日志流（实测一次异常约 1MB，含 `b'md_session=…'`）。
+
+    两条修法缺一不可：
+      1. `bridge/middleware.py` 不再把异常对象交给渲染器，只写
+         `traceback.format_exc()` 那个**字符串**（stdlib 的格式化结果里没有局部变量）；
+      2. `coach/logging_setup.py` 的控制台渲染器改用 `plain_traceback`，从渲染器层面
+         掐死 rich 的 `show_locals`（万一将来别处又传了异常对象）。
+
+    三个 subtest 对应三条真实路径：
+      · `console` / `json` = 走过 `configure_logging()` 的生产形态；
+      · `default`      = **从没调过** `configure_logging()` 的裸 structlog 默认链
+        （这正是 `unittest discover` 里那条 1MB dump 的实际来源）。
+    """
+
+    def _drive(self, fmt: str) -> str:
+        buf = io.StringIO()
+        scope = {
+            "type": "http", "method": "GET", "path": "/api/state",
+            "raw_path": b"/api/state", "root_path": "", "query_string": b"",
+            "scheme": "http", "http_version": "1.1",
+            "client": ("127.0.0.1", 51234), "server": ("127.0.0.1", 8081),
+            "headers": [
+                (b"host", b"127.0.0.1:8081"),
+                (b"cookie", SFX_COOKIE_TOKEN.encode("latin-1")),
+                (b"authorization", SFX_HEADER_TOKEN.encode("latin-1")),
+            ],
+        }
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            return None
+
+        app = RequestContextMiddleware(_explode)
+        if fmt == "default":
+            structlog.reset_defaults()                 # 裸默认链（rich + show_locals）
+            self.addCleanup(structlog.reset_defaults)
+            with contextlib.redirect_stdout(buf):
+                asyncio.run(app(scope, receive, send))
+        else:
+            configure_logging(fmt=fmt, stream=buf)
+            self.addCleanup(configure_logging)
+            asyncio.run(app(scope, receive, send))
+        return buf.getvalue()
+
+    def test_credentials_never_in_unhandled_error_log(self):
+        for fmt in ("console", "json", "default"):
+            with self.subTest(fmt=fmt):
+                out = self._drive(fmt)
+                self.assertIn("http.unhandled", out, f"缺一条未处理异常日志：{out[:400]}")
+                self.assertNotIn("SECRETCOOKIE", out,
+                                 f"cookie 明文进了日志流（{fmt}）：{out[:400]}")
+                self.assertNotIn("SECRETBEARER", out,
+                                 f"Bearer 明文进了日志流（{fmt}）：{out[:400]}")
+                self.assertNotIn("md_session=", out,
+                                 f"cookie 键名+值进了日志流（{fmt}）：{out[:400]}")
+                # locals dump 会把整个栈帧摊开 —— 正常一条异常日志是几百字符量级
+                self.assertLess(len(out), 20000,
+                                f"异常日志异常巨大（{len(out)} 字符，像是 locals dump）")
 
 
 if __name__ == "__main__":

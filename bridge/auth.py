@@ -163,13 +163,16 @@ def resolve_principal(
         return Principal("browser", "owner", "ip:" + ctx.client_ip)
 
     # ③ 服务间 Bearer（旧的实例级那把归 owner + 每人一把的 agent_creds）
-    if bearer and (hmac.compare_digest(bearer, agent_value_) or user_of_agent_cred(bearer)):
-        who = user_of_agent_cred(bearer)
-        identity = "agent"
-        # 桶键用**请求里实际带的那把**凭据做哈希 ⇒ 每人一个桶
-        #（否则所有人共用一个桶、互相挤额度）；表内**不存凭据原文**。
-        return Principal(identity, _map_owner(who, owner_user) if who else "owner",
-                         "agent:" + _hash_bucket(bearer))
+    if bearer:
+        # ⚠️ 先比实例级那把：命中即 owner，**零次查库**。旧写法把 `user_of_agent_cred()`
+        #    在 `or` 里调一次、在取 `who` 时又调一次 —— 每请求两条 SQL 打同一张表，
+        #    而且实例级那把也要白查一次库才知道自己不在表里。这里**最多一次**。
+        matched = hmac.compare_digest(bearer, agent_value_)
+        who = "owner" if matched else (user_of_agent_cred(bearer) or "")
+        if matched or who:
+            # 桶键用**请求里实际带的那把**凭据做哈希 ⇒ 每人一个桶
+            #（否则所有人共用一个桶、互相挤额度）；表内**不存凭据原文**。
+            return Principal("agent", _map_owner(who, owner_user), "agent:" + _hash_bucket(bearer))
 
     # ④ 其余一律匿名（回落 IP 桶）
     return Principal("anon", "owner", "ip:" + ctx.client_ip)

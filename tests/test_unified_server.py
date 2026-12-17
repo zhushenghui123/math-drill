@@ -317,6 +317,55 @@ class UnifiedCase(unittest.IsolatedAsyncioTestCase):
                          f"SSE 进行中研数端点必须照常 200，实际 {drill_statuses}")
 
 
+class CoachMountRewriteCase(unittest.IsolatedAsyncioTestCase):
+    """`CoachApiMount` 的**路径改写**：`path` 与 `raw_path` 必须一起改对。
+
+    缺陷原文（2026-12-17 架构师复核）：Starlette 1.x 的 `Mount` 不改写 `raw_path`
+    （和 `path` 一样，前缀留在 `root_path` 里）。旧写法 `b"/api" + raw` 于是拼出
+    `b"/api/coach-api/auth/status"` —— `path` 对了、`raw_path` 错位；任何按
+    `raw_path`（ASGI 访问日志 / 代理 / 编码还原）读路径的组件都看到一串不存在的路径。
+    """
+
+    async def _rewrite(self, scope: dict) -> dict:
+        from bridge.api import CoachApiMount
+
+        seen: dict = {}
+
+        async def capture(child_scope, receive, send):   # noqa: ANN001, ANN202
+            seen.update(child_scope)
+
+        await CoachApiMount(capture)(scope, None, None)
+        return seen
+
+    @staticmethod
+    def _scope(path: str, raw: bytes) -> dict:
+        return {"type": "http", "method": "GET", "path": path, "raw_path": raw,
+                "root_path": "/coach-api", "app_root_path": "", "headers": []}
+
+    async def test_plain_path(self):
+        got = await self._rewrite(self._scope("/coach-api/auth/status",
+                                              b"/coach-api/auth/status"))
+        self.assertEqual(got["path"], "/api/auth/status")
+        self.assertEqual(got["raw_path"], b"/api/auth/status",
+                         "raw_path 里还留着 /coach-api 前缀 ⇒ 拼成了 /api/coach-api/…")
+        self.assertNotIn(b"/coach-api", got["raw_path"])
+        self.assertEqual(got["root_path"], "")
+
+    async def test_percent_encoded_path(self):
+        """编码路径：`%20` 等**编码形态**必须原样留在 `raw_path` 里（不能被二次改写）。"""
+        got = await self._rewrite(self._scope("/coach-api/sessions/a b/c%2Fd",
+                                              b"/coach-api/sessions/a%20b/c%2Fd"))
+        self.assertEqual(got["path"], "/api/sessions/a b/c%2Fd")
+        self.assertEqual(got["raw_path"], b"/api/sessions/a%20b/c%2Fd")
+        self.assertLessEqual(got["raw_path"].count(b"/coach-api"), 0)
+
+    async def test_bare_mount_prefix(self):
+        """`/coach-api` 本体（剩余段为空）→ `/api/`。"""
+        got = await self._rewrite(self._scope("/coach-api", b"/coach-api"))
+        self.assertEqual(got["path"], "/api/")
+        self.assertEqual(got["raw_path"], b"/api/")
+
+
 class UnifiedProcessCase(unittest.TestCase):
     """④ 真进程 + **真 SIGTERM**：优雅停机、退出码 0、不留僵尸。"""
 
@@ -353,9 +402,17 @@ class UnifiedProcessCase(unittest.TestCase):
         self.assertIn("Application shutdown complete", srv.tail_log(60),
                       "优雅收尾没跑完（lifespan 的 shutdown 没被执行）")
         self.assertIsNotNone(srv.proc.poll(), "进程必须真的退出（不许留僵尸）")
-        self.assertFalse(Path(f"/proc/{srv.proc.pid}").exists()
-                         and not Path(f"/proc/{srv.proc.pid}/stat").exists(),
-                         "进程退出后 /proc 条目应消失（僵尸会被 init 收，但这里先确认）")
+        # ⚠️ 原来的写法是 `assertFalse(条目存在 and 且 stat 不存在)` —— 两个条件里
+        #    第二个只要为假，整个表达式就恒假 ⇒ **永真假断言**（僵尸照样绿）。
+        #    真判据是"`wait()` 已经把子进程回收掉 ⇒ `/proc/<pid>` 整个消失"；
+        #    内核回收有短尾延迟，所以给它 <=5s 的窗口再判死。
+        proc_dir = Path(f"/proc/{srv.proc.pid}")
+        for _ in range(50):
+            if not proc_dir.exists():
+                break
+            time.sleep(0.1)
+        self.assertFalse(proc_dir.exists(),
+                         f"/proc/{srv.proc.pid} 还在（子进程没被回收 / 留了僵尸）")
         log = srv.tail_log(80)
         self.assertNotIn("Traceback", log, f"关停路径不该有未处理异常：{log}")
 

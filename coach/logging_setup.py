@@ -75,7 +75,14 @@ def configure_logging(
     renderer: Any = (
         structlog.processors.JSONRenderer(ensure_ascii=False)
         if want_json(fmt, stream=stream)
-        else structlog.dev.ConsoleRenderer(colors=False)
+        # ⚠️ `exception_formatter=structlog.dev.plain_traceback` 是**安全项**，不是口味：
+        #    ConsoleRenderer 的默认 exception_formatter 是 rich 的
+        #    `RichTracebackFormatter(show_locals=True)` —— 它会把 traceback 每一帧的
+        #    **局部变量**打出来。HTTP 中间件的栈帧局部变量里有 `scope`（带 cookie /
+        #    Authorization 头），于是任何一次未处理异常都能把凭据明文写进日志
+        #    （实测约 1MB）。`plain_traceback` 只输出栈帧与行号，永远没有 locals。
+        else structlog.dev.ConsoleRenderer(
+            colors=False, exception_formatter=structlog.dev.plain_traceback)
     )
 
     structlog.configure(

@@ -20,7 +20,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from bridge.api import Bridge  # noqa: E402
-from bridge.auth import AuthContext  # noqa: E402
+from bridge.auth import AuthContext, resolve_principal  # noqa: E402
 from core.store import SCHEMA_VERSION, Store  # noqa: E402
 
 
@@ -98,6 +98,47 @@ class AgentCredCase(unittest.TestCase):
             self.assertTrue(all(k.startswith("agent:") and len(k) == len("agent:") + 16
                                 for k in (k_alice, k_bob, k_legacy)), "桶键只含哈希前缀")
             st.close()
+
+
+class SingleLookupCase(unittest.TestCase):
+    """每请求**最多查一次** `agent_creds`（2026-12-17 回归钉）。
+
+    缺陷原文：`resolve_principal` 写成
+    `if bearer and (compare_digest(...) or user_of_agent_cred(bearer)): who = user_of_agent_cred(bearer)` ——
+    短路的 `or` 命中不了时先查一次、取 `who` 又查一次；实例级那把凭据更是**白查一次库**
+    才知道自己不在表里。每请求两条 SQL 打同一张表，纯属多余。
+    现在：实例级命中 ⇒ **零次**查库；其余 ⇒ 恰好**一次**。
+    """
+
+    def _count(self, bearer: str) -> tuple[object, list[str]]:
+        calls: list[str] = []
+
+        def lookup(cred: str):
+            calls.append(cred)
+            return "alice" if cred == "CRED-ALICE" else None
+
+        principal = resolve_principal(
+            _ctx(bearer=bearer), cookie_name="md_session", cookie_value="session-value",
+            agent_value_="legacy-instance-cred", user_of_agent_cred=lookup,
+            owner_user="zhu")
+        return principal, calls
+
+    def test_instance_cred_does_no_lookup(self):
+        principal, calls = self._count("legacy-instance-cred")
+        self.assertEqual(calls, [], "实例级凭据不该碰 agent_creds 表（0 次查询）")
+        self.assertEqual((principal.identity, principal.user), ("agent", "owner"))
+        self.assertTrue(principal.bucket.startswith("agent:"))
+
+    def test_per_user_cred_looks_up_exactly_once(self):
+        principal, calls = self._count("CRED-ALICE")
+        self.assertEqual(calls, ["CRED-ALICE"], "每人一把的凭据恰好查一次库")
+        self.assertEqual((principal.identity, principal.user), ("agent", "alice"))
+
+    def test_unknown_bearer_looks_up_once_then_is_anon(self):
+        principal, calls = self._count("NOPE")
+        self.assertEqual(len(calls), 1, "不认的凭据查一次就该收手（不是两次）")
+        self.assertEqual(principal.identity, "anon")
+        self.assertTrue(principal.bucket.startswith("ip:"))
 
 
 if __name__ == "__main__":

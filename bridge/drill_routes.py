@@ -208,7 +208,17 @@ def build_router(bridge: Bridge) -> APIRouter:
     # ---------------------------------------------------------------- 静态面（放最后）
     @r.api_route("/{full_path:path}", methods=DRILL_METHODS, include_in_schema=False)
     def static_or_404(full_path: str, request: Request) -> Response:   # noqa: ANN202
-        """静态面（匿名可读）。**无 SPA history fallback**：缺失文件就是 404 JSON。"""
+        """静态面（匿名可读）。**无 SPA history fallback**：缺失文件就是 404 JSON。
+
+        ⚠️ `api/` 与 `m/` 这两个前缀**在进静态解析之前**就掐成 404：
+        它们是 API 命名空间，没有任何"文件"长在那儿。少了这道闸，未知的
+        `/api/<随便什么>` 会掉进静态面 —— 于是同一个不存在的路径，带 dotfile 时
+        回 `403 forbidden`（`.env`）、静态根里恰好有个 `api/` 目录时甚至**真的被端出来**；
+        而旧实现的语义是**一律 `404 {"error":"not_found"}`**（契约 G1.5 逐条咬这一条）。
+        注意只掐"未知的"：`/api/state` 这些自有端点在上面已经被精确路由接走了。
+        """
+        if full_path.startswith(("api/", "m/")):
+            return json_response(HTTPStatus.NOT_FOUND, {"error": "not_found"})
         fp, status = bridge.site.resolve("/" + full_path)
         if status != HTTPStatus.OK or fp is None:
             return json_response(

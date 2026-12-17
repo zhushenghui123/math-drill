@@ -201,8 +201,24 @@ def _child_env() -> dict[str, str]:
     return {"PYTHONNOUSERSITE": "1"}
 
 
+def _release_transport(proc: asyncio.subprocess.Process) -> None:
+    """显式释放子进程 transport 的管道（Python 3.12 上**没有** `Process.close()`）。
+
+    不显式关的后果：transport 只能等 GC 里的 `BaseSubprocessTransport.__del__`
+    去关管道，而那时事件循环往往**已经关了** ⇒
+    `RuntimeError: Event loop is closed`，在 pytest 下就是一条
+    `PytestUnraisableExceptionWarning`（3.12 有、3.14 无 —— `Process.close()`
+    是 3.13 才加的）。
+    """
+    transport = getattr(proc, "_transport", None)
+    if transport is None:
+        return
+    with contextlib.suppress(Exception):
+        transport.close()
+
+
 async def _terminate(proc: asyncio.subprocess.Process) -> None:
-    """**整组**强杀 + 回收。
+    """**整组**强杀 + 回收 + 释放管道。
 
     ⚠️ `os.killpg(proc.pid, SIGKILL)` 而不是 `proc.kill()`：
     `start_new_session=True` 让子进程成为进程组长（pgid == pid），
@@ -210,11 +226,13 @@ async def _terminate(proc: asyncio.subprocess.Process) -> None:
     也会一起死。只 kill 主 pid 会留下孤儿 CPU 进程。
     """
     if proc.returncode is not None:
-        return  # 已经死了就别再杀（pid 可能已被复用）
+        _release_transport(proc)      # 已经死了就别再杀（pid 可能已被复用）
+        return
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(proc.pid, signal.SIGKILL)
     with contextlib.suppress(Exception):
         await asyncio.wait_for(proc.wait(), timeout=2.0)
+    _release_transport(proc)
 
 
 async def _read_bounded(stream: asyncio.StreamReader, limit: int) -> tuple[bytes, bool]:

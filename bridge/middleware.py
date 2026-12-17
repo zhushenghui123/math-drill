@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+import traceback
 import uuid
 from typing import Any, Awaitable, Callable, MutableMapping
 
@@ -68,8 +69,14 @@ def json_bytes(body: Any) -> bytes:
 
 def json_response(status: int, body: Any, *,
                   headers: dict[str, str] | None = None) -> Response:
-    """研数侧唯一的 JSON 响应构造器（固定 `application/json; charset=utf-8`）。"""
-    return Response(content=json_bytes(body), status_code=status,
+    """研数侧唯一的 JSON 响应构造器（固定 `application/json; charset=utf-8`）。
+
+    ⚠️ `int(status)` 不是洁癖：调用点传的多半是 `HTTPStatus.NOT_FOUND` 这类**枚举**，
+    它是 `int` 的子类 ⇒ 一路活到 `http.response.start` 的 `status`，于是访问日志里
+    打出 `status=<HTTPStatus.NOT_FOUND: 404>`（结构化日志的消费方拿到的是个 repr 串，
+    按数字过滤/聚合直接失效）。在**唯一**构造器上归一到 `int` 是一处治完。
+    """
+    return Response(content=json_bytes(body), status_code=int(status),
                     media_type=JSON_CT, headers=headers)
 
 
@@ -218,13 +225,21 @@ class RequestContextMiddleware:
         try:
             await self.app(scope, receive, send_wrapper)
         except Exception:                       # noqa: BLE001 —— 兜底就是它的职责
-            self.log.exception("http.unhandled", method=method, path=path, request_id=rid)
+            # ⚠️ **绝不 `log.exception(...)`**：那会把异常对象（连同 traceback）交给
+            #    渲染器。structlog 默认链里 `ConsoleRenderer` 的 exception_formatter 是
+            #    `RichTracebackFormatter(show_locals=True)` —— 它 dump 栈帧的**局部变量**，
+            #    而这里的局部变量就是 `scope`（含 `Cookie: md_session=…` /
+            #    `Authorization: Bearer …`）：实测一次异常刷出约 1MB 的凭据明文。
+            #    `traceback.format_exc()` 的**字符串**里没有局部变量 ⇒ 只带栈与行号。
+            self.log.error("http.unhandled", method=method, path=path, request_id=rid,
+                           trace=traceback.format_exc())
             if not seen["started"]:
                 # 还没发过头 ⇒ 还能给一个合规的 500（已发过头时**绝不能**再发第二个响应）
                 await json_response(500, {"error": "internal"})(scope, receive, send_wrapper)
         finally:
             self.log.info(
-                "http.access", method=method, path=path, status=seen["status"],
+                "http.access", method=method, path=path,
+                status=seen["status"] if seen["status"] is None else int(seen["status"]),
                 duration_ms=round((time.perf_counter() - started) * 1000.0, 3),
                 request_id=rid,
             )

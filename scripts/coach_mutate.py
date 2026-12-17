@@ -573,11 +573,13 @@ MUTATIONS: list[tuple[str, str, pathlib.Path, str, str, list[str]]] = [
         "Phase B：验算子进程超时后不杀进程组（留下孤儿 CPU 进程）",
         SYMPY,
         """    if proc.returncode is not None:
-        return  # 已经死了就别再杀（pid 可能已被复用）
+        _release_transport(proc)      # 已经死了就别再杀（pid 可能已被复用）
+        return
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(proc.pid, signal.SIGKILL)
     with contextlib.suppress(Exception):
-        await asyncio.wait_for(proc.wait(), timeout=2.0)""",
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+    _release_transport(proc)""",
         """    return""",
         ["tests/coach/test_sympy_tool.py::test_timeout_kills_the_child_and_leaves_no_process"],
     ),

@@ -162,13 +162,25 @@ class CoachApiMount:
         rest = get_route_path(scope) or "/"
         if not rest.startswith("/"):
             rest = "/" + rest
+        # `root_path` 就是 Mount 匹配到的那个前缀（本案 = `/coach-api`）；`raw_path` 的
+        # 剥法必须与 `path` 完全一致，否则两者错位。
+        root_path = scope.get("root_path", "") or ""
         rewritten = {**scope, "path": "/api" + rest,
                      # 还原成挂载前的 root_path：教练 app 的路由是绝对路径（`/api/...`），
                      # 让它带着 `/coach-api` 的 root_path 去匹配只会绕远（且 `url_for` 会算错）
                      "root_path": scope.get("app_root_path", "") or ""}
         raw = scope.get("raw_path")
         if raw is not None:
-            rewritten["raw_path"] = b"/api" + raw
+            # ⚠️ Starlette 1.x 的 `Mount` **也不改写 `raw_path`**（与 `path` 同一条实测）：
+            #    它还是 `b"/coach-api/auth/status"`，直接 `b"/api" + raw` 会拼成
+            #    `b"/api/coach-api/auth/status"` —— `path` 对了、`raw_path` 错位。
+            #    先剥前缀再拼。`raw_path` 是**已编码**字节，所以剥的是前缀的字节形态，
+            #    尾部（`%20` 等编码）原样保留。
+            prefix = root_path.encode("latin-1")
+            tail = raw[len(prefix):] if prefix and raw.startswith(prefix) else raw
+            # 剩余段为空时 `path` 被补了个 `/`（`rest or "/"`）—— `raw_path` 跟着补，
+            # 否则 `raw_path` 与 `path` 在这一处又不一致
+            rewritten["raw_path"] = b"/api" + (tail or b"/")
         await self.app(rewritten, receive, send)
 
 

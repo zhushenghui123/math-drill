@@ -304,6 +304,33 @@ class APITestCase(ServerCase):
         with self.assertRaises(RuntimeError):
             Bridge(cfg, self.token, self.store, self.registry)
 
+    def test_03g_unknown_api_paths_never_fall_through_to_static(self) -> None:
+        """未知的 `/api/*` 一律 `404 not_found` —— **不许穿透到静态面**（2026-12-17 回归钉）。
+
+        缺陷原文（架构师复核）：静态兜底路由 `/{full_path:path}` 会吃下**所有**路径，
+        所以 `/api/<未知>` 也走静态解析。后果两档：
+          · 静态根里恰好有个 `api/` 目录（或将来加了）⇒ **文件真被端出来**（穿透）；
+          · `/api/.env` 这种名字 ⇒ 静态面按 dotfile 规则回 **403 forbidden**，
+            而旧实现的语义是 `404 not_found`（同一条不存在的路径不该有两种答复）。
+        用例**故意**在静态根下造一个 `api/` 目录 + 一个真文件，否则这条会被假阴性放过。
+        """
+        leak = self.static_dir / "api"
+        (leak / "sub").mkdir(parents=True, exist_ok=True)
+        (leak / "leak.txt").write_text("SHOULD-NOT-BE-SERVED", encoding="utf-8")
+        (leak / ".env").write_text("SECRET=1", encoding="utf-8")
+
+        for path in ("/api/leak.txt", "/api/sub/leak.txt", "/api/.env", "/api/nope",
+                     "/api/state/deeper"):
+            with self.subTest(path=path):
+                status, body, _ = _req(self.url(path), cookie=self.cookie)
+                self.assertEqual(status, 404, f"{path} 必须 404（不是 403、更不是 200）")
+                self.assertEqual(body.get("error"), "not_found", f"{path} 的错误体形状也钉住")
+                self.assertNotIn("SHOULD-NOT-BE-SERVED", json.dumps(body))
+
+        # 顺带确认这道闸**没把静态面本身弄坏**：`/assets/*` 照旧 200
+        status, _, _ = _req(self.url("/assets/app-test1234.js"), cookie=self.cookie)
+        self.assertEqual(status, 200, "别把正常静态资源一起掐死")
+
     # ---- ③ /setup
     def test_04_setup_wrong_token_then_rate_limited(self) -> None:
         for i in range(self.setup_max_failures):
