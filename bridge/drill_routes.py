@@ -1,0 +1,223 @@
+"""bridge/drill_routes.py —— 研数 HTTP 面的路由（把 HTTP 细节翻成对 service 的调用）。
+
+## 路由表（与 §11.5 的端点集合一一对应；**一个字段都没多**）
+
+    /setup                                 引导端点（唯一不过凭据门；只计失败）
+    /api/state      GET|HEAD · POST|PUT    blob 读 / 版本仲裁写（ADR-002）
+    /api/daily      GET|HEAD               当日题单（answer/analysis 只给 browser）
+    /api/kp         GET|HEAD               考点目录
+    /api/attempts   GET|HEAD               做题聚合（复盘用）
+    /api/judge      POST                   判分 + 落库（ADR-003 / ADR-007）
+    /m/<模块>/<rpc> GET|HEAD|POST|PUT       模块 rpc（入参 = body ⊕ query）
+    <其余>          GET|HEAD|POST|PUT       静态面（匿名可读）
+
+## 三条实现上的硬约束（踩过的坑，别改回去）
+
+1. **端点全是同步 `def`**：它们调的是同步的 `Store`（`sqlite3` + `threading.local`）。
+   FastAPI 把 `def` 端点丢进 AnyIO 线程池；写成 `async def` 会在事件循环里阻塞
+   整个进程（片 5 之后同一进程里还有 SSE 流，阻塞的代价是"教练卡住"）。
+2. **不许用 pydantic 请求模型**：FastAPI 的校验发生在**读体之后**、且失败返回 **422**。
+   而契约要求「429 → 401 → 400」且这一面**永远不出 422**：`POST /api/judge` 带坏 JSON
+   要得到 400 `malformed_request`（`G2.2` / `G6.8`）。所以体一律由闸门缓冲成字节，
+   这里自己 `json.loads` —— 与旧 `_read_json()` 逐字等价。
+3. **`POST /api/state` 缺 `base_version` 视为 -1**（不是 0、不是 400）⇒ 与库里 v0 不符
+   ⇒ **409**（`G5.2`，实测校正过的旧假设）。
+
+## 方法不对为什么是 404 而不是 405
+
+旧实现是手写 `if method == "GET"` 判断，方法不对就落到末尾的
+`404 {"error":"not_found"}`。Starlette 的默认行为是 **405 + `Allow` 头**。
+契约把这条咬住了（`G1.1` `POST /api/kp` → 404），所以 `bridge/api.py` 里装了
+一个 `StarletteHTTPException` 处理器把 405 折成 404（见 `install_exception_handlers`）。
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+from http import HTTPStatus
+from urllib.parse import parse_qs
+
+from fastapi import APIRouter, Request
+from fastapi.responses import Response
+
+from bridge.middleware import JSON_CT, MalformedRequest, json_response
+from bridge.service import Bridge, UserScopedStore
+from core.store import ConflictError
+from contracts.answer_types import ErrorCode
+
+#: 研数面接受的方法（`BaseHTTPRequestHandler` 当年只实现了这四个：do_GET/HEAD/POST/PUT）。
+#: 其余（DELETE / PATCH / OPTIONS）在旧实现里由标准库回 501 纯文本；新实现落到 404 JSON。
+DRILL_METHODS = ["GET", "HEAD", "POST", "PUT"]
+READ_METHODS = ["GET", "HEAD"]
+WRITE_METHODS = ["POST", "PUT"]
+
+
+def _principal(request: Request):
+    return request.state.principal
+
+
+def parse_json_payload(request: Request) -> dict:
+    """读闸门缓冲的请求体 → dict（`G6.7` 空体当 `{}`、`G6.8` 坏 JSON → 400）。
+
+    ⚠️ 体是 `DrillGateMiddleware` 读好放进 `scope["state"]` 的：同步端点不能
+    `await request.body()`，而让 FastAPI 去解析 body 会把 400/401 的次序搞反。
+    """
+    raw: bytes = request.state.raw_body
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        # **不许静默当空对象**（旧行为会把"客户端发错格式"变成"服务端说缺参数"，两边都糊涂）
+        raise MalformedRequest("请求体不是合法 JSON") from None
+    if not isinstance(parsed, dict):
+        raise MalformedRequest("请求体不是合法 JSON")
+    return parsed
+
+
+def build_router(bridge: Bridge) -> APIRouter:
+    """按 wire 契约挂上研数的全部端点（顺序即匹配优先级）。"""
+    r = APIRouter()
+
+    # ---------------------------------------------------------------- /setup
+    @r.api_route("/setup", methods=DRILL_METHODS, include_in_schema=False)
+    def setup(request: Request) -> Response:          # noqa: ANN202
+        """引导端点（唯一不过凭据门）：正确 token → 302 + cookie；错就只计失败次数。
+
+        锁定期内**正确 token 也 429**（`G4.5`）—— 次序是"先看锁、再看 token"。
+        """
+        b = bridge
+        ip = request.client.host if request.client else ""
+        if b.limiter.blocked_setup(ip):
+            return json_response(HTTPStatus.TOO_MANY_REQUESTS, {"error": "rate_limited"})
+        given = (parse_qs(request.url.query).get("t") or [""])[0]
+        if given and hmac.compare_digest(given, b.token):
+            b.limiter.clear_setup(ip)
+            return json_response(
+                HTTPStatus.FOUND, {"ok": True},
+                headers={"Location": "/", "Set-Cookie": b.cookie_header()},
+            )
+        b.limiter.record_setup_failure(ip)
+        return json_response(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+
+    # ---------------------------------------------------------------- /api/state
+    @r.api_route("/api/state", methods=READ_METHODS, include_in_schema=False)
+    def api_state_get(request: Request) -> Response:  # noqa: ANN202
+        return json_response(HTTPStatus.OK, bridge.store.get_blob(_principal(request).user))
+
+    @r.api_route("/api/state", methods=WRITE_METHODS, include_in_schema=False)
+    def api_state_put(request: Request) -> Response:  # noqa: ANN202
+        """版本仲裁写：`base_version` 与库里不符 → **409 + latest**（blob_merge 契约）。"""
+        user = _principal(request).user
+        payload = parse_json_payload(request)
+        try:
+            blob = bridge.store.put_blob(payload.get("base_version", -1),
+                                         payload.get("data", {}), user=user)
+        except ConflictError as exc:
+            return json_response(HTTPStatus.CONFLICT,
+                                 {"error": "conflict", "latest": exc.latest})
+        return json_response(HTTPStatus.OK, blob)
+
+    # ---------------------------------------------------------------- /api/daily
+    @r.api_route("/api/daily", methods=READ_METHODS, include_in_schema=False)
+    def api_daily(request: Request) -> Response:      # noqa: ANN202
+        """当日题单。
+
+        ⚠️ **答案分层就写死在这一行**：`with_answer = (identity == "browser")`。
+        判据是 fail-closed 的（只有已验证的浏览器会话拿得到 answer/analysis），
+        且**不提供任何查询参数覆盖** —— agent 无法自行索取答案（ADR-016 决策 4）。
+        """
+        principal = _principal(request)
+        user = principal.user
+        blob = bridge.store.get_blob(user)
+        with_answer = principal.identity == "browser"
+        return json_response(HTTPStatus.OK, {
+            "server_version": blob["server_version"],
+            "daily": blob["data"].get("daily"),
+            "plan": bridge.daily_plan_meta(user=user),
+            "questions": bridge.daily_questions(with_answer=with_answer, user=user),
+        })
+
+    # ---------------------------------------------------------------- /api/kp
+    @r.api_route("/api/kp", methods=READ_METHODS, include_in_schema=False)
+    def api_kp(request: Request) -> Response:         # noqa: ANN202
+        """考点目录（把 kid 翻译成人话）。纯目录，无题目正文（ADR-016 决策 1）。"""
+        return json_response(HTTPStatus.OK, {"schemaVersion": 1, "items": bridge.store.list_kp()})
+
+    # ---------------------------------------------------------------- /api/attempts
+    @r.api_route("/api/attempts", methods=READ_METHODS, include_in_schema=False)
+    def api_attempts(request: Request) -> Response:   # noqa: ANN202
+        """做题聚合（复盘用）。只回判定结果与题号/考点，**不回 stem/answer/analysis**。"""
+        query = parse_qs(request.url.query)
+        try:
+            days = max(1, min(365, int((query.get("days") or ["30"])[0])))
+            limit = max(1, min(500, int((query.get("limit") or ["200"])[0])))
+        except ValueError:
+            return json_response(HTTPStatus.BAD_REQUEST,
+                                 {"error": ErrorCode.MALFORMED_REQUEST.value,
+                                  "message": "days/limit 必须是整数"})
+        return json_response(HTTPStatus.OK,
+                            bridge.attempts_summary(days=days, limit=limit,
+                                                    user=_principal(request).user))
+
+    # ---------------------------------------------------------------- /api/judge
+    @r.api_route("/api/judge", methods=["POST"], include_in_schema=False)
+    def api_judge(request: Request) -> Response:      # noqa: ANN202
+        status, body = bridge.judge_request(parse_json_payload(request),
+                                            user=_principal(request).user)
+        return json_response(int(status), body)
+
+    # ---------------------------------------------------------------- /m/<模块>/<rpc>
+    @r.api_route("/m/{rest:path}", methods=DRILL_METHODS, include_in_schema=False)
+    def module_rpc(rest: str, request: Request) -> Response:   # noqa: ANN202
+        """模块 rpc：URL 元数必须**恰好 3**（`m` / 模块名 / rpc）。
+
+        入参 = JSON body **⊕** 查询串（ADR-017 决策 6）：同名**查询串优先**，
+        重复键取**末值**；空体当 `{}`。⚠️ URL 的根段是 `m`，而装载器的键是
+        `modules/<名>`（**两者不是同一个字符串** —— 旧实现直接拼 `m/<名>`，
+        于是任何模块 rpc 都 404；ADR-017 决策 7）。
+        """
+        parts = [p for p in request.url.path.split("/") if p]
+        if len(parts) != 3:
+            return json_response(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+        _, name, rpc = parts
+        payload = parse_json_payload(request)
+        payload.update({k: v[-1] for k, v in parse_qs(request.url.query).items() if v})
+        # 把"当前是谁"交给模块（保留键 `_user`）——放在合并之后 ⇒ **客户端传同名值会被覆盖**，
+        # 不能靠它冒充别人。模块（ADR-022 的 feedback）需要它做归属。
+        user = _principal(request).user
+        payload["_user"] = user
+
+        key = next((k for k in (f"modules/{name}", f"generators/{name}")
+                    if k in bridge.registry.loaded), f"modules/{name}")
+        try:
+            out = bridge.registry.dispatch(key, rpc, payload,
+                                          ctx=UserScopedStore(bridge.store, user))
+        except KeyError as exc:
+            return json_response(HTTPStatus.NOT_FOUND,
+                                 {"error": "no_such_rpc", "message": str(exc)})
+        except ValueError as exc:
+            # 模块用 ValueError 表示"入参不合法"（ADR-018 起有写 rpc，需要 400 这个档位：
+            # 没有它，模块一抛错就没人接，连接被直接掐掉，调用方看不到任何原因）
+            return json_response(HTTPStatus.BAD_REQUEST,
+                                 {"error": ErrorCode.MALFORMED_REQUEST.value,
+                                  "message": str(exc)})
+        return json_response(HTTPStatus.OK, out if isinstance(out, dict) else {"result": out})
+
+    # ---------------------------------------------------------------- 静态面（放最后）
+    @r.api_route("/{full_path:path}", methods=DRILL_METHODS, include_in_schema=False)
+    def static_or_404(full_path: str, request: Request) -> Response:   # noqa: ANN202
+        """静态面（匿名可读）。**无 SPA history fallback**：缺失文件就是 404 JSON。"""
+        fp, status = bridge.site.resolve("/" + full_path)
+        if status != HTTPStatus.OK or fp is None:
+            return json_response(
+                int(status),
+                {"error": "forbidden" if status == HTTPStatus.FORBIDDEN else "not_found"},
+            )
+        return bridge.site.response(fp)
+
+    return r
+
+
+__all__ = ["JSON_CT", "build_router", "parse_json_payload"]
