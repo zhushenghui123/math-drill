@@ -801,7 +801,7 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │   ├── server_harness.py          # 测试夹具：在**线程**里起真 uvicorn（`port=0` + `LiveServer`），不是 `TestClient`（ASGI 直连会把线缆级契约顺手做对）
 │   ├── contract_diff.py           # **黑盒契约对拍**（片 1 立，施工单 §2.5 的机器化）：自己起临时"仓影分身" + 随机端口 + 独立 data_dir/静态根，不碰工作区；单端口基线 / 双端口逐项对拍
 │   └── contract_cases.py          # 上面那台的**用例表**（MUST = 现状基线必须逐字不变；NEW = 第 2.5 节明文要求、现状缺失的三项，只许装这三项）
-├── scripts/                       # gen_bundles.py（打包 bundle）· db_init.py（**建表 + schema_version + 灌 bundle**，T7 部署前置）· backup_check.sh · refcheck.py（**文档自洽护栏，规格见 §14**） · mint_agent_cred.py（下发 **per-user** agent 凭据，ADR-021） · verify_and_import.sh（跑批收尾：核对条数 → 补齐缺口 → 灌库；规格见 DATA_PIPELINE §10/§9）
+├── scripts/                       # gen_bundles.py（打包 bundle）· db_init.py（**建表 + schema_version + 灌 bundle**，T7 部署前置）· backup_check.sh · refcheck.py（**文档自洽护栏，规格见 §14**） · prepush_check.sh（**推送前门禁**：暂存区快照 + 四类扫描 + 门禁组，ADR-060 / GIT_WORKFLOW §4） · mint_agent_cred.py（下发 **per-user** agent 凭据，ADR-021） · verify_and_import.sh（跑批收尾：核对条数 → 补齐缺口 → 灌库；规格见 DATA_PIPELINE §10/§9）
 │                                  #   ★ 数据管线（ADR-019）：segment_corpus.py（② A 组基线·纯正则）· segment_ab.py（② A/B 实验台）
 │                                  #     · segment_hybrid.py（② **生产**：机械锚点+模型语义+校验）· annotate_kp.py（④ 68 考点标注）
 │                                  #     · normalize_candidates.py（题号归一 + qid 重建成阅读序 s0001…）· clean_stems.py（**题面/解析清洗**：页眉·水印·表格标签·`<eq>`·不平衡 `$`，规格见 DATA_PIPELINE §10）
@@ -811,7 +811,7 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │   ├── authelia/                  # ★ 边缘鉴权（ADR-021）：服务器文件布局 / docker run 命令 / 开户改密 / 回滚（README 只有模板，密钥与用户文件永不入仓）
 │   ├── tmpfiles.d/                # 日志与状态文件的权限位（§13.3⑤ 的脱敏配套）：math-drill.conf
 │   └── dsh-math/                  # ★ 服务器上的「数学 DSH」实例：README（形态表 · 已知缺口更正 · 复验命令）+ dsh-math.service + setup.sh（幂等脚本）
-├── docs/                          # ARCHITECTURE / DECISIONS / JUDGE_CONTRACT / BOUNDARY / CORPUS_PLAN / CORPUS_REPAIR_METHOD / DATA_PIPELINE / IMPLEMENTATION_BRIEF / MODULE_TEMPLATE / OPEN_SOURCE（10 篇，全）
+├── docs/                          # ARCHITECTURE / DECISIONS / JUDGE_CONTRACT / BOUNDARY / CORPUS_PLAN / CORPUS_REPAIR_METHOD / DATA_PIPELINE / IMPLEMENTATION_BRIEF / MODULE_TEMPLATE / OPEN_SOURCE / GIT_WORKFLOW（**Git 四档制度 + 更新单 + 推送前门禁**，ADR-060）（11 篇，全）
 │   └── screenshots/               # README 的三张 fixture 实例截图：`generators/` 固定 seed 产物 + 独立 data 目录；画面无真题原文 / 凭据 / IP / 真名
 │       ├── 01-today.png           #   今日题单
 │       ├── 02-qbank.png           #   题库（三维筛选）
