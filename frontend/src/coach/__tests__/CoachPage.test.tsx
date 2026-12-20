@@ -733,3 +733,83 @@ describe('段 4 联调抓到的真 BUG：新建会话后标题栏必须立刻显
     })
   })
 })
+
+
+// ============================================================
+// 段 5 · 没配自己的模型 key（ADR-069）：400 之后必须给一条可点的路
+// ============================================================
+
+describe('段 5：空 key 的 400 给「去设置模型密钥」的入口', () => {
+  const MISSING_KEY = '还没有配置你自己的模型 API key —— 到「设置 → 模型」里填上就能用了'
+
+  it('★ POST /runs 返 400（detail 指向设置）⇒ 错误条里出现跳转链接，且 href 指向 #/settings', async () => {
+    const SID = 'sess_key'
+    stubFetch([
+      (c) => (c.url.includes('/messages') ? json([]) : undefined),
+      (c) => (c.url.includes('/attempts') ? json([]) : undefined),
+      (c) =>
+        pathOf(c.url) === `/coach-api/sessions/${SID}/runs`
+          ? json({ detail: MISSING_KEY }, 400)
+          : undefined,
+      (c) =>
+        pathOf(c.url) === `/coach-api/sessions/${SID}`
+          ? json({ id: SID, title: '会话K', created_at: '', updated_at: '', active_run_id: null })
+          : undefined,
+      ...baseRoutes(AUTH_READY, [{ id: SID, title: '会话K', created_at: '', updated_at: '' }]),
+    ])
+
+    renderCoach({ route: '/coach' })
+
+    await screen.findByTestId('coach-session-trigger')
+    openSessionMenu()
+    const row = await screen.findByText('会话K')
+    await act(async () => {
+      row.click()
+    })
+
+    const box = await screen.findByLabelText('给教练发消息')
+    fireEvent.change(box, { target: { value: '这题怎么做' } })
+    await act(async () => {
+      screen.getByLabelText('发送').click()
+    })
+
+    const link = await screen.findByTestId('coach-goto-model-settings')
+    expect(link).toHaveAttribute('href', '#/settings')
+    expect(link).toHaveTextContent('去设置模型密钥')
+  })
+
+  it('★ 普通报错（不是"没配 key"）⇒ **没有**这个跳转链接（不许误报）', async () => {
+    const SID = 'sess_err'
+    stubFetch([
+      (c) => (c.url.includes('/messages') ? json([]) : undefined),
+      (c) => (c.url.includes('/attempts') ? json([]) : undefined),
+      (c) =>
+        pathOf(c.url) === `/coach-api/sessions/${SID}/runs`
+          ? json({ detail: '上游连接被重置' }, 400)
+          : undefined,
+      (c) =>
+        pathOf(c.url) === `/coach-api/sessions/${SID}`
+          ? json({ id: SID, title: '会话E', created_at: '', updated_at: '', active_run_id: null })
+          : undefined,
+      ...baseRoutes(AUTH_READY, [{ id: SID, title: '会话E', created_at: '', updated_at: '' }]),
+    ])
+
+    renderCoach({ route: '/coach' })
+
+    await screen.findByTestId('coach-session-trigger')
+    openSessionMenu()
+    const row = await screen.findByText('会话E')
+    await act(async () => {
+      row.click()
+    })
+
+    const box = await screen.findByLabelText('给教练发消息')
+    fireEvent.change(box, { target: { value: '这题怎么做' } })
+    await act(async () => {
+      screen.getByLabelText('发送').click()
+    })
+
+    expect(await screen.findByText(/上游连接被重置/)).toBeInTheDocument()
+    expect(screen.queryByTestId('coach-goto-model-settings')).toBeNull()
+  })
+})

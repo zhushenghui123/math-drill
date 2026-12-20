@@ -82,6 +82,7 @@ from coach.events import (
     replay_then_live,
 )
 from coach.llm_keys import (
+    PROVIDERS,
     LlmKeyError,
     delete_user_llm,
     public_view,
@@ -1101,13 +1102,17 @@ def create_app(state: AppState) -> FastAPI:
     async def get_llm_settings(
         request: Request, actor: str = Depends(_actor_guard)
     ) -> dict[str, Any]:
-        """我自己的上游配置（**脱敏**：只有 `configured` / `model` / `key_hint`）。"""
+        """我自己的上游配置（**脱敏**：只有 `configured` / `model` / `key_hint`）。
+
+        `providers` 是**单源**（`coach.llm_keys.PROVIDERS`）下发的 id 列表 —— 前端下拉框照它渲染，
+        这样"加了第七家"只改服务端一处，前端不会漂成一个过时的枚举（ADR-069）。
+        """
         view = public_view(read_user_llm(state.data_dir, actor))
         # 没填自己的人是不是还能用（管理员回落到实例 key）—— 前端据此显示"可以直接用"还是"去填 key"
         fallback = bool(
             _actor_is_admin(request) and "Authorization" in state.upstream_headers
         )
-        return {**view, "fallback_available": fallback}
+        return {**view, "providers": sorted(PROVIDERS), "fallback_available": fallback}
 
     @app.put(
         "/api/settings/llm",

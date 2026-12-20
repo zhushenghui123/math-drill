@@ -442,6 +442,52 @@ export function getMeta(signal?: AbortSignal): Promise<MetaResponse> {
   return request<MetaResponse>('/meta', { signal });
 }
 
+// ============================================================
+// 每用户的上游模型凭据（BYOK，ADR-065 / ADR-069）
+// ============================================================
+
+/**
+ * `GET /api/settings/llm` 的响应体（**脱敏**：没有 `api_key`，只有末 4 位 `key_hint`）。
+ *
+ * `providers` 是服务端 `coach.llm_keys.PROVIDERS` 那张表的 id 列表 —— **单一来源**，
+ * 前端下拉框照它渲染。别在前端再抄一份枚举：服务端加了第七家时页面会静默少一项。
+ */
+export interface LlmSettingsView {
+  configured: boolean;
+  /** 选中的服务端 provider id（空 / `null` = 沿用实例默认上游）。 */
+  provider: string | null;
+  /** 服务端查表得到的端点（只是给用户看"你连到哪"，**不是**用户输入）。 */
+  provider_url: string | null;
+  model: string | null;
+  /** 末 4 位，形如 `…cdef`。**永远不是** key 全文。 */
+  key_hint: string | null;
+  providers: string[];
+  /** 没配自己的 key 时，管理员回落到实例那份 —— 有它就能直接用。 */
+  fallback_available: boolean;
+}
+
+export interface LlmSettingsInput {
+  /** 留空 = 沿用实例默认上游。 */
+  provider?: string;
+  model?: string;
+  api_key: string;
+}
+
+export function getLlmSettings(signal?: AbortSignal): Promise<LlmSettingsView> {
+  return request<LlmSettingsView>('/settings/llm', { signal });
+}
+
+export function putLlmSettings(
+  body: LlmSettingsInput,
+  signal?: AbortSignal,
+): Promise<LlmSettingsView> {
+  return request<LlmSettingsView>('/settings/llm', { method: 'PUT', body, signal });
+}
+
+export function deleteLlmSettings(signal?: AbortSignal): Promise<LlmSettingsView> {
+  return request<LlmSettingsView>('/settings/llm', { method: 'DELETE', signal });
+}
+
 export type SseState = 'idle' | 'connecting' | 'streaming' | 'reconnecting' | 'error';
 
 export interface SseHandlers {

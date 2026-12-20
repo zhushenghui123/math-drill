@@ -2,10 +2,14 @@
  * SettingsPage.tsx —— 设置（`#/settings`）。纯 macOS「系统设置」风格（Stage 3，ADR-037）。
  *
  * ── 这一页最要紧的一条边界 ──────────────────────────────────────────────────
- * **这里的开关全部只写本机**（`localStorage['math_drill_prefs_v1']`，见 `state/prefs.ts`）。
- * 后端 `core/store.py` 的 `RULES["settings"] = "server_authoritative"`：`PUT /api/state`
- * 会**整段跳过** `settings`，所以前端根本没有合法的写路径 —— 这一页一次 PUT 都不发。
- * 旧控制台那套「填 LLM API Key / 导入自定义 JSON / RPG 天赋」全部与本产品无关，已清空。
+ * **两种数据严格分开，各有各的写路径**：
+ *   · 学习/界面偏好 —— 只写本机（`localStorage['math_drill_prefs_v1']`，见 `state/prefs.ts`）。
+ *     后端 `core/store.py` 的 `RULES["settings"] = "server_authoritative"`：`PUT /api/state`
+ *     会**整段跳过** `settings`，所以前端根本没有合法写路径 —— 这一页一次 `PUT /api/state` 都不发；
+ *   · **AI 教练模型凭据**（`<LlmModelGroup />`，ADR-069）—— 存**服务端**（0600 文件），
+ *     走 `/coach-api/settings/llm` 的 GET/PUT/DELETE。它**不进** localStorage，也不进 blob。
+ *     没开教练功能（`VITE_COACH_ENABLED !== '1'`）时整块不渲染。
+ * 旧控制台那套「导入自定义 JSON / RPG 天赋」与本产品无关，已清空。
  *
  * ── 视觉 ────────────────────────────────────────────────────────────────────
  * Inset Grouped 分组列表：每组上方 12px 弱字标题 + `<Surface variant="group">`，
@@ -16,7 +20,10 @@ import { useQuery } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { Download, Minus, Plus, RotateCw } from 'lucide-react'
 import { api, queryKeys, ApiError } from '../api/client'
-import { Badge, Button, SegmentedControl, Surface, Switch } from '../components/ui'
+import { Badge, Button, SegmentedControl, Switch } from '../components/ui'
+import { Group, Row, Divider } from '../components/settings/group'
+import LlmModelGroup from '../components/settings/LlmModelGroup'
+import { isCoachEnabled } from '../lib/coachLink'
 import { useKatexFontState } from '../components/math/MathText'
 import { useSyncActions, useSyncSnapshot, syncStatusLabel } from '../state/blobSync'
 import {
@@ -42,46 +49,6 @@ export function serializeSnapshot(data: unknown): string {
   } catch {
     return '{}'
   }
-}
-
-/** 设置页的一行：左说明 + 右控件（macOS 行式布局）。 */
-function Row({
-  label,
-  hint,
-  children,
-  testId,
-}: {
-  label: string
-  hint?: string
-  children: React.ReactNode
-  testId?: string
-}) {
-  return (
-    <div className="flex items-center gap-3 px-4 py-2.5" data-testid={testId}>
-      <div className="min-w-0 flex-1">
-        <p className="m-0 text-[13.5px] text-ink">{label}</p>
-        {hint ? <p className="mt-0.5 mb-0 text-[11.5px] leading-snug text-ink/40">{hint}</p> : null}
-      </div>
-      <div className="flex shrink-0 items-center gap-2">{children}</div>
-    </div>
-  )
-}
-
-/** 组内分隔线（左缩进 16px，macOS Inset Grouped 的标志）。 */
-function Divider() {
-  return <div className="ml-4 h-px bg-black/[0.06]" aria-hidden />
-}
-
-/** 一组：弱字标题 + 圆角容器。 */
-function Group({ title, children }: { title: string; children: React.ReactNode }) {
-  return (
-    <section className="mt-5">
-      <h2 className="mx-1 mb-1.5 text-[12px] font-medium text-ink/40">{title}</h2>
-      <Surface variant="group" className="overflow-hidden">
-        {children}
-      </Surface>
-    </section>
-  )
 }
 
 export default function SettingsPage() {
@@ -128,6 +95,11 @@ export default function SettingsPage() {
           设置
         </h1>
       </header>
+
+      {/* ---- 0. AI 教练模型（**服务端**凭据，BYOK；ADR-069）----
+          没开教练功能时整块不渲染 —— 那既不显示一个永远换不掉的表单，
+          也保证「没进教练页 / 设置页 ⇒ /coach-api/* 零请求」这条铁律。 */}
+      {isCoachEnabled() ? <LlmModelGroup /> : null}
 
       {/* ---- 1. 学习计划（本机偏好，即时生效） ---- */}
       <Group title="学习计划">

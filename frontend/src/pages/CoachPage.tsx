@@ -38,6 +38,17 @@ import { CoachApprovalBar } from '../components/coach/CoachApprovalBar'
 import { CoachComposer } from '../components/coach/CoachComposer'
 import { CoachContextMeter, CoachStatsPopover } from '../components/coach/CoachStatsPopover'
 
+/**
+ * 这条报错是"你还没配自己的模型 key"吗（ADR-069）。
+ *
+ * 判据是**后端的那句 detail**（`coach/api.py::_upstream_for_actor` 的 400）——
+ * 因为 400 是这个场景在 HTTP 上唯一的信令（没有专门的 error code）。
+ * 匹配不到就退回普通错误条，绝不误报一个"去设置"的按钮。
+ */
+export function isMissingKeyError(message: string | null): boolean {
+  return message !== null && message.includes('模型 API key')
+}
+
 // ============================================================
 // 门面（三种鉴权失败 + 其它错误）
 // ============================================================
@@ -496,7 +507,24 @@ export default function CoachPage(): React.JSX.Element {
           className="flex items-start gap-2 border-b border-black/[0.06] bg-bad/[0.06] px-3 py-2 text-[12.5px] text-bad"
           role="alert"
         >
-          <span className="min-w-0 flex-1 break-words">{lastError}</span>
+          <span className="min-w-0 flex-1 break-words">
+            {lastError}
+            {isMissingKeyError(lastError) ? (
+              <>
+                {' '}
+                <a
+                  href="#/settings"
+                  className="font-medium text-bad underline underline-offset-2"
+                  data-testid="coach-goto-model-settings"
+                  onClick={() => {
+                    store.setError(null)
+                  }}
+                >
+                  去设置模型密钥 →
+                </a>
+              </>
+            ) : null}
+          </span>
           <button
             type="button"
             className="shrink-0 rounded-[6px] border-0 bg-transparent px-1 text-[12px] text-bad/70 hover:bg-bad/[0.08]"

@@ -59,6 +59,26 @@ def _client(app):
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
 
 
+async def test_get_exposes_the_provider_enum_single_source(mt):
+    """`GET /api/settings/llm` 的 `providers` 必须是 `PROVIDERS` 那张表本身（ADR-069）。
+
+    为什么把它放进这个响应而不是前端写死一份：前端下拉框要跟服务端**同一份**枚举。
+    前端抄一份之后，服务端加第七家时页面还只列六家（或者更糟：用户选了一个服务端不认的 id
+    ⇒ 400 到脸上）。判据是"两边逐项相等"，不是"有个 providers 字段"。
+    """
+    state, _tmp = mt
+    app = create_app(state)
+    async with _client(app) as c:
+        r = await c.get("/api/settings/llm", headers={"Remote-User": ALICE})
+        assert r.status_code == 200, r.text
+        assert r.json()["providers"] == sorted(llm_keys.PROVIDERS), (
+            "providers 必须就是 PROVIDERS 表（加了新服务商这里应当自动跟上）"
+        )
+        assert "deepseek" in r.json()["providers"]
+        # 脱敏边界不变：providers 不是"能看出 key 的东西"，但同样不许顺手带出 key
+        assert "api_key" not in r.json()
+
+
 async def test_put_get_delete_roundtrip_never_echoes_the_key(mt):
     state, tmp = mt
     app = create_app(state)

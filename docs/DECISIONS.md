@@ -2796,3 +2796,61 @@ Remote-Groups Remote-Email Remote-Name`），没读它的是 Python。于是判�
 - 前端「设置 → 模型」界面仍缺（片 22 / ADR-069）；SMTP 仍未配（注册邮箱不校验）。
 - `docs/ARCHITECTURE.md` §12.2 本轮同步改成 Casdoor + oauth2-proxy 的样本块；
   `web/`（回滚保留目录）里的 Authelia 叙述**不动**（那是历史留档）。
+
+---
+
+## ADR-069 · 前端 BYOK「设置 → 模型」面板 + 教练空 key 引导（2026-12-20，片 22）
+
+**背景**：ADR-065 给了每人一把自己的模型 key（`GET/PUT/DELETE /api/settings/llm`），
+但**只有 curl 能用** —— 前端根本没有这个界面。普通用户（`members` 组）注册完点开教练，
+后端回 400 说「到「设置 → 模型」里填上就能用了」，而那个「设置 → 模型」不存在（复核 漏洞 3）。
+本片把这条一公里补上。
+
+### 决策 1 · 供应商枚举**单源**下发给前端（后端）
+
+`GET /api/settings/llm` 响应新增 `providers: sorted(PROVIDERS)`（就是 `coach/llm_keys.py`
+那张表的 key 列表）。前端下拉框**照它渲染，不抄第二份** —— 服务端加第七家服务商时页面自动多一项；
+抄一份的下场是"用户能选一个服务端不认的 id ⇒ 400 打在脸上"。
+判据写进测试：`providers == sorted(llm_keys.PROVIDERS)`（逐项相等，不是"有这个字段"）。
+
+### 决策 2 · 设置页新增「AI 教练模型」分组（`frontend/src/components/settings/LlmModelGroup.tsx`）
+
+- 三行式（沿用 macOS Inset Grouped）：**供应商**（`Select`，空选项 = 沿用实例默认）·
+  **模型名**（选填）· **API Key**（`type=password` + 显示/隐藏切换，`autoComplete="off"`，
+  `spellCheck={false}`）。
+- 状态行三态：`configured` → 「已配置 · <provider> · <model> · 密钥末位 …xxxx」+ 「清除」；
+  `!configured && fallback_available` → 「管理员默认凭据可用（也可以单独覆盖）」；
+  否则 → 「尚未配置，填写后即可使用 AI 教练」。
+- **明文 key 不落地**：不进 localStorage / sessionStorage / URL / console / blob；
+  保存成功后**立刻清空输入框 state**（不提供"再看一眼"）。
+- **本地先拦三种明显写错的**（空 / 含空白 / 非 ASCII）⇒ **一次请求都不发**
+  （后端本来也要 400，本地拦下省一次往返，也让用户知道是哪一格的问题）。
+- **懒**：`GET` 只在分组挂载时发一次；`VITE_COACH_ENABLED !== '1'` 时**整块不渲染**
+  —— 既不给一个永远换不掉的表单，也保住「没进教练页 / 设置页 ⇒ `/coach-api/*` 零请求」这条铁律
+  （既有 `CoachPage.test.tsx` 的懒启动用例仍绿）。
+- 为了两个来源的分组长得一模一样，把 `Group / Row / Divider` 从 `SettingsPage.tsx`
+  抽到 `frontend/src/components/settings/group.tsx`（页面里不再各写一份）。
+
+### 决策 3 · 教练页空 key 引导（`frontend/src/pages/CoachPage.tsx`）
+
+`isMissingKeyError(message)` = 后端那句 detail（`还没有配置你自己的模型 API key ……`）出现在
+`lastError` 里 ⇒ 错误条里多一个 `去设置模型密钥 →`（`href="#/settings"`，点了顺手清掉错误）。
+判据是**文案**而不是错误码：这个场景在 HTTP 上只有 400 一条信令（没有专用 code），
+所以宁可匹配不到时退回普通错误条，也不误报一个"去设置"的按钮
+（一条用例钉死"普通 400 不出现这个链接"）。
+
+### 测试与门禁
+
+- 新增 `frontend/src/__tests__/settingsLlm.test.tsx`（11 条：三态话术 / 保存后清空且 localStorage 无 key /
+  清除 / 本地拦截零请求 / 后端 400 原样显示 / 下拉选项来自服务端 / 开关关着零请求）·
+  `CoachPage.test.tsx` 加 2 条（缺 key 400 有链接 · 普通 400 没链接）。
+- 门禁：`tsc --noEmit` 干净 · vitest **635 passed / 39 files**（原 622 / 38）·
+  Python 侧 `coach pytest` **699**（`test_llm_settings.py` 6 条，含新的 providers 断言）·
+  unittest 366 · 契约 87/0/0 · refcheck 全绿。
+
+### 代价 / 待办
+
+- 面板只对**自己**有效（`data_dir` 下的 0600 文件按 `actor` 命名），管理员要替别人配只能登录对方账号 ——
+  这是 ADR-065 的边界，不在本片开。
+- SMTP 仍未配（注册邮箱不校验）；`/api/settings/llm` 没有"测试这把 key 能不能用"的按钮
+  （要试就得发一轮对话 —— 省一次上游调用，也省一次"我帮你花钱"）。
