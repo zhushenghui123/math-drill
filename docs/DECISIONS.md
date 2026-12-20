@@ -2675,6 +2675,9 @@ Remote-Groups Remote-Email Remote-Name`），没读它的是 Python。于是判�
 - **`admin_group`/`V2_ADMIN_GROUPS`（ADR-066）与 Casdoor `admins` 组对齐**：`zhu` 在 `admins` ⇒ 管理员。
 - 注册：**邀请码必填**（`disableSelfSignup=true`，Casdoor `Invitation zhulab/math2026`，quota 20，
   新用户入 `zhulab/members`）；`owner`/`local`/`root`/`system` 已建号并 `isForbidden=true`。
+  ⚠️ 2026-12-20 起 `disableSelfSignup` 改为 `false` 并新增 required 的 `Invitation code` signup item ——
+  见 **ADR-072**（改法：让登录页出现「立即注册」+ 注册页有邀请码输入框；闸门从 `disableSelfSignup`
+  挪到 `CheckInvitationCode` 的 `IsSignupItemRequired("Invitation code")`）。
 
 **踩过的坑（都实测过，写进 deploy/sso/README.md 免得再踩）**：
 
@@ -3051,3 +3054,44 @@ refcheck 全绿 · frontend `tsc` 干净 + vitest **639**（+4：client 2 条 + 
 
 **门禁**：unittest **375** · 契约 87/0/0 · refcheck 全绿 · frontend 639 + build:prod ·
 plugin 33 · web 647。
+
+---
+
+## ADR-072 · 注册从「邀请码直链」改成「注册页 + 必填邀请码」（2026-12-20）
+
+**背景**：YG 问「为什么没有注册接口 / 我如何注册」。查清后的事实：
+- 研数（`bridge/`、`coach/`、`frontend/`）**没有 signup 路由** —— 身份全部外包给 Casdoor，`/api/signup` 在 IdP 那边；
+- 登录页上**没有「注册」链接**：`application zhu-sso` 的 `disableSelfSignup=true`
+  ⇒ Casdoor 前端 `LoginPage` 的 `Signup link` 分支 `if (!_s(n) || n.disableSelfSignup) return null`；
+- `zhu-sso` 的 `signupItems` 里也**没有 `Invitation code` 项** ⇒ 就算进了注册页也没有邀请码输入框；
+- 当时唯一的注册方式 = URL 带 `?invitationCode=<码>` 的直链（`u.get("invitationCode")` 取到值才渲染表单）。
+
+**决定**（改的是线上 Casdoor 配置，不在代码里；两处，同一笔）：**把「码」从 URL 挪进表单**。
+
+| 项 | 旧 | 新 |
+|---|---|---|
+| signup item `Invitation code` | 不存在 | 新增：`visible=true, required=true`（排在 `Confirm password` 之后） |
+| `disableSelfSignup` | `true` | `false`（`enableSignUp` 仍 `true`） |
+
+**为什么必须两个一起改**（各自单独都不成立，Casdoor 源码 `controllers/account.go` / `object/check.go` 实证）：
+- 只加 item 不改 `disableSelfSignup`：注册页在没有 `invitationCode` 时被前端直接挡在警告页
+  （「The application does not allow to sign up new account」），输入框永远看不见；
+- 只改 `disableSelfSignup` 不加 required item：`CheckInvitationCode` 对空码 `return nil, ""`
+  ⇒ **彻底敞开注册**（谁都能进 `zhulab/members`）；
+- 两个都改：`CheckInvitationCode` 走 `if application.IsSignupItemRequired("Invitation code")` 分支
+  ⇒ 空码被服务端拒 `invitation-code-required`。**闸门 = 那个 `required` 项**（删它 = 敞开注册，写进 README 表）。
+
+**实测（2026-12-20，线上）**：
+- `GET /api/get-application?id=admin%2Fzhu-sso` → `disableSelfSignup=False`，`signupItems` 11 项含 `Invitation code`；
+- `POST /api/signup` 无码 → `{"code":"invitation-code-required","msg":"Invitation code cannot be blank"}`；
+- 带码 → `{"status":"ok","data":"zhulab/zzprobe4"}`，DB 里组 `zhulab/members`、`is_admin=f`；
+- 探针用户删掉、试跑（`zzprobe3` 无码未建号）删除，invitation `used_count` 归 0（quota 20 回到满）。
+- 附带确认：`/signup`（不带 applicationName）落到 `app-built-in` → 服务端 `signup-disabled`
+  （`IsSignupAllowedFor` 对 `organization=="built-in"` 直接 false），**别发不带应用名的链接**。
+
+**副作用 / 待观察**：`disableSelfSignup=false` 还会让「Verification code 登录 + 无账号 → 去注册页」
+（`IsCodeSigninSignupEnabled`）这条路变得可用 —— 仍要过 signup items 的码，而且 SMTP 没配发不了验证码。
+**待办不变**：配 SMTP 后把 `Email` 的 rule 从 `No verification` 改回 `Normal`。
+
+**文档**：`deploy/sso/README.md` 的「关键配置」表（`disableSelfSignup` 行改新值 + 新增 `Invitation code` 行）
+与「注册入口」整段重写。ADR-067 的旧句子就地加了指向本条的注。

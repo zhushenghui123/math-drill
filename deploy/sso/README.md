@@ -40,7 +40,8 @@
 | Casdoor Application | `admin/zhu-sso`，organization `zhulab` | **不能把用户放进 `built-in` 组织** —— 那里的人全是 Casdoor 全局管理员 |
 | `tokenFormat` | **`JWT-Custom`** + `tokenFields=["Name","Email","Groups"]` + `tokenAttributes` 加 `preferred_username` / `email_verified` | `JWT` 出来的 id_token 没有 `preferred_username`，oauth2-proxy 的 `PreferredUsername` 就是空 ⇒ `Remote-User` 无人可填（实测）；`JWT-Empty` 还缺 email ⇒ callback 500 |
 | `tokenGroupFormat` | `Name` | 否则 groups claim 是 `zhulab/admins`，`allowed_groups=admins` 匹配不上 |
-| `disableSelfSignup` | `true`（+ `enableSignUp=true`） | 只允许**邀请码**注册（`/api/signup` 没 invitationCode ⇒ 直接拒） |
+| `disableSelfSignup` | **`false`**（+ `enableSignUp=true`） | 让登录页出现「立即注册」链接、注册页出表单；**注册仍必须有邀请码** —— 因为 signup item `Invitation code` 设了 **`required`**，服务端 `CheckInvitationCode` 对空码直接 `invitation-code-required`（实测）。⚠️ **关掉 `disableSelfSignup` 之后，「匿名可注册」的最后一道闸就是那个 `required` 项**，删它 = 敞开注册。代价：Casdoor 还会开口子给「验证码登录无账号 → 去注册页」，同样要过 signup items 的码 |
+| signup item `Invitation code` | 新增，`visible=true, required=true`（排在 `Confirm password` 之后） | 注册页才有邀请码输入框；Casdoor `CheckInvitationCode` 就是按 `IsSignupItemRequired("Invitation code")` 决定空码放不放行 |
 | signup item `Email` 的 `rule` | 目前 **`No verification`** | **待办**：配好外部 SMTP provider 后改回 `Normal`，把邮箱验证开回来 |
 | oauth2-proxy `--oidc-groups-claim` | `groups` | Casdoor 的 group claim 就叫 groups |
 | oauth2-proxy `--skip-oidc-discovery` | true + `--login-url/--redeem-url/--oidc-jwks-url` 指向 `https://auth.zhu2006.xyz:8443/...` | 切流前 discovery 会打到旧 Authelia；跳过它启动不依赖外网 |
@@ -85,21 +86,21 @@ ss -lntp | grep -E "8000|4180"    # 两者都必须只见 127.0.0.1（ADR-068）
 systemctl show casdoor -p CPUQuotaPerSecUSec -p MemoryMax   # 1.5s / 256M
 ```
 
-**注册入口（只有这一条路）**：`https://auth.zhu2006.xyz:8443/signup/zhu-sso?invitationCode=<邀请码>`
-（邀请码明文在 `/root/idp/invitation.txt`，Casdoor Invitation `zhulab/math2026`，quota 20，有效期到 2027-06-30）。
+**注册入口**：`https://auth.zhu2006.xyz:8443/signup/zhu-sso`（不带码也能打开页面 —— 登录页现在有「立即注册」链接）
+或带码直链 `?invitationCode=<邀请码>`（码在 `/root/idp/invitation.txt`，Casdoor Invitation `zhulab/math2026`，quota 20，到 2027-06-30）。
 
-- **研数本身没有注册接口**（`bridge/`、`coach/`、`frontend/` 里 0 个 signup 路由）：身份完全外包给 Casdoor。
-- **登录页上没有「注册」链接**：`application zhu-sso` 的 `disableSelfSignup=true` ⇒ Casdoor 前端 `LoginPage`
-  的 `Signup link` 分支直接 `return null`。`/signup`（不带 applicationName）会落到 `app-built-in` ⇒ 服务端
-  回 `signup-disabled`（已实测），所以**不要发不带应用名的 `/signup`**。
-- **`zhu-sso` 的 signupItems 里没有 `Invitation code` 项** ⇒ 注册页表单上**没有邀请码输入框**，
-  邀请码必须由 URL 的 `?invitationCode=` 带进去（前端 `u.get("invitationCode")` 取值并 `get-invitation-info` 校验，
-  为空的时页面直接显示 "The application does not allow to sign up new account"）。
-  表单字段：Username / Display name / Password / Confirm password / Email（邮箱当前不校验）。
+- **研数本身没有注册接口**（`bridge/`、`coach/`、`frontend/` 里 0 个 signup 路由）：身份完全外包给 Casdoor 的
+  `/api/signup`，研数只消费 `Remote-User` / `Remote-Groups`。
+- **`/signup`（不带 applicationName）不要发**：它会落到 `app-built-in`，服务端回 `signup-disabled`（实测）。
+  传应用名的 `/signup/zhu-sso` 才对。
+- **注册页表单**：Username / Display name / Password / Confirm password / **Invitation code** / Email（邮箱当前不校验）。
+  邀请码框 `required`，留空提交 ⇒ 服务端 `{"code":"invitation-code-required","msg":"Invitation code cannot be blank"}`
+  （实测）；URL 带 `?invitationCode=` 时前端会把它预填并禁用该框（`get-invitation-info` 校验通过后）。
+- 码是凭据（quota 20），单独发；链接可以公开到链接，但别把码贴在公开地方。
 
 新用户自动进 `zhulab/members` 组 ⇒ 能进研数、**进不了 4 个私有 DSH 站**（`allowed_groups=admins`）。
-实测（2026-12-20）：带邀请码 `POST /api/signup` → `{"status":"ok","data":"zhulab/<user>"}`，组 `zhulab/members`、非 admin。
-**要发链接给别人的话，就是上面那条带 `?invitationCode=` 的完整 URL**（码是凭据，别贴到公开的地方）。
+实测（2026-12-20）：带码 `POST /api/signup` → `{"status":"ok","data":"zhulab/<user>"}`，组 `zhulab/members`、非 admin；
+不带码 ⇒ `invitation-code-required`。
 
 **管理员**：`zhu`（`zhulab/admins` + `zhulab/members`）→ Casdoor 组 `admins` ⇒ `Remote-Groups` 含 admins
 ⇒ 后端 `Principal.admin=True`（ADR-066）。加第二个管理员 = 在 Casdoor 里把他拉进 `admins` 组（**一处**，不再两处）。
