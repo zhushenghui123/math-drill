@@ -255,6 +255,7 @@ math-drill/                    ← 工作名（命名开放：可换 kanm-drill 
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
+| **v2.75** | 2026-12-20 | **评审回件收口（片 9–15）：安全/运维 + 产品闭环 + 限速分桶 + 反熵增 + 文档刷新**。① **片 9**：`backup.service` 加 `UMask=0027` + `backup_check.sh` `umask 027`/目录 0750（主服务的 UMask 管不到备份单元）；`vite.config.ts` 的 `/coach-api` 代理回到 8081 并**删掉 rewrite**（8770 的旧目标已不存在）。② **片 10**：`/m/*` 写 rpc 只许 POST/PUT（`write_rpc` 声明进 manifest + registry 校验 + 方法闸，GET/HEAD → 404）；写方法带 `Origin` 就必须与 `Host` 同源（`Origin: null` 算不同源，缺 Origin 放行）；`deploy/caddy.block` 主 handle 补 `request_header -Remote-*`（与 `/coach-api/*` 块同款）；`deploy/authelia/README.md` 删掉教人加 `not header Authorization *` 的那行。③ **片 11（ADR-063）**：新增两个浏览器专属端点 —— `GET /api/question?qid=`（单题，含 answer/analysis，agent 一律 403）与 `PUT /api/settings`（`blob.settings` 的版本仲裁写，409 + latest）；端点集合 **五 → 七**，四处活载体 + `refcheck` 的 `ENDPOINT_SET_EXPECTED` 同批改齐（C2b 先红后绿）；新增 `Store.question_full()`（与 `_VIEW_COLS` 并列，不动白名单）。④ **片 12**：产品闭环三项 —— 任意题开练（`/drill?qid=…&any=1` 单题轮次：题目走 `/api/question`、判分仍走 `/api/judge`、**不读不写** blob 的 `daily` 段；`QuestionDetail` 的 `inDaily` 闸与「复制题号让 Agent 排题」的绕路文案删除）；SM-2 翻面答案（错题卡背面改从 `/api/question` 取，**只在翻面后请求**，「未在复习通道下发」那句删除）；设置落库（`SyncEngine.pushSettings()` 版本仲裁 + 409 重放一次；`usePrefsActions().set()` 推**生效值**四键全量，只推显式键会把服务端那份 `examTrack` 抹掉 —— 单测钉住）。⑤ **片 13**：限速**按用户** —— 边缘身份（`Remote-User`）桶键由 `ip:` 改 `user:<sha256[:16]>`（部署态来源 IP 恒为回环 ⇒ 按 IP 就是一个全局桶）；`/coach-api/*` 进限速（桶键 `coach:` 前缀，与研数面分账；**只吃限速**，凭据仍归教练）。⑥ **片 14**：`modules/{practice,daily}` 的 manifest 不再谎报 `enabled:true`（module.py 是空壳 ⇒ 声明了不存在的 rpc）；`/api/attempts` 的整表扫描（`list_questions()` 6120 行）改 `Store.questions_by_ids()` 分批 IN（500/批，避开 SQLite 999 参数上限）。⑦ **片 15**：§12.1/§12.2 的过时部署件（ExecStart 的 `/usr/bin/python3` → venv、Caddy 的 8770/strip_prefix/rewrite、vite 的 8770 注释）更正。⑧ 门禁：unittest **350** · 教练 pytest **676** · 契约 **87/0/0** · refcheck C1–C4 全绿 · vitest **622** · 插件 33 · web 647。⚠️ 仍未做：异地备份（要外网存储凭据）、失败心跳（决策人此前明确不要推送类功能 ⇒ 只留 `systemctl --failed` 可见）、题库 `/m/qbank/list` 的整表 + 内存过滤（改成 SQL 聚合 / FTS5 是独立一片）。 |
 | **v2.74** | 2026-12-16 | **语料矫正方法论 v2 入仓（ADR-059）**：`docs/CORPUS_REPAIR_METHOD.md` 从「线代 676 题复盘」重写为**跨书通用版**（八本跑完后的账）—— 五层模型（新增 **L0 书契约** 与 **L4 审计**）· RUBRIC2 四条硬判据 + **追加口径表**（编号残字/水印/终式单处 OCR/尾挂尺度）· **回扫纪律**（`agent_rated` ⇔ 三栏 0 KaTeX 错 + 结构硬不变量全过）· **净退率 >10% 触发根因排查** · §0 收工快照（6072 题 / 池 **3661**）· 反模式与挂账；`docs/` 树行补齐 2 篇未入树的文档（CORPUS_PLAN / CORPUS_REPAIR_METHOD；原两行共列 8 篇，并成一行后 10 篇全） |
 | **v2.73** | 2026-12-16 | **Caddy 鉴权追平（K1 · P0 线上洞）**：仓内 `deploy/caddy.block` 的 3 处 `@browser { not header Authorization * }` 条件豁免（`math.*` 主 handle / `math-dsh.*` / `dsh.*`）全部删掉 → 无条件 `forward_auth`。该 matcher **只判断头存在、不校验有效性**，带 `Authorization: x` 即绕过 Authelia；`dsh.*` 下游 `go-redirect.py` 零鉴权、直接回含明文 launch token 的跳转页。线上 **2026-12-03** 已修（10 站点块 × 443/8443），仓内模板是**漂移**的旧版 —— 本轮对齐。同时重启 `dsh-math`（11-11 起未换）与 `dsh-eng`（10-30 起未换）**轮换 launch token**；线上复测 443/8443 假头全 401、无 token 泄露；片段用 `caddy validate` 验过（Valid configuration）。§12.2 示例同步去掉 `@browser` |
 | **v2.72** | 2026-12-16 | **教练顶栏承接会话：撤掉 240px 常驻会话侧栏（段 6）** —— 根因：整站是浅色 token 体系，浏览器一开强制暗色，导航那种 token 玻璃被整体反色，而 `bg-white/60 + backdrop-blur-xl` 这层**硬写**的半透明白被单独反色 ⇒ 一整条 `#494d4e` 中灰孤岛（**换色号无解**：暗色号在浅色模式下又成黑条）。改法：会话选择收进顶栏 `CoachSessionMenu`（base-ui Popover：当前会话带 `aria-current` 的圆角块、行内重命名/删除、↑↓ 行间移动、Esc 收起回焦、打开时焦点落在当前会话行、窄屏图标常显因为触屏没有 hover、列表 `max-h-[min(56vh,420px)]` 可滚）+「＋ 新建对话」进顶栏（窄屏只留图标）；删掉 `aside` / `sidebarCollapsed` / `PanelLeft` / 窄屏 `Dialog` 抽屉 / `coach-drawer-trigger`（净减 1 个组件文件 + 约 90 行）；窄屏把统计糖丸让位给「新建」。测试：`CoachPage.test.tsx` 7 处适配（4 处用 `openSessionMenu` 助手先开下拉再点行、3 处改等 `coach-session-trigger` 当 gate-ready 信号）+ 新增 `CoachSessionMenu.test.tsx`（6 条：默认无行/aria-current/↑↓ 焦点/点选即收/行内改名/409 就地提示）⇒ vitest **615** 项 / 38 文件；反向验证：强制暗色截图整屏只剩一种深色面，1255px 与 390px 两档实拍通过 |
@@ -641,7 +642,7 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │                                  #   纪律：业务页面只进这里；`web/` 冻结（改它 = 造出第二个真值）。
 │   ├── package.json               #   脚本：dev / build / typecheck(tsc --noEmit) / test(vitest run)
 │   ├── vite.config.ts             #   base:'./' · build.outDir:'dist' · proxy /api /m /setup → 127.0.0.1:8081
-│                                  #   + **/coach-api → 127.0.0.1:8770**（`rewrite` 回 `/api`，与生产 Caddy 同一语义；ADR-057）
+│                                  #   + **/coach-api → 127.0.0.1:8081**（同一后端端口，**无 rewrite**；ADR-061 单进程）
 │   ├── dist/                      #   ★ **静态根**（`npm run build` 的产物；**.gitignore 忽略，可再生产**）
 │   │                              #   ADR-038 起 `static_root` 指向这里；`index.html` 由 bridge 发 `Cache-Control: no-cache`
 │   ├── index.html                 #   Vite 入口（**Hash 路由**：bridge 的 static_path() 不做 history fallback）
@@ -864,7 +865,7 @@ clone 后删 `.git`（上游以 `ATTRIBUTION` 声明，见 `IMPLEMENTATION_BRIEF
 |---|---|---|
 | `User` / `Group` | `math-drill`（专用系统用户，非 root、非 reader） | 最小权限 |
 | `WorkingDirectory` | `/opt/math-drill` | 与既有项目分离 |
-| `ExecStart` | `/usr/bin/python3 -m bridge.api` | ★ 入口 = bridge（ADR-010）。**不带绑定类参数**——绑定/端口只有 `config/server.toml` 一个真源（v2.8 回应复核阻塞1；原写 `--host 127.0.0.1 --port 8081` 与 §13.1 构成双源） |
+| `ExecStart` | `/opt/math-drill/.venv/bin/python -m bridge.api`（**不是** `/usr/bin/python3`，v2.52 更正 —— 生产跑的是 `uv sync --frozen --no-dev` 装的那份 venv，解释器钉在 `/usr/bin/python3.12`） | ★ 入口 = bridge（ADR-010）。**不带绑定类参数**——绑定/端口只有 `config/server.toml` 一个真源（v2.8 回应复核阻塞1；原写 `--host 127.0.0.1 --port 8081` 与 §13.1 构成双源） |
 | `Environment` | `PYTHONUNBUFFERED=1`、`MATH_DRILL_TOKEN_FILE=/etc/math-drill/token` | 日志实时；**token 路径必须在此注入**（缺失/空 → 拒启，见 §13.1/§13.3②）。数据目录**不用 env**——单源在 `config/server.toml` 的 `data_dir`（v2.7，回应 B3a/B3c） |
 | `Restart` / `RestartSec` | `on-failure` / `5` | 对齐既有 `dsh-web.service` 习惯 |
 | `NoNewPrivileges` | `true` | 对齐既有服务加固 |
@@ -889,10 +890,13 @@ math.zhu2006.xyz {
         dns cloudflare {env.CLOUDFLARE_API_TOKEN}
     }
 
-    # 教练（agent-v2）后端代理（ADR-057）：**不走 @browser 豁免**（无条件过 Authelia，
+    # 教练（`/coach-api/*`）：**不走 @browser 豁免**（无条件过 Authelia，
     # 阻断「伪造 Authorization + Remote-User」绕过）；route 块锁死顺序：
     # ① 剥离客户端自带 Remote-* → ② Authelia forward_auth 写真实身份 →
-    # ③ uri strip_prefix /coach-api → ④ rewrite * /api{path} → 反代 127.0.0.1:8770（flush_interval -1 保 SSE）
+    # ③ 反代 127.0.0.1:8081（**同一个端口**，单进程 ADR-061；flush_interval -1 保 SSE）
+    # ⚠️ **不再** strip_prefix / rewrite：那是"两个进程两个 app"时代的产物，
+    #    单进程里 `bridge/api.py` 的 `CoachApiMount` 自己把 `/coach-api/<x>` 映射到 `/api/<x>`
+    #    —— 这里再改一次会得到 `/api/api/...` 全线 404（2026-12-17 片 6 更正）。
     handle /coach-api/* {
         route {
             request_header -Remote-User
@@ -903,9 +907,7 @@ math.zhu2006.xyz {
                 uri /api/authz/forward-auth
                 copy_headers Remote-User Remote-Groups Remote-Email Remote-Name
             }
-            uri strip_prefix /coach-api
-            rewrite * /api{path}
-            reverse_proxy 127.0.0.1:8770 {
+            reverse_proxy 127.0.0.1:8081 {
                 flush_interval -1
             }
         }
@@ -927,8 +929,9 @@ math.zhu2006.xyz {
 > **v2.71 补（ADR-057）**：上面这块现在是**两段 `handle`**（`/coach-api/*` 在前、兜底 `handle` 在后），
 > 与 `deploy/caddy.block` 逐字一致。三条硬纪律：
 > ① `/coach-api/*` **不许**挂 `@browser` 豁免 —— 一旦豁免，「伪造 Authorization + 伪造 Remote-User」就能绕过 Authelia；
-> ② `request_header -Remote-*` 必须写在 `forward_auth` **之前**（否则客户端自带的同名头会先到应用），
->    `uri strip_prefix` 与 `rewrite` 必须在 `forward_auth` **之后**（否则 Authelia 校验的路径就不对了）；
+> ② `request_header -Remote-*` 必须写在 `forward_auth` **之前**（否则客户端自带的同名头会先到应用）。
+>    ⚠️ v2.52 更正：**不再有** `uri strip_prefix` / `rewrite` —— 单进程之后（ADR-061）`/coach-api/<x>`
+>    由 `bridge/api.py` 的 `CoachApiMount` 自己映射到 `/api/<x>`，Caddy 再改一次就是 `/api/api/...` 全 404；
 > ③ `flush_interval -1` 是 SSE 的必要条件 —— 少了它教练的流式输出会攒成一坨再吐。
 > 改完照 §12.x 的操作纪律走：先 `caddy validate` 再 `caddy reload`，**不碰** `docker compose up -d`。
 >
