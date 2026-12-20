@@ -135,7 +135,7 @@ class Principal:
 
     identity: str        # "browser" | "agent" | "anon"
     user: str            # "owner" | "alice" | ...
-    bucket: str          # "ip:<addr>" | "agent:<sha256[:16]>"
+    bucket: str          # "ip:<addr>" | "user:<sha256[:16]>" | "agent:<sha256[:16]>"
 
 
 def resolve_principal(
@@ -207,14 +207,18 @@ def decide_without_lookup(
 
     # ① 反代注入的身份（只信回环来源 / 非空白 / 无多头歧义）
     if remote_user and ctx.client_ip == TRUSTED_EDGE_ADDR:
-        # ⚠️ 桶键是 **ip**（不是 agent 桶）：`identity()` 先判边缘鉴权 ⇒ 它是 browser 档，
-        #    而旧实现的桶键只有在 `identity == "agent"` 时才走哈希桶。这里必须一致，
-        #    否则「过 Authelia 的浏览器请求」会与「服务间请求」抢同一个桶。
-        return Principal("browser", _map_owner(remote_user, owner_user), "ip:" + ctx.client_ip)
+        # ⚠️ **桶键按用户**（`user:<sha256[:16]>`），不是按 IP —— 2026-12-20 收口。
+        #    部署态 `client_address` **恒为 127.0.0.1**（Caddy 反代在后）⇒ 按 IP 分桶 =
+        #    全站共用一个桶：多用户下彼此挤额度，而且**一个人刷满就把所有人挡在 429**
+        #    （评审回件点名的"限速按用户"）。用户名同样不进桶键原文（表会被 dump /
+        #    日志化），与 agent 桶同一套 `_hash_bucket`。
+        return Principal("browser", _map_owner(remote_user, owner_user),
+                         "user:" + _hash_bucket(remote_user))
 
     # ② 浏览器会话 cookie
     if cookie and hmac.compare_digest(cookie, cookie_value):
-        # 桶按 IP（浏览器没有"每人一把凭据"的概念；cookie 是派生值、不该进桶键）
+        # 桶按 IP（这条是**单用户 / 开发态**的路：cookie 是派生值、不该进桶键；
+        # 部署态的多用户走 ① 的边缘鉴权，那条已经按用户分桶了）
         return Principal("browser", "owner", "ip:" + ctx.client_ip)
 
     # ③ 实例级那把服务间 Bearer：命中即 owner，**零次查库**

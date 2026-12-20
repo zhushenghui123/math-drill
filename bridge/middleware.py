@@ -177,6 +177,14 @@ class RateLimiter:
 #: 闸门只管这两类前缀（静态面与 `/setup` 自身有别的规则）
 GATE_PREFIXES = ("/api/", "/m/")
 
+#: 教练面（`/coach-api/*`，同一进程内 mount，见 `bridge/api.py`）**只吃限速**、不过研数凭据门。
+#: 为什么：教练有自己的鉴权（口令 / 反代 Remote-User，`/coach-api/auth/status` 就是给前端
+#: 探状态的），加研数的 cookie/Bearer 门会把教练前端整条打断；但**限速它一条都没有**
+#: （`GATE_PREFIXES` 不含它）⇒ 一个脚本可以把同进程里的 SSE 与 SQLite 打满。
+#: 桶键加上 `coach:` 前缀：与研数面的额度**分开算**（同一个用户刷研数的接口不该把教练饿死）。
+COACH_GATE_PREFIX = "/coach-api/"
+COACH_BUCKET_PREFIX = "coach:"
+
 #: 会改状态的 HTTP 方法（Origin 闸只管这些；GET/HEAD 是安全方法）
 WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 
@@ -319,8 +327,12 @@ class DrillGateMiddleware:
         self.max_body = max_body
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope.get("type") != "http" or not str(scope.get("path", "")).startswith(
-                GATE_PREFIXES):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        gate_path = str(scope.get("path", ""))
+        is_coach = gate_path.startswith(COACH_GATE_PREFIX)
+        if not (is_coach or gate_path.startswith(GATE_PREFIXES)):
             await self.app(scope, receive, send)
             return
 
@@ -345,8 +357,14 @@ class DrillGateMiddleware:
             return
 
         # ① 限速（先于鉴权；桶键来自**已验证**身份，未验证者一律 IP 桶）
-        if not bridge.limiter.hit_api(principal.bucket):
+        #    教练面共用这一趟限速器，但 bucket 加 `coach:` 前缀（额度与研数面分开算）。
+        bucket = (COACH_BUCKET_PREFIX + principal.bucket) if is_coach else principal.bucket
+        if not bridge.limiter.hit_api(bucket):
             await json_response(429, {"error": "rate_limited"})(scope, receive, send)
+            return
+        if is_coach:
+            # 教练面的鉴权归教练（`coach/api.py`）—— 这里只限速，不拦凭据
+            await self.app(scope, receive, send)
             return
 
         # ② 凭据门

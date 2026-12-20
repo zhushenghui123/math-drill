@@ -1163,3 +1163,49 @@ class SingleQuestionAndSettingsCase(ServerCase):
         self.assertEqual(status, 200, out)
         self.assertEqual(out["data"]["settings"], want,
                          "整块 PUT 必须仍然跳过 settings（否则两台设备互踩）")
+
+
+class CoachFaceAndPerUserBucketCase(ServerCase):
+    """2026-12-20 收口：限速**按用户**（边缘身份）+ 教练面独立限速。
+
+    两件事同一个病因：部署态 `client_address` 恒为 `127.0.0.1`（Caddy 反代在后）。
+      · 浏览器桶按 IP ⇒ 全站一个桶：一个人刷满就把所有人挡在 429（评审回件点名）。
+        边缘身份（`Remote-User`，只信回环来源）⇒ 桶键改 `user:<sha256[:16]>`（**用户名不进键**）。
+      · `/coach-api/*` 在同进程内 mount，但 `GATE_PREFIXES` 不含它 ⇒ **一条限速都没有**。
+        现在它只吃限速（凭据门仍归教练自己），桶键加 `coach:` 前缀与研数面分账。
+    """
+
+    api_per_minute = 3
+
+    def test_52_edge_identity_is_bucketed_per_user(self) -> None:
+        alice = [self.url("/api/state"), {"Remote-User": "alice"}]
+        bob = [self.url("/api/state"), {"Remote-User": "bob"}]
+
+        for _ in range(self.api_per_minute):
+            status, body, _ = _req(alice[0], headers=alice[1])
+            self.assertEqual(status, 200, body)
+        self.assertEqual(_req(alice[0], headers=alice[1])[0], 429, "alice 的桶该打满了")
+
+        # ⚠️ 本用例的要害：bob 不该被 alice 的额度连累（按 IP 分桶时这里会 429）
+        status, body, _ = _req(bob[0], headers=bob[1])
+        self.assertEqual(status, 200, body)
+
+        keys = self.bridge.limiter.api_bucket_ids()
+        self.assertEqual(len([k for k in keys if k.startswith("user:")]), 2, keys)
+        for key in keys:
+            self.assertNotIn("alice", key)
+            self.assertNotIn("bob", key)
+
+    def test_53_coach_face_is_rate_limited_in_its_own_bucket(self) -> None:
+        statuses = []
+        for _ in range(self.api_per_minute + 1):
+            status, _, _ = _req(self.url("/coach-api/auth/status"), cookie=self.cookie)
+            statuses.append(status)
+        self.assertNotEqual(statuses[0], 429, "前几次不该被限速")
+        self.assertEqual(statuses[-1], 429, f"教练面必须有上限，实际 {statuses}")
+
+        # 与研数面分账：教练桶打满之后研数面照旧（同一个用户、同一个 IP）
+        self.assertEqual(_req(self.url("/api/state"), cookie=self.cookie)[0], 200)
+
+        keys = self.bridge.limiter.api_bucket_ids()
+        self.assertTrue(any(k.startswith("coach:") for k in keys), keys)
