@@ -28,6 +28,23 @@
 1. **不回显**：API 只回 `key_hint`（末 4 位）与 `configured`，全文只进进程内存；
 2. **不进日志**：本模块不打印 key；调用方（api.py）也不许把 body 打进日志；
 3. **不写进 blob / 不进备份脚本的 `blob*.json`**（那是同步面，会被下发给浏览器）。
+
+## ⚠️ 2026-12-20 安全收口（评审回件 P0）：**用户不再自填上游 URL**
+
+第一版让用户填 `provider_url`，只做 `https://` / `http://127.0.0.1` / `http://localhost`
+的**字符串前缀**校验。评审复现出三条 P0：
+
+1. **本机/内网 SSRF**：`http://127.0.0.1:2019`（Caddy admin）、`:5984`（CouchDB）、
+   `:9091`（Authelia）全部放行，且上游 `>=400` 的响应体会被回显进 `attempts.detail`；
+2. **前缀欺骗**：`url.startswith("http://localhost")` 对 `http://localhost.evil.com/v1`
+   为真 ⇒ 强制 HTTPS 被绕过，`Authorization: Bearer <key>` 明文出公网；
+3. **实例私有头泄漏**：调用方会把实例级 `V2_HEADER_*`（网关会话/鉴权头）拼进
+   用户自定义 URL 的请求里。
+
+⇒ 现在：**用户只能从服务端固定的 `PROVIDERS` 表里选一个 `provider` id**
+（`deepseek` / `openai` / `siliconflow` / `openrouter` / `moonshot` / `zhipu`）；
+URL 由服务端查表得出，用户没有任何入口把它指向别处。加一家 = 改这张表的一行
+（那是运维改动，不是用户输入）。
 """
 
 from __future__ import annotations
@@ -44,6 +61,18 @@ MIN_KEY_LENGTH = 8
 MAX_KEY_LENGTH = 4096
 DIR_NAME = "llm"
 
+#: **服务端固定**的上游表（id → 完整 chat/completions 端点）。
+#: 用户输入的是这里的 **key**（枚举），不是 URL —— 见模块 docstring 的 P0 收口说明。
+#: 加一家 = 在这张表里加一行（运维改动）；改错 URL 只会 404，不会变成 SSRF 面。
+PROVIDERS: dict[str, str] = {
+    "deepseek": "https://api.deepseek.com/v1/chat/completions",
+    "openai": "https://api.openai.com/v1/chat/completions",
+    "siliconflow": "https://api.siliconflow.cn/v1/chat/completions",
+    "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+    "moonshot": "https://api.moonshot.cn/v1/chat/completions",
+    "zhipu": "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+}
+
 
 class LlmKeyError(ValueError):
     """入参不合法（映射成 400，与本仓 `ValueError → 400` 的口径一致）。"""
@@ -59,8 +88,19 @@ def _path(data_dir: str | Path, user: str) -> Path:
     return _root(data_dir) / f"{digest}.json"
 
 
-def validate(provider_url: str | None, model: str | None, api_key: str) -> tuple[str, str, str]:
-    """入参归一化 + 校验。返回 `(provider_url, model, api_key)`。"""
+def resolve_provider_url(provider: str | None) -> str | None:
+    """provider id → 端点。空 / 不在表里 ⇒ `None`（调用方回落实例默认）。"""
+    if not provider:
+        return None
+    return PROVIDERS.get(provider.strip().lower())
+
+
+def validate(provider: str | None, model: str | None, api_key: str) -> tuple[str, str, str]:
+    """入参归一化 + 校验。返回 `(provider, model, api_key)`。
+
+    `provider` **只能是 `PROVIDERS` 的 key 或空**（空 = 沿用实例默认上游）——
+    用户给不出任何 URL，也就没有 SSRF 面（见模块 docstring）。
+    """
     key = (api_key or "").strip()
     if len(key) < MIN_KEY_LENGTH:
         raise LlmKeyError(f"API key 太短（至少 {MIN_KEY_LENGTH} 位）")
@@ -68,28 +108,33 @@ def validate(provider_url: str | None, model: str | None, api_key: str) -> tuple
         raise LlmKeyError(f"API key 太长（上限 {MAX_KEY_LENGTH} 位）")
     if any(ch.isspace() for ch in key):
         raise LlmKeyError("API key 里不该有空白字符（贴整段文本了？）")
+    if not key.isascii():
+        # ⚠️ 非 ASCII 的 key 会在 httpx 建请求时抛 UnicodeEncodeError（也是 ValueError），
+        #    被 transport 记成 `sent=True, protocol_error` —— 三态失真：1 个字节都没发出去。
+        #    在这里当场拒掉，错误信息才对得上。
+        raise LlmKeyError("API key 只能是 ASCII 字符（是不是贴进中文了？）")
 
-    url = (provider_url or "").strip()
-    if url:
-        if not (url.startswith("https://") or url.startswith("http://127.0.0.1")
-                or url.startswith("http://localhost")):
-            # 非 https 会让 key 明文过网。只额外放行回环（本机联调/自建网关）。
-            raise LlmKeyError("上游地址必须是 https://（或本机回环地址）")
-        if len(url) > 500:
-            raise LlmKeyError("上游地址太长")
+    prov = (provider or "").strip().lower()
+    if prov and prov not in PROVIDERS:
+        raise LlmKeyError(
+            "不认识的提供商 id —— 只能是 " + " / ".join(sorted(PROVIDERS)) + "（留空 = 沿用实例默认）"
+        )
 
     name = (model or "").strip()
     if len(name) > 200:
         raise LlmKeyError("模型名太长")
     if any(ch.isspace() for ch in name):
         raise LlmKeyError("模型名里不该有空白字符")
-    return url, name, key
+    if prov and not name:
+        # 各家模型名不通用（实例默认那个是网关命名，发去官方端点必 404）⇒ 选了提供商就必须给模型名
+        raise LlmKeyError("选了提供商就要填模型名（各家模型名不通用）")
+    return prov, name, key
 
 
-def write_user_llm(data_dir: str | Path, user: str, *, provider_url: str,
+def write_user_llm(data_dir: str | Path, user: str, *, provider: str,
                    model: str, api_key: str) -> dict:
     """写一个用户的上游配置（**覆盖式**）。返回脱敏后的视图。"""
-    url, name, key = validate(provider_url, model, api_key)
+    prov, name, key = validate(provider, model, api_key)
     root = _root(data_dir)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with_suppress = 0o700
@@ -97,7 +142,7 @@ def write_user_llm(data_dir: str | Path, user: str, *, provider_url: str,
         os.chmod(root, with_suppress)
     except OSError:                        # 目录属主不对时不至于起不来（权限位会在下面写到文件上）
         pass
-    payload = {"user": user, "provider_url": url, "model": name, "api_key": key}
+    payload = {"user": user, "provider": prov, "model": name, "api_key": key}
     path = _path(data_dir, user)
     fd, tmp = tempfile.mkstemp(dir=str(root), prefix=".llm-", suffix=".tmp")
     try:
@@ -131,7 +176,17 @@ def read_user_llm(data_dir: str | Path, user: str) -> dict | None:
         return None
     if not isinstance(obj, dict) or not isinstance(obj.get("api_key"), str):
         return None
-    return obj
+    # ⚠️ 只认新形状（provider id）。老文件带的是用户自填的 `provider_url` ——
+    #    那是 P0 面，**不认**（当作"没配"，回落实例默认），别让它复活。
+    prov = obj.get("provider")
+    if not isinstance(prov, str) or (prov and prov not in PROVIDERS):
+        return None
+    model = obj.get("model")
+    return {
+        "provider": prov,
+        "model": model if isinstance(model, str) else "",
+        "api_key": obj["api_key"],
+    }
 
 
 def delete_user_llm(data_dir: str | Path, user: str) -> bool:
@@ -151,12 +206,18 @@ def key_hint(api_key: str) -> str:
 
 
 def public_view(payload: dict | None) -> dict:
-    """脱敏视图（API 响应形状）：**没有 `api_key` 字段**。"""
+    """脱敏视图（API 响应形状）：**没有 `api_key` 字段**。
+
+    `provider_url` 是**服务端查表的结果**（不是用户输入的回显）—— 给前端显示"你连到哪"。
+    """
     if not payload:
-        return {"configured": False, "provider_url": None, "model": None, "key_hint": None}
+        return {"configured": False, "provider": None, "provider_url": None,
+                "model": None, "key_hint": None}
+    prov = payload.get("provider") or None
     return {
         "configured": True,
-        "provider_url": payload.get("provider_url") or None,
+        "provider": prov,
+        "provider_url": resolve_provider_url(prov),
         "model": payload.get("model") or None,
         "key_hint": key_hint(payload.get("api_key") or ""),
     }
@@ -165,10 +226,12 @@ def public_view(payload: dict | None) -> dict:
 __all__ = [
     "LlmKeyError",
     "MIN_KEY_LENGTH",
+    "PROVIDERS",
     "delete_user_llm",
     "key_hint",
     "public_view",
     "read_user_llm",
+    "resolve_provider_url",
     "validate",
     "write_user_llm",
 ]

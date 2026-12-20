@@ -101,14 +101,35 @@ async def test_validation_rejects_bad_input(mt):
         r = await c.put("/api/settings/llm", json={"api_key": "short"},
                         headers={"Remote-User": ALICE})
         assert r.status_code == 400
+        # ⚠️ 2026-12-20 安全收口（评审 P0）：**用户不再能填上游 URL**。
+        #    多传一个 `provider_url` 会被 `extra="forbid"` 当成 422（写错了），
+        #    而不是静默忽略 —— 静默忽略会让"我以为设置了"变成一次诡异排查。
         r = await c.put("/api/settings/llm",
                         json={"api_key": "sk-1234567890", "provider_url": "http://evil.example/v1"},
                         headers={"Remote-User": ALICE})
-        assert r.status_code == 400, "非 https 的远端地址要拒（key 会明文过网）"
+        assert r.status_code == 422, "自填 URL 这个入口已经不存在了"
+        # 不认识的 provider id → 400（不是 500、更不是"照用"）
         r = await c.put("/api/settings/llm",
-                        json={"api_key": "sk-1234567890", "provider_url": "https://api.example/v1"},
+                        json={"api_key": "sk-1234567890", "provider": "evil", "model": "m"},
+                        headers={"Remote-User": ALICE})
+        assert r.status_code == 400
+        # 选了提供商但没给模型名 → 400（各家模型名不通用，实例默认那个会 404）
+        r = await c.put("/api/settings/llm",
+                        json={"api_key": "sk-1234567890", "provider": "deepseek"},
+                        headers={"Remote-User": ALICE})
+        assert r.status_code == 400
+        # 合法的 provider id + 模型名 → 200，且回给自己的 provider_url 是**服务端查表**得出的
+        r = await c.put("/api/settings/llm",
+                        json={"api_key": "sk-1234567890", "provider": "deepseek", "model": "deepseek-chat"},
                         headers={"Remote-User": ALICE})
         assert r.status_code == 200, r.text
+        assert r.json()["provider"] == "deepseek"
+        assert r.json()["provider_url"] == llm_keys.PROVIDERS["deepseek"]
+        # 非 ASCII 的 key 当场拒（否则 httpx 建请求时 UnicodeEncodeError，被记成"发过了"）
+        r = await c.put("/api/settings/llm",
+                        json={"api_key": "sk-你好你好你好你好", "model": "m"},
+                        headers={"Remote-User": ALICE})
+        assert r.status_code == 400
         # 未认证 → 401（依赖层先挡）
         r = await c.get("/api/settings/llm")
         assert r.status_code == 401
@@ -119,13 +140,30 @@ def test_file_name_is_hash_and_round_trips(mt_path=None):
     import tempfile
 
     with tempfile.TemporaryDirectory() as d:
-        llm_keys.write_user_llm(d, "../../etc/passwd", provider_url="", model="m",
+        llm_keys.write_user_llm(d, "../../etc/passwd", provider="", model="m",
                                 api_key="sk-abcdefgh")
         files = list((Path(d) / "llm").iterdir())
         assert len(files) == 1
         assert files[0].name.endswith(".json") and "passwd" not in files[0].name
         row = llm_keys.read_user_llm(d, "../../etc/passwd")
         assert row and row["api_key"] == "sk-abcdefgh"
+
+
+def test_legacy_provider_url_file_is_ignored():
+    """老形状（用户自填 `provider_url`）的文件**不认** —— 当作没配，别让它复活成 SSRF 面。"""
+    import json
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d) / "llm"
+        root.mkdir(mode=0o700)
+        digest = __import__("hashlib").sha256(b"alice").hexdigest()[:32]
+        (root / f"{digest}.json").write_text(
+            json.dumps({"user": "alice", "provider_url": "http://127.0.0.1:2019",
+                        "model": "m", "api_key": "sk-abcdefgh12"}),
+            encoding="utf-8",
+        )
+        assert llm_keys.read_user_llm(d, "alice") is None
 
 
 def test_upstream_resolution_rules():
@@ -145,14 +183,14 @@ def test_upstream_resolution_rules():
         # 管理员没填 ⇒ 用实例那份
         assert _upstream_for_actor(state, OWNER, is_admin=True)[1]["Authorization"] == "Bearer INSTANCE-KEY"
 
-        # 填了自己的 ⇒ 用他自己的（并保留实例那些非 Authorization 的头）
+        # 填了自己的 ⇒ 用他自己的；⚠️ **实例的私有头一个都不许带**（评审 P0 #3）
         state.upstream_headers = {"Authorization": "Bearer INSTANCE-KEY", "X-Extra": "1"}
-        llm_keys.write_user_llm(d, ALICE, provider_url="https://mine.example/v1",
+        llm_keys.write_user_llm(d, ALICE, provider="deepseek",
                                 model="alice-model", api_key="sk-alice-key")
         url, headers, model = _upstream_for_actor(state, ALICE, is_admin=False)
-        assert url == "https://mine.example/v1"
-        assert headers["Authorization"] == "Bearer sk-alice-key"
-        assert headers["X-Extra"] == "1"
+        assert url == llm_keys.PROVIDERS["deepseek"], "URL 只能来自服务端那张表"
+        assert headers == {"Authorization": "Bearer sk-alice-key"}, headers
+        assert "X-Extra" not in headers, "实例级 V2_HEADER_* 不许发给用户自己的上游（会外泄）"
         assert model == "alice-model"
 
         # 实例没配 key（自建网关 / mock）⇒ 谁都不拦

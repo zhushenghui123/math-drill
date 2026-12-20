@@ -1254,3 +1254,44 @@ class RoleGateCase(ServerCase):
         status, _, _ = _req(self.url("/m/qbank/list?limit=1"),
                             headers={"Remote-User": "alice"})
         self.assertEqual(status, 200)
+
+    def test_55_feedback_queue_is_admin_only(self) -> None:
+        """报错队列是**别人的**备注与题号（评审 #4）：`list` 进 `admin_rpc`。
+
+        2026-12-20 前：普通成员 `GET /m/feedback/list` 能读到全站所有人的
+        `user_id` / `qid` / `note` / 时间戳（实测复现）；现在成员 403、管理员照旧能看。
+        写（`file`）不受影响 —— 那是**自己**的反馈。
+        """
+        status, out, _ = _req(self.url("/m/feedback/file"), method="POST",
+                              body={"qid": QUESTION["id"], "kind": "stem",
+                                    "note": "alice 的私密备注"},
+                              headers={"Remote-User": "alice"})
+        self.assertEqual(status, 200, out)
+
+        status, out, _ = _req(self.url("/m/feedback/list"),
+                              headers={"Remote-User": "alice"})
+        self.assertEqual(status, 403, out)
+        self.assertEqual(out, {"error": "forbidden"})
+
+        status, out, _ = _req(self.url("/m/feedback/list"),
+                              headers={"Remote-User": "zhu"})
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out.get("n"), 1)
+
+    def test_56_remote_user_gets_no_md_session_cookie(self) -> None:
+        """边缘身份（`Remote-User`）**不再下发** `md_session`（评审 #5，提权隐患）。
+
+        那张 cookie 的派生值在 cookie 档被判成 `user="owner", admin=True`；
+        普通成员拿到它、再从绕过边缘的路径重放 = 直接当 owner（实测 200）。
+        纯 cookie 档（dev / 单用户，没有 Remote-User）**照旧**下发 —— 否则本地开发就断粮。
+        """
+        status, _, hdrs = _req(self.url("/api/state"),
+                               headers={"Remote-User": "alice"})
+        self.assertEqual(status, 200)
+        self.assertIsNone(hdrs.get("set-cookie"),
+                          "边缘来的请求不许发 md_session")
+
+        status, _, hdrs = _req(self.url("/api/state"), cookie=self.cookie)
+        self.assertEqual(status, 200)
+        self.assertIn("md_session", (hdrs.get("set-cookie") or ""),
+                      "纯 cookie 档要保留滑动续期")

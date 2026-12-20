@@ -386,7 +386,12 @@ class DrillGateMiddleware:
         #    429 / 401 不带 Set-Cookie（G3.3），而**体超限的 400 带**（旧实现是在
         #    置位 `_refresh_cookie` 之后才读体报的错）。挪到读体之后就会在双服对拍里
         #    多出一条 set-cookie 差异。
-        if principal.identity == "browser":
+        if principal.identity == "browser" and not principal.edge:
+            # ⚠️ 2026-12-20 安全收口（评审 #5）：**边缘鉴权来的请求不下发 md_session**。
+            #    那个派生值在 cookie 档被判成 `user="owner", admin=True`；普通成员拿到它、
+            #    再从任何绕过 edge 的路径重放 = 直接提权成 owner。
+            #    边缘身份的有效期由 Authelia / IdP 管，本来也不需要这张 cookie。
+            #    （dev / 纯 cookie 单用户态 `edge=False`，行为不变。）
             send = _with_cookie(send, bridge.cookie_header())
 
         # ④ 请求体上限（Content-Length 先看，chunked 靠流式累计）

@@ -2547,3 +2547,52 @@ ADR-064 之后教练面能安全地多用户了，但上游模型还是**一把 
 **验收**：`tests/coach` 的 `test_llm_settings.py`（4 条：PUT/GET/DELETE 往返且**响应里没有
 key 全文**、他人看不到、文件 0600/目录 0700/文件名不含用户名、非法入参 400、
 上游解析四条规则）。coach pytest 683 → 687。
+
+---
+
+### ADR-065 修订（2026-12-20）· 评审回件四天后的 P0 收口：**用户不再自填上游 URL**
+
+第二轮独立评审在 `ce6084d` 上复现出三条 P0，都出在 ADR-065 第 2 条边界里：
+
+1. **本机/内网 SSRF**：`validate()` 放行 `http://127.0.0.1:*` 与 `http://localhost:*`，
+   于是 `http://127.0.0.1:2019`（Caddy admin，**当前线上没 `admin off`**）、`:5984`（CouchDB）、
+   `:9091` 都能被普通成员打，且上游 `>=400` 的响应体会被回显进 `attempts.detail`（前 2000 字节）；
+2. **`startswith` 前缀欺骗**：`http://localhost.evil.com/v1`、`http://127.0.0.1.evil.com`、
+   `http://localhost@evil.com` 都命中原校验 ⇒ 强制 HTTPS 失效，`Authorization: Bearer <key>`
+   明文出公网；
+3. **实例私有头外泄**：`_upstream_for_actor` 把实例级 `V2_HEADER_*`（除 Authorization 外的全部）
+   拼进用户自定义 URL 的请求里 —— 网关会话头/私有鉴权头会被用户的上游看到。
+
+**修订（改动已落，`coach/llm_keys.py` + `coach/api.py`）**：
+
+- **删掉 `provider_url` 入口**：用户输入的是**枚举 id**（`PROVIDERS` 表：deepseek / openai /
+  siliconflow / openrouter / moonshot / zhipu），URL 由服务端查表得出。加一家 = 改表里一行。
+  `LlmSettingsBody` 的 `extra="forbid"` ⇒ 多传 `provider_url` 直接 **422**（不静默忽略）。
+- **选了 provider 就必须给 model**（各家模型名不通用，实例默认那个是网关命名，发去官方端点必 404）。
+- **用户自己的 key**：请求头**只有** `{"Authorization": "Bearer <key>"}`，**不再合并实例 `V2_HEADER_*`**。
+- **老形状文件不认**：带 `provider_url` 的旧 JSON 一律 `read_user_llm → None`（当作"没配"），
+  不让它复活成 SSRF 面。线上 `llm/` 目录为空（实测），无一例受影响。
+- 顺带：`validate` 加 `key.isascii()`（非 ASCII key 会在 httpx 建请求时 `UnicodeEncodeError`，
+  被 transport 记成 `sent=True, protocol_error` —— 一个字节都没发出去却像"发过了/没确认"，
+  三态失真）；`logging_setup` 把 `httpx` / `httpcore` 提到 WARNING（它们 INFO 记**完整 URL**，
+  日志里会出现查询串或 `user:pass@`）。
+- `public_view` 多回一个 `provider` 字段；`provider_url` 仍是响应里的字段，但它是**服务端查表结果**
+  （给前端显示"你连到哪"），不是用户输入的回显。
+
+**同批的两个跨租户/提权收口**（都来自同一份评审回件）：
+
+- `modules/feedback/manifest.json` 加 `"admin_rpc": ["list"]` —— 报错队列是**别人的** `user_id` /
+  `qid` / `note` / 时间戳（实测 bob 能读到 alice 的私密备注）；成员现在 403。
+  `bridge/service.py` 的 `_USER_KW` 补 `record_report`（原先靠模块自己从 payload 取 `_user` 侥幸没串）。
+- `bridge/auth.py` 的 `Principal` 加 `edge: bool`；`bridge/middleware.py` **不再给边缘身份
+  （`Remote-User`）下发 `md_session` 滑动续期 Cookie**。那个派生值在 cookie 档被判成
+  `user="owner", admin=True` —— 普通成员拿到它再从任何绕过边缘的路径重放 = 直接当 owner
+  （评审实测 200）。边缘身份的生命周期归 Authelia / IdP 管。纯 cookie 档（dev）不变。
+
+**验收**：`tests/contract_cases.py` 的 G2.8 由「Remote-User → 200 + 下发 cookie」改成
+「200，**不下发 md_session**」；`tests/coach` 里的 `test_llm_settings.py` 增补（旧 `provider_url` → 422、
+不认识的 provider → 400、provider 无 model → 400、非 ASCII key → 400、legacy 文件被忽略、
+用户 key 的 headers 里没有实例的 `X-Extra`）；`tests/test_api.py` 的 `RoleGateCase` 加
+`test_55`（报错队列 403/200）与 `test_56`（边缘不下发 cookie / cookie 档照旧续期）。
+门禁：unittest 355 → 357 · coach pytest 688 → 688（新增的用例就在这个文件里）·
+contract_diff 87 PASS / 0 FAIL / 0 GAP。

@@ -148,10 +148,11 @@ def build_cases(env: dict) -> list[dict]:
     add("G2.7", "MUST", "main", "坏 Bearer → 401（提示串不得泄露期望形状）",
         req={"method": "GET", "path": "/api/state", "auth": "bad_bearer"},
         expect={"status": 401, "json": {"error": "unauthorized"}})
-    add("G2.8", "MUST", "main", "Remote-User（回环来源）→ 浏览器身份 200 + 下发 cookie",
+    add("G2.8", "MUST", "main",
+        "Remote-User（回环来源）→ 浏览器身份 200，**不下发 md_session**（2026-12-20 收口）",
         req={"method": "GET", "path": "/api/state", "auth": "remote"},
         expect={"status": 200, "json": keys_only("server_version", "data"),
-                "set_cookie": {"name": "md_session", "value": env["session"]}})
+                "set_cookie": "absent"})
     add("G2.9", "MUST", "main", "匿名 /m/qbank/list → 401（模块路由同样过门）",
         req={"method": "GET", "path": "/m/qbank/list"},
         expect={"status": 401, "json": {"error": "unauthorized"}})

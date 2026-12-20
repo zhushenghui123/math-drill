@@ -146,6 +146,12 @@ class Principal:
     bucket: str          # "ip:<addr>" | "user:<sha256[:16]>" | "agent:<sha256[:16]>"
     #: 管理员（= `user == ADMIN_USER`）。跨用户写（改题库难度）只给它。
     admin: bool = False
+    #: 这个 browser 身份是不是**边缘鉴权（`Remote-User`）给的**。
+    #: ⚠️ 2026-12-20 安全收口（评审 #5）：边缘来的请求**不许**再下发 `md_session`
+    #:    滑动续期 Cookie —— 那个派生值一旦被普通成员拿到、又在绕过边缘的路径上重放，
+    #:    `resolve_principal` 的 cookie 档会把它判成 `user="owner", admin=True`（提权）。
+    #:    边缘身份的生命周期归 Authelia/IdP 管，不归我们这张 cookie 管。
+    edge: bool = False
 
 
 def resolve_principal(
@@ -226,7 +232,7 @@ def decide_without_lookup(
         #    日志化），与 agent 桶同一套 `_hash_bucket`。
         mapped = _map_owner(remote_user, owner_user)
         return Principal("browser", mapped, "user:" + _hash_bucket(remote_user),
-                         admin=mapped == ADMIN_USER)
+                         admin=mapped == ADMIN_USER, edge=True)
 
     # ② 浏览器会话 cookie
     if cookie and hmac.compare_digest(cookie, cookie_value):

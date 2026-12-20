@@ -331,7 +331,11 @@ class UserScopedStore:
     _USER_KW = ("list_attempts", "list_attempt_stats", "record_attempt", "record_note",
                 "list_notes", "get_blob", "put_blob", "put_settings",
                 # ADR-027：当天题单是按人的（agent 给谁排、就只有谁看得见）
-                "put_daily_plan", "get_daily_plan")
+                "put_daily_plan", "get_daily_plan",
+                # 2026-12-20 安全收口（评审 #4）：报错回流是**按人**写的
+                #（`question_reports.user_id`）—— 漏了它，`record_report` 只能靠
+                # 模块自己从 payload 里取 `_user` 侥幸没串。列进来 = 结构上收口。
+                "record_report")
 
     def __init__(self, store, user: str) -> None:
         self._store = store

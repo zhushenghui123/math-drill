@@ -84,6 +84,7 @@ from coach.llm_keys import (
     delete_user_llm,
     public_view,
     read_user_llm,
+    resolve_provider_url,
     write_user_llm,
 )
 from coach.migrations import ensure_schema
@@ -615,7 +616,8 @@ class LlmSettingsBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     api_key: str = Field(min_length=1, max_length=4096)
-    provider_url: str | None = None
+    #: 服务端固定的提供商 id（见 `coach/llm_keys.py` 的 `PROVIDERS`）；空 = 沿用实例默认上游。
+    provider: str | None = None
     model: str | None = None
 
 
@@ -624,21 +626,23 @@ def _upstream_for_actor(state_obj, actor: str, *, is_admin: bool) -> tuple[str, 
 
     返回 `(url, headers, model)`。三条规则：
 
-    1. 用户填了自己的 key ⇒ 用它（`provider_url` / `model` 留空则沿用实例默认）；
+    1. 用户填了自己的 key ⇒ 用它（`provider` 留空则沿用实例默认上游；`model` 留空则沿用实例默认）；
     2. 没填 + 是管理员（`owner`）⇒ 用实例那份（`V2_API_KEY` 的老行为，别让自己用不了）；
     3. 没填 + 不是管理员 + 实例那份 key **存在** ⇒ 400，明说去哪儿填；
     4. 实例根本没配 key（自建网关 / mock / 测试）⇒ 不拦（没有"花谁的钱"的问题）。
 
     ⚠️ 只在这里拼 Authorization，**不**改 `state.upstream_headers`（那是实例级共享字典，
     每个并发 Run 各读各的会互相踩）。
+
+    ⚠️⚠️ 2026-12-20 安全收口（评审 P0）：**用户自己那把 key 的请求只带 Authorization**，
+    **绝不合并实例级 `V2_HEADER_*`**（那可能是网关会话头/私有鉴权头，发给用户指定的站点
+    等于外泄）。用户也再没有 `provider_url` 入口 —— 网址只能来自服务端 `PROVIDERS` 表。
     """
     row = read_user_llm(state_obj.data_dir, actor) if getattr(state_obj, "data_dir", "") else None
-    base_headers = {k: v for k, v in state_obj.upstream_headers.items()
-                    if k.lower() != "authorization"}
     if row:
         return (
-            row.get("provider_url") or state_obj.upstream_url,
-            {**base_headers, "Authorization": f"Bearer {row['api_key']}"},
+            resolve_provider_url(row.get("provider")) or state_obj.upstream_url,
+            {"Authorization": f"Bearer {row['api_key']}"},
             row.get("model") or state_obj.model,
         )
     has_instance_key = "Authorization" in state_obj.upstream_headers
@@ -1112,7 +1116,7 @@ def create_app(state: AppState) -> FastAPI:
         try:
             view = write_user_llm(
                 state.data_dir, actor,
-                provider_url=body.provider_url or "",
+                provider=body.provider or "",
                 model=body.model or "",
                 api_key=body.api_key,
             )

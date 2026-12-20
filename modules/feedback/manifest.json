@@ -7,9 +7,10 @@
     "list"
   ],
   "write_rpc": ["file"],
+  "admin_rpc": ["list"],
   "blob_fields": [],
   "deps": [
     "core"
   ],
-  "description": "报错回流（ADR-022，phase 1：与 qbank 落地时同样的改法——P3 预留窗口在实现时前移）：做题时一键把 qid + 原因入修复队列（旁表 question_reports，不动 questions）。file = 写一条；list = 看未处理的（给管理员/后一批清洗用）"
+  "description": "报错回流（ADR-022，phase 1：与 qbank 落地时同样的改法——P3 预留窗口在实现时前移）：做题时一键把 qid + 原因入修复队列（旁表 question_reports，不动 questions）。file = 写一条；list = 看未处理的（给管理员/后一批清洗用）。⚠️ 2026-12-20 安全收口：`list` 列进 `admin_rpc` —— 它是**别人的**备注与题号（跨租户），只给管理员看；普通成员调它 403。"
 }

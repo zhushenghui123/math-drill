@@ -125,6 +125,12 @@ def configure_logging(
     root = logging.getLogger()
     root.handlers = [handler]
     root.setLevel(level)
+    # ⚠️ 2026-12-20 安全收口（评审 #7）：root 是 INFO ⇒ `httpx` 会把**完整请求 URL**
+    #    写成一行日志（`HTTP Request: POST https://…?key=… "HTTP/1.1 200"`）。用户自填
+    #    的上游地址里若带查询串/`user:pass@`，等于把凭据写进生产 JSON 日志。
+    #    提高它到 WARNING：正常请求不再记，真出错（异常/4xx 的重试）还看得到。
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 def configure_logging_for_tests(stream: TextIO, fmt: str = "json") -> None:
