@@ -427,6 +427,7 @@ math-drill/
 │       ├── test_math_tools.py     # 研数 8 工具客户端
 │       ├── test_sympy_tool.py     # math_verify 隔离子进程
 │       ├── test_multitenant.py    # 多租户隔离（ADR-064）：跨用户 404 / 角色闸 / 老行收纳 / 工具上下文
+│       ├── test_llm_settings.py   # 每用户上游凭据（ADR-065）：不回显 · 0600/哈希命名 · 谁花钱的回落规则
 │       ├── test_context_budget.py # 预算门控 / pairing / tiktoken 降级
 │       ├── test_models.py         # 数据模型与不变量
 │       ├── test_tools.py          # registry / 工具调用
@@ -757,6 +758,7 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │   ├── main.py                    # 教练**独立**进程入口（`python -m coach.main`，8770）；上线形态是单进程（见 bridge/api.py）
 │   ├── auth.py                    # 身份闸：口令 Bearer / `v2_session` cookie / 反代 `Remote-User`（单人闸 + **多用户 `ProxyPolicy`**：V2_PROXY_USERS/V2_ADMIN_USERS，ADR-064）
 │   ├── run_context.py             # 这一轮的操作者 + 角色（contextvar：`run_as(user, admin=)` —— 多租户下工具按发起者读写）
+│   ├── llm_keys.py                # 每用户自己的上游模型凭据（ADR-065）：0600 文件 + 哈希文件名，只回 key_hint
 │   ├── models.py                  # 六张表（sessions/messages/runs/run_events/approvals/attempts）+ PRAGMA + 单活唯一索引
 │   ├── migrations.py              # 教练库的显式版本 + 幂等 + 启动期 fail-closed 自检
 │   ├── txn.py                     # write_txn：写事务边界（跨 await 不持事务）

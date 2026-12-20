@@ -39,15 +39,19 @@ import contextlib
 import json
 from collections.abc import AsyncIterator
 import os
+from pathlib import Path
 from typing import Any, Callable, Literal
 from http.cookies import SimpleCookie
 from urllib.parse import urlsplit
 
 import httpx
+import structlog
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, select, text
+
+log = structlog.get_logger(__name__)
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -74,6 +78,13 @@ from coach.events import (
     EventLog,
     is_heartbeat,
     replay_then_live,
+)
+from coach.llm_keys import (
+    LlmKeyError,
+    delete_user_llm,
+    public_view,
+    read_user_llm,
+    write_user_llm,
 )
 from coach.migrations import ensure_schema
 from coach.txn import write_txn
@@ -598,6 +609,52 @@ async def _assert_run_owned(sid: str, rid: str, actor: str) -> None:
         raise HTTPException(404, "会话不存在")
 
 
+class LlmSettingsBody(BaseModel):
+    """`PUT /api/settings/llm` 的请求体。`extra="forbid"`：多传字段是写错了。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    api_key: str = Field(min_length=1, max_length=4096)
+    provider_url: str | None = None
+    model: str | None = None
+
+
+def _upstream_for_actor(state_obj, actor: str, *, is_admin: bool) -> tuple[str, dict[str, str], str]:
+    """**这一轮该用谁的上游**（ADR-065）：先看这个用户自己的 key，管理员回落到实例那份。
+
+    返回 `(url, headers, model)`。三条规则：
+
+    1. 用户填了自己的 key ⇒ 用它（`provider_url` / `model` 留空则沿用实例默认）；
+    2. 没填 + 是管理员（`owner`）⇒ 用实例那份（`V2_API_KEY` 的老行为，别让自己用不了）；
+    3. 没填 + 不是管理员 + 实例那份 key **存在** ⇒ 400，明说去哪儿填；
+    4. 实例根本没配 key（自建网关 / mock / 测试）⇒ 不拦（没有"花谁的钱"的问题）。
+
+    ⚠️ 只在这里拼 Authorization，**不**改 `state.upstream_headers`（那是实例级共享字典，
+    每个并发 Run 各读各的会互相踩）。
+    """
+    row = read_user_llm(state_obj.data_dir, actor) if getattr(state_obj, "data_dir", "") else None
+    base_headers = {k: v for k, v in state_obj.upstream_headers.items()
+                    if k.lower() != "authorization"}
+    if row:
+        return (
+            row.get("provider_url") or state_obj.upstream_url,
+            {**base_headers, "Authorization": f"Bearer {row['api_key']}"},
+            row.get("model") or state_obj.model,
+        )
+    has_instance_key = "Authorization" in state_obj.upstream_headers
+    if has_instance_key and is_admin:
+        # 管理员（通常是 owner）没填自己的 key 时用实例那份（`V2_API_KEY` 的老行为）
+        return state_obj.upstream_url, dict(state_obj.upstream_headers), state_obj.model
+    if not has_instance_key:
+        # 实例**根本没配 key**（本机 mock / 自建网关 / 测试）：没有"花谁的钱"的问题，
+        # 谁也不该被拦在 400 上 —— 否则本地/自建部署必须给每个用户发一份假 key。
+        return state_obj.upstream_url, dict(state_obj.upstream_headers), state_obj.model
+    raise HTTPException(
+        status_code=400,
+        detail="还没有配置你自己的模型 API key —— 到「设置 → 模型」里填上就能用了",
+    )
+
+
 class LoginBody(BaseModel):
     """登录请求。`extra="forbid"`：多传字段是调用方写错了，不该静默忽略。"""
 
@@ -655,6 +712,7 @@ class AppState:
         require_proxy_user: str | None = None,
         proxy_policy: ProxyPolicy | None = None,
         user_map: Callable[[str], str] | None = None,
+        data_dir: str = "",
     ) -> None:
         self.maker = maker
         self.bus = bus
@@ -743,6 +801,8 @@ class AppState:
         # 由 `bridge/api.py` 注入；单进程里两边必须用同一套 user id，否则
         # 教练读到的与研数写回的会落在**两个不同的人**名下）。默认恒等。
         self.user_map = user_map or (lambda name: name)
+        # 数据目录（每用户上游凭据的 0600 文件就落 `<data_dir>/llm/`，ADR-065）
+        self.data_dir = data_dir
 
     @property
     def proxy_policy(self) -> ProxyPolicy | None:
@@ -1023,6 +1083,58 @@ def create_app(state: AppState) -> FastAPI:
         resp = JSONResponse({"ok": True})
         resp.delete_cookie(COOKIE_NAME, path="/")
         return resp
+
+    # ---------- 模型设置（每用户自己的上游凭据，ADR-065）----------
+
+    @app.get(
+        "/api/settings/llm",
+        dependencies=_PROTECTED,
+    )
+    async def get_llm_settings(
+        request: Request, actor: str = Depends(_actor_guard)
+    ) -> dict[str, Any]:
+        """我自己的上游配置（**脱敏**：只有 `configured` / `model` / `key_hint`）。"""
+        view = public_view(read_user_llm(state.data_dir, actor))
+        # 没填自己的人是不是还能用（管理员回落到实例 key）—— 前端据此显示"可以直接用"还是"去填 key"
+        fallback = bool(
+            _actor_is_admin(request) and "Authorization" in state.upstream_headers
+        )
+        return {**view, "fallback_available": fallback}
+
+    @app.put(
+        "/api/settings/llm",
+        dependencies=_PROTECTED_WRITE,
+    )
+    async def put_llm_settings(
+        body: LlmSettingsBody, actor: str = Depends(_actor_guard)
+    ) -> dict[str, Any]:
+        """写我自己的上游配置（明文 key 只在这一次请求体里出现，**不回显、不写日志**）。"""
+        try:
+            view = write_user_llm(
+                state.data_dir, actor,
+                provider_url=body.provider_url or "",
+                model=body.model or "",
+                api_key=body.api_key,
+            )
+        except LlmKeyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        log.info("llm.settings_updated", user=actor)      # ⚠️ 只记"谁改了"，不记 key
+        return {**view, "fallback_available": False}
+
+    @app.delete(
+        "/api/settings/llm",
+        dependencies=_PROTECTED_WRITE,
+    )
+    async def delete_llm_settings(
+        request: Request, actor: str = Depends(_actor_guard)
+    ) -> dict[str, Any]:
+        """删掉我自己的配置（幂等）。删完回到"没有自己的 key"的状态。"""
+        delete_user_llm(state.data_dir, actor)
+        log.info("llm.settings_deleted", user=actor)
+        fallback = bool(
+            _actor_is_admin(request) and "Authorization" in state.upstream_headers
+        )
+        return {**public_view(None), "fallback_available": fallback}
 
     # ---------- 会话 ----------
 
@@ -1347,16 +1459,19 @@ def create_app(state: AppState) -> FastAPI:
             # 现在统一用 `ConflictOut`（`{detail, active_run_id}`）平铺。
             raise _conflict("该会话已有活跃 Run", e.active_run_id) from None
 
+        _llm = _upstream_for_actor(state, actor, is_admin=_actor_is_admin(request))
         deps = LoopDeps(
             manager=state.manager,
             log=state.log,
             buffer=state.buffer,
             registry=state.registry,
             client=state.http_client,
-            url=state.upstream_url,
-            headers=state.upstream_headers,
+            # ⚠️ 上游按**发起者**取（ADR-065）：自己的 key → 管理员回落实例那份 → 否则 400。
+            #    这一层是"谁花钱"的边界，也是 Denial of Wallet 的第一道闸。
+            url=_llm[0],
+            headers=_llm[1],
             config=state.loop_config,
-            model=state.model,
+            model=_llm[2],
             # 上下文预算的两个来源：`ModelInfo`（模型自报/人工配置）。
             # `None` = 不知道 ⇒ `context_budget` 不裁剪（不猜默认窗口）。
             context_window=(
@@ -1684,7 +1799,8 @@ async def build_state(
     if http_client is None:
         http_client = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0))
     return AppState(
-        maker, bus, log, buffer, manager, engine=engine, http_client=http_client
+        maker, bus, log, buffer, manager, engine=engine, http_client=http_client,
+        data_dir=str(Path(db_path).resolve().parent),
     )
 
 # 注：这里曾有一段 `async def lifespan(...)`，**从未被 `create_app` 挂载**。

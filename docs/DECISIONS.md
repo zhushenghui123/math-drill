@@ -2500,3 +2500,50 @@ Run 级端点作用域、白名单 403、老行收纳、contextvar 隔离）；`
 `RoleGateCase`（成员 403 且不落库 / 管理员 200 / 个人写不受影响 / 读面无闸）；
 `tests/test_coach_adapter_user.py`（同一份适配器按 run 取不同用户、写路径按人、
 并发两轮不串、跨用户写只有 admin）。coach pytest 676 + 7 → 683；unittest 350 → 353。
+
+## ADR-065 · 每用户自己的上游模型凭据（BYOK）—— 2026-12-20
+
+**背景：一把 key 和一个钱包，配不上"把账号发给别人"**
+
+ADR-064 之后教练面能安全地多用户了，但上游模型还是**一把 key**：`/etc/math-drill/coach.env`
+的 `V2_API_KEY`，启动时读进 `state.upstream_headers`。这带来两件事：
+
+1. **Denial of Wallet**：谁用教练都花 owner 的余额；账号给出去 20 个，其中任何一个
+   写脚本刷，一晚上能烧穿（第二轮评审点名的三个放大器之一）；
+2. **没有配额可言**：试算"每人每天多少 token"之前，先得知道"这笔账是谁的"。
+
+**决策：每人填自己的 key（BYOK），管理员回落实例那份。**
+
+- 存储：**不落数据库**，落 `<data_dir>/llm/<sha256(user)[:32]>.json`（目录 0700 / 文件 0600 /
+  临时文件 + fsync + `os.replace`）。与 token、`coach.env` 同一条纪律：凭据住 0600 文件，
+  DB（还要进备份、进 WAL）一律不放密钥。文件名用哈希 ⇒ 用户名里的 `../` **结构上**
+  不可能变成路径（这个仓挨过一次 `../../../etc/passwd` 的教训）。
+- API（教练面，`actor` 作用域，与 ADR-064 同一套依赖）：
+  `GET /api/settings/llm`（脱敏视图 `configured/model/key_hint/fallback_available`）·
+  `PUT /api/settings/llm`（明文 key 只在这一个请求体里出现）· `DELETE /api/settings/llm`。
+- **上游解析规则（`_upstream_for_actor`）**：
+  1. 有自己那份 ⇒ 用它（`provider_url` / `model` 留空则沿用实例默认）；实例那些非
+     `Authorization` 的头（`V2_HEADER_*`）照旧合并；
+  2. 没填 + 是管理员（`owner`）⇒ 用实例那份（`V2_API_KEY` 的老行为，别让自己用不了）；
+  3. 没填 + 不是管理员 + 实例那份 key **存在** ⇒ **400**，文案直接告诉去哪儿填；
+  4. 实例**根本没配 key**（自建网关 / mock / 测试）⇒ 谁都不拦（没有"花谁的钱"的问题，
+     否则本地/自建部署得给每个用户发一份假 key）。
+  解析发生在 `create_run` **每次**构造 `LoopDeps` 时，且**只拼进这一轮的 headers** ——
+  绝不改 `state.upstream_headers`（那是实例级共享字典，并发 Run 会互相踩）。
+
+**代价 / 边界**
+
+1. 磁盘上 key 是**明文**（靠 0600 + 目录 0700 保护）—— 与 `/etc/math-drill/coach.env`
+   同一条边界：**root 可读**。要做静态加密得引入 `cryptography`（当前依赖里没有），
+   且主密钥还得放同一台机器上，收益有限，故本轮不做，如实记在此。
+2. `provider_url` 允许用户指向**任意 https 上游** ⇒ 用户可以把请求引到自己的网关
+   （那是 BYOK 的本意），但也意味着服务端会被当作"用他自己的 key 打他自己端点"的
+   一跳——这条没有额外风险，但它说明**服务端不再控制模型来源**。
+3. 每用户**配额**（每日 token 账本）**还没做**：本轮只把"这笔账是谁的"钉住，
+   预算/熔断是第二阶的活（更新单 11 的挂账）。
+4. 实例那份 key 现在只服务管理员；等管理员也填自己的 key 之后，可以从
+   `/etc/math-drill/coach.env` 摘掉 `V2_API_KEY`（那时第 3 条 400 就是所有人的常态）。
+
+**验收**：`tests/coach` 的 `test_llm_settings.py`（4 条：PUT/GET/DELETE 往返且**响应里没有
+key 全文**、他人看不到、文件 0600/目录 0700/文件名不含用户名、非法入参 400、
+上游解析四条规则）。coach pytest 683 → 687。
