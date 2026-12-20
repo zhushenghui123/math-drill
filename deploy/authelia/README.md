@@ -38,7 +38,16 @@ docker run -d --name authelia --restart unless-stopped \
 ## Caddyfile 的接法（照 Authelia 官方 integration/proxies/caddy.md）
 
 见 `deploy/caddy.block`：`math.zhu2006.xyz` 块里 `forward_auth` + `auth.zhu2006.xyz` 站点块。
-关键一行是**把带 `Authorization` 头的服务间请求排除**（`not header Authorization *`），否则 DSH 插件会被登录页拦住。
+
+⚠️ **不要写** `@browser { not header Authorization * }` 这种条件豁免（本文件 2026-12-20 前
+就是这么教的，是**错的**）：那个 matcher 只判断「有没有 `Authorization` 这个头」、
+**不校验其有效性** ⇒ 任何人带 `Authorization: x` 就绕过 Authelia（线上 2026-12-03 修，P0）。
+服务间 Bearer 走的是**同一条** `forward_auth` —— bridge 自己认 `Authorization`，
+Authelia 放不放行与它无关。
+
+⚠️ 每个站点块都该在 `forward_auth` **之前**剥掉客户端自带的 `Remote-*` 头
+（`request_header -Remote-User` 之类，用 `route` 把顺序钉死）：
+`forward_auth` 的 `copy_headers` 只在 Authelia 返回了非空头时覆盖，不剥的话客户端的值会漏进去。
 
 ## 开户 / 改密
 

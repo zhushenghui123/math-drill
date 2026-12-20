@@ -47,11 +47,22 @@ math.zhu2006.xyz {
 	#    线上已改为**无条件** forward_auth；本片段同步（2026-12-16）。
 	# ⚠️ 与上面 `/coach-api/*` **同一个后端端口**（单进程，ADR-061）
 	handle {
-		forward_auth 127.0.0.1:9091 {
-			uri /api/authz/forward-auth
-			copy_headers Remote-User Remote-Groups Remote-Email Remote-Name
+		# ⚠️ 2026-12-20：补 `request_header -Remote-*`（与上面 `/coach-api/*` 块**同款**）。
+		#    主块此前没有这一层：身份完全靠「Authelia 会返回非空 Remote-User 覆盖原头」这个
+		#    巧合成立。一旦某条路径被豁免、或有人照旧文档加回 `not header Authorization *`，
+		#    客户端自带 `Remote-User: zhu` 就能直通 owner + browser（连标准答案面一起拿走）。
+		#    `route` 用来把顺序钉死：先剥（防伪造）→ 再验（Authelia 写真实身份）→ 再反代。
+		route {
+			request_header -Remote-User
+			request_header -Remote-Groups
+			request_header -Remote-Email
+			request_header -Remote-Name
+			forward_auth 127.0.0.1:9091 {
+				uri /api/authz/forward-auth
+				copy_headers Remote-User Remote-Groups Remote-Email Remote-Name
+			}
+			reverse_proxy 127.0.0.1:8081
 		}
-		reverse_proxy 127.0.0.1:8081
 	}
 }
 
