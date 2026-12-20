@@ -21,6 +21,10 @@ Wants=network-online.target
 Type=simple
 User=math-drill
 Group=math-drill
+# 落盘权限位（部署验收 P2-1）：SQLite 新建的 .db 按 umask 走，默认 022 ⇒ **644**，
+# 同机任何本地用户都能读对话与做题记录。0027 ⇒ 新建文件 640、目录 750。
+# ⚠️ 只改 UMask 不会自动改**已经存在**的库：切流/升级时同批 `chmod 640` 两个 .db。
+UMask=0027
 WorkingDirectory=/opt/math-drill
 # 虚拟环境（`uv sync --frozen --no-dev` 装的那份；见 README「装依赖」与 §12.1）
 # ⚠️ 建这份 venv 时**必须**把解释器钉在系统 Python 上：
@@ -42,7 +46,11 @@ Environment=MATH_DRILL_TOKEN_FILE=/etc/math-drill/token
 # 只剩 Caddy 那一道）。它与 `V2_ACCESS_TOKEN` **启动期互斥**。
 Environment=V2_REQUIRE_PROXY_USER=zhu
 # 写接口的 Origin 白名单（ADR-057）：未设时只放行回环地址 ⇒ 线上写动作会 403。
-Environment=V2_ALLOWED_ORIGINS=https://math.zhu2006.xyz
+# ⚠️ 2026-12-19（部署验收 P2-3）：**两个入口（443 与 8443）都写在这一行**。
+#    此前 8443 那个值只在服务器上的 drop-in（`math-drill.service.d/10-origins.conf`）里，
+#    于是 `systemctl cat` 里同一个键出现两行、真值靠"后者覆盖前者" —— 读的人容易改错地方。
+#    现在**单源就在本文件**：服务器上那份 drop-in 应该删掉（两者都留着等于又回到两行）。
+Environment=V2_ALLOWED_ORIGINS=https://math.zhu2006.xyz,https://math.zhu2006.xyz:8443
 # 上游与密钥：**不入本文件**（H7）。`EnvironmentFile` 指向一份 0600 的文件，
 # 里面是 `V2_UPSTREAM_URL=… / V2_MODEL=… / V2_API_KEY=…`（键名与独立进程时代完全一样）。
 # 前面那个 `-` = 文件不存在时不报错（本机开发可以没有它；生产必须有）。
