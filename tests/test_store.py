@@ -893,5 +893,33 @@ class TestJudgeLookups(unittest.TestCase):
             self.assertEqual(s.attempt_user_of(rid), "owner")
 
 
+class TestQuestionLookupByIds(unittest.TestCase):
+    """`questions_by_ids`：分批 IN（2026-12-20 收口）—— 替掉 `/api/attempts` 的整表扫描。
+
+    为什么钉它：SQLite 的绑定参数有上限（老版本 999），一批塞满会 `OperationalError`，
+    而这条路径上的 OperationalError 会被翻成 503 —— 那比"慢"更难查。
+    """
+
+    def test_returns_only_requested_and_chunks(self) -> None:
+        with TemporaryDirectory() as d:
+            s = Store(d)
+            self.addCleanup(s.close)
+            s.load_questions([
+                {"id": "q1", "kid": "k1", "type": "blank", "answer_type": "rational",
+                 "stem": "s1", "answer": "-3", "difficulty": 2, "source": "generated"},
+                {"id": "q2", "kid": "k2", "type": "choice", "answer_type": "choice",
+                 "stem": "s2", "answer": "A", "difficulty": 1, "source": "generated"},
+            ])
+            # 1200 个不存在的题号 + 两个真题号 ⇒ 跨三个分批，仍要全部命中
+            noise = [f"nope-{i}" for i in range(1200)]
+            got = s.questions_by_ids(noise + ["q1", "q2"])
+            self.assertEqual(set(got), {"q1", "q2"})
+            self.assertEqual(got["q1"]["type"], "blank")
+            self.assertEqual(got["q2"]["difficulty"], 1)
+            # 空入参 ⇒ 空 dict（不是报错，也不是全表）
+            self.assertEqual(s.questions_by_ids([]), {})
+            self.assertEqual(s.questions_by_ids(None), {})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

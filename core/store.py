@@ -1064,6 +1064,27 @@ class Store:
     #: 用"列白名单"而不是"调用方记得删"：漏删是静默泄露，漏加是当场报错。
     _VIEW_COLS = "id, kid, type, answer_type, stem, options, difficulty, source"
 
+    def questions_by_ids(self, qids) -> dict[str, dict]:
+        """按题号批量取行（`attempts` 聚合反查用）。**分批 `IN`**（SQLite 参数上限 999）。
+
+        为什么要有它：`attempts_summary` 原来用 `list_questions()` 把**整张题表**
+        （实测 6120 行）拉进内存，只为查几百条作答里的 `type` / `difficulty` ——
+        那是一条 O(全库) 的暗礁，题量再涨一倍就会变成每次 `/api/attempts` 都拖慢。
+        分批是因为 SQLite 的绑定参数有硬上限（老版本 999）：超了会 `OperationalError`，
+        而这条路径上的 `OperationalError` 会被翻成 503 —— 那比"慢"更难查。
+        """
+        out: dict[str, dict] = {}
+        ids = [str(q) for q in dict.fromkeys(qids or []) if q]
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            marks = ",".join("?" * len(chunk))
+            rows = self.conn.execute(
+                f"SELECT id, type, difficulty FROM questions WHERE id IN ({marks})", chunk
+            ).fetchall()
+            for r in rows:
+                out[r["id"]] = dict(r)
+        return out
+
     def list_question_views(self) -> list[dict]:
         """题库浏览用的题目行（不含答案与解析）。"""
         rows = self.conn.execute(

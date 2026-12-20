@@ -132,7 +132,9 @@ class Bridge:
         since = time.time() - days * 86400
         rows = [r for r in self.store.list_attempts(user=user)
                 if float(r.get("ts") or 0) >= since]
-        by_qid = {q["id"]: q for q in self.store.list_questions()}
+        # 只取**这几条作答**涉及的题（`questions_by_ids` 分批 IN）——
+        # 原来这里是 `list_questions()`，把整张题表拉进内存只为查 type/difficulty
+        by_qid = self.store.questions_by_ids({str(r.get("qid")) for r in rows if r.get("qid")})
         # ADR-026：难度取**生效值**（agent 判定优先），与 /api/daily、qbank 同口径。
         # 只看原生 questions.difficulty（大多为空）⇒ byDifficulty 会把 agent 评过的题全归进 "None"。
         adiff = self.store.latest_difficulties()
