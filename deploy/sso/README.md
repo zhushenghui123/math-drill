@@ -17,8 +17,9 @@
 
 - **Casdoor**：`/opt/casdoor/casdoor`（v4.38.0 官方 release 二进制）+ `conf/app.conf`（0600）→ 连**本机 PG**
   `kaoyan-vocab-db` 里的独立库 `casdoor`（角色 `casdoor_app`，`CONNECTION LIMIT 20`）。
-  systemd unit：`User=casdoor`、`MemoryMax=256M`、`GOGC=25`、`GOMEMLIMIT=200MiB`，`listen 0.0.0.0:8000`
-  （云安全组仅放 22/80/443/8443 ⇒ 8000 外部不可达；**别**在 Caddy 之外暴露它）。
+  systemd unit：`User=casdoor`、`MemoryMax=256M`、**`CPUQuota=150%`**（密码哈希是 CPU 密集，内存上限挡不住它打满 4 核）、
+  `GOGC=25`、`GOMEMLIMIT=200MiB`，**监听 `127.0.0.1:8000`**（`app.conf` 的 `httpaddr = 127.0.0.1`；
+  ADR-068 之前是 `0.0.0.0`，全靠云安全组兜底 —— 拿 `ss -lntp | grep 8000` 验，别信"安全组挡住了"）。
 - **oauth2-proxy**：`quay.io/oauth2-proxy/oauth2-proxy:v7.6.0`，`--network host`，只绑 `127.0.0.1:4180`；
   会话存 `sso-redis`（独立 redis:7-alpine，`127.0.0.1:6380`，DB 1）。
 - **env / secret 落点**（全部 0600，root）：
@@ -47,7 +48,30 @@
 | `--cookie-domain` | `.zhu2006.xyz` | RFC6265 cookie 不分端口，443/8443 共享 |
 | Caddy `redir` 的 rd | `{scheme}://{http.request.hostport}{uri}` | 用 `{http.request.host}` 会丢 `:8443`（实测丢过） |
 | Caddy 的 `request_header -Remote-*` 与 `-X-Auth-Request-*` | **必须写在 `route { }` 里（与 forward_auth 同一个 route）** | Caddy 默认指令序里 `handle` 排在 `route` **之前** ⇒ 顶层 route 的 forward_auth 根本不跑（实测：DSH 站 302 到了 dsh 一键入口） |
-| 保留名 | `owner` / `local` / `root` / `system` 在 Casdoor 里已建号且 `isForbidden=true`；后端 `bridge/auth.py` 与 `coach/auth.py` 也各自 403 | `owner` 是历史数据归属名（`ADMIN_USER`），谁注册到它就等于领走主任的全部作答 |
+| 保留名 | `owner` / `local` / `root` / `system` / **`admin`** 在 Casdoor 里已建号且 `isForbidden=true`；后端 `bridge/auth.py` 的 `RESERVED_REMOTE_USERS` 与 `coach/auth.py` 的 `RESERVED_PROXY_USERS` 也各自 403 | `owner` 是历史数据归属名（`ADMIN_USER`），谁注册到它就等于领走主任的全部作答；`admin` 是 Casdoor 全局管理员的默认名 |
+
+## 备份（ADR-068，**root-only**）
+
+`casdoor` 库里是**全部用户 / 组 / 邀请码 / 应用配置** —— 它不在 `deploy/backup.timer` 那套里
+（那套跑在 `math-drill` 用户下，而进 PG 容器要 root）。
+
+| 文件（仓库模板） | 线上落点 |
+|---|---|
+| `deploy/sso/casdoor-backup.sh` | `/usr/local/sbin/casdoor-backup`（0755，**不含任何凭据**） |
+| `deploy/sso/casdoor-backup.service` | `/etc/systemd/system/casdoor-backup.service`（oneshot） |
+| `deploy/sso/casdoor-backup.timer` | `/etc/systemd/system/casdoor-backup.timer`（每日 04:20，`Persistent=true`） |
+
+```bash
+systemctl list-timers casdoor-backup.timer          # 下次什么时候跑
+systemctl start casdoor-backup.service              # 立刻跑一次
+ls -l /var/backups/casdoor/                         # 应见 casdoor-<TS>.sql.gz（0600，root）
+zcat /var/backups/casdoor/casdoor-*.sql.gz | head   # 抽一眼是不是 SQL
+```
+
+- **不读口令**：容器内 `local`（unix socket）是 trust，`casdoor_app` 又是 `casdoor` 库的 owner
+  ⇒ `pg_dump -U casdoor_app -d casdoor` 直接跑（也正因如此，脚本里没有 `/root/idp/pg_pass`）。
+- 保留最近 **7** 份（`umask 077`，目录 0700）。
+- 恢复（新库或原地）：`docker exec -i kaoyan-vocab-db psql -U kaoyan -d casdoor < <(zcat <备份>)`。
 
 ## 日常操作
 
@@ -57,6 +81,8 @@ ssh root@<server> 'cat /root/idp/invitation.txt'
 # 看当前用户（用 admin 口令 GET /api/get-users?owner=zhulab —— 需要 Casdoor 控制台会话）
 ssh root@<server> 'docker logs oauth2-proxy --tail 20'   # 登录/拒绝都在这里
 systemctl status casdoor; docker ps | grep -E "oauth2-proxy|sso-redis"
+ss -lntp | grep -E "8000|4180"    # 两者都必须只见 127.0.0.1（ADR-068）
+systemctl show casdoor -p CPUQuotaPerSecUSec -p MemoryMax   # 1.5s / 256M
 ```
 
 **注册入口**：`https://auth.zhu2006.xyz:8443/signup`（或登录页的注册链接），勾上邀请码 + 用户名/密码/邮箱（邮箱当前不校验）。
@@ -64,6 +90,10 @@ systemctl status casdoor; docker ps | grep -E "oauth2-proxy|sso-redis"
 
 **管理员**：`zhu`（`zhulab/admins` + `zhulab/members`）→ Casdoor 组 `admins` ⇒ `Remote-Groups` 含 admins
 ⇒ 后端 `Principal.admin=True`（ADR-066）。加第二个管理员 = 在 Casdoor 里把他拉进 `admins` 组（**一处**，不再两处）。
+
+**PG 口令**：`casdoor_app` 的口令只在 `/root/idp/pg_pass` 与 `/opt/casdoor/conf/app.conf`（都 0600）。
+轮换 = `ALTER ROLE casdoor_app PASSWORD '…'` → 改 `app.conf` 的 `dataSourceName` → `systemctl restart casdoor`
+→ 用 `e2e.py zhu` 复验登录链（2026-12-20 按"泄漏即轮换"实际走过一次）。
 
 **SMTP 待办**：Casdoor 控制台 → Providers → Email 建一个（Resend/腾讯 SES/阿里云邮件推送），
 再把 Application `zhu-sso` 的 signup item `Email` 的 rule 从 `No verification` 改回 `Normal`

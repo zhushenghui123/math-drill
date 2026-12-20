@@ -368,5 +368,30 @@ class QBankCase(unittest.TestCase):
         self.assertEqual(len(self.call("list", {"practiceable": ""})["items"]), 2, "空串 = 不过滤")
 
 
+    # ---- ADR-068：读路径必须下推 SQL（不再把整张题表搬进 Python）
+    def test_list_never_pulls_the_whole_question_table(self) -> None:
+        """`list` 不许再调 `list_question_views()`（那是整表 6,120 行搬进 Python 的老路）。
+
+        判据是**行为**：把整表访问器打瘸，`list` 仍然要能答 —— 而改造前的实现会当场炸。
+        为什么盯这个：新路径要加的字段/筛选都容易顺手"先从 views 里过滤一下"，
+        那一行就把 6,120 行的搬运又请回来了，而所有功能测试都还是绿的。
+        """
+        def boom(*_a, **_kw):
+            raise AssertionError("`list` 又把整张题表拉进来了（ADR-068 的回归）")
+
+        self.store.list_question_views = boom          # type: ignore[method-assign]
+        out = self.call("list", {"limit": 1})
+        self.assertEqual(out["counts"]["matched"], 2)
+        self.assertEqual(len(out["items"]), 1)
+        self.assertEqual(sum(s["total"] for s in out["subjects"]), 2,
+                         "学科聚合是全量口径（不受 limit 影响）")
+
+    def test_list_rows_are_capped_by_limit_not_sliced_in_python(self) -> None:
+        """分页在 SQL 里（`LIMIT`）：返回行数等于 `min(matched, limit)`，与改造前一致。"""
+        out = self.call("list", {"limit": 1})
+        self.assertEqual(out["counts"], {"matched": 2, "returned": 1})
+        self.assertEqual(len(out["items"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

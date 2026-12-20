@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Casdoor DB backup (研数 IdP)
+
+[Timer]
+OnCalendar=*-*-* 04:20:00
+Persistent=true
+RandomizedDelaySec=600
+Unit=casdoor-backup.service
+
+[Install]
+WantedBy=timers.target

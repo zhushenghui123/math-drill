@@ -45,6 +45,7 @@ import json
 import os
 import signal
 import sys
+import weakref
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -74,6 +75,18 @@ MAX_EXPR_CHARS: Final[int] = 2000
 MAX_MATRIX_DIM: Final[int] = 8
 
 WORKER_PATH: Final[Path] = Path(__file__).with_name("sympy_worker.py")
+
+#: 同时在跑的验算子进程上限（ADR-068 舱壁）。每个子进程 `setrlimit` 512MB ——
+#: 3.7G 的宿主机上，10 个人各开一个验算就是 5G，OOM Killer 会去杀同机的
+#: CouchDB / Casdoor，那不是"教练慢一点"，是"整个站挂了"。3 是留出余量的值：
+#: 验算本身是毫秒级，真正的瓶颈从来不是并发数而是**病态表达式**（一个卡满 8s）。
+DEFAULT_MAX_CONCURRENCY: Final[int] = 3
+#: 并发闸的取值上限（env 只允许在 1..8 之间；再高就等于没有闸）。
+MAX_CONCURRENCY_LIMIT: Final[int] = 8
+#: 排队等待上限（秒）。超了**不排队**，直接按"队列繁忙"回一句人话 ——
+#: 让模型/用户改小式子重试，而不是把 40 线程的 AnyIO 池堵在门口。
+DEFAULT_QUEUE_TIMEOUT: Final[float] = 10.0
+MAX_QUEUE_TIMEOUT: Final[float] = 120.0
 
 
 # ============================================================
@@ -188,6 +201,67 @@ class SympyTimeout(SympyToolError):
 
 class SympyCancelled(SympyToolError):
     """被 `CancelToken` 取消（同样整组强杀）。"""
+
+
+class SympyBusy(SympyToolError):
+    """在并发闸前排队超时（**没有**启动子进程 ⇒ 确定没执行，不是"未确认"）。"""
+
+
+# ------------------------------------------------------------
+# 并发闸（ADR-068）
+# ------------------------------------------------------------
+
+#: 每个事件循环一个闸。**不能**做成模块级单例：`asyncio.Semaphore` 会绑住
+#: 第一次 await 它的那个 loop，而测试（`IsolatedAsyncioTestCase`）每个用例都是
+#: 一个新 loop —— 单例会让第二个用例直接 `bound to a different event loop`。
+#: `WeakKeyDictionary` 保证 loop 回收时闸也一起回收，不会在长跑进程里累积。
+_GATES: "weakref.WeakKeyDictionary[Any, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+
+
+def max_concurrency() -> int:
+    """`V2_SYMPY_MAX_CONCURRENCY`（默认 3）。**非法值 fail-closed**：抛而不是悄悄用默认值。
+
+    悄悄回落默认值的话，运维把 `12` 写错成 `1O`（字母 O）就"看起来改了其实没改"，
+    而这类静默降级正是本仓最恨的那一类假绿。
+    """
+    raw = os.environ.get("V2_SYMPY_MAX_CONCURRENCY", "").strip()
+    if not raw:
+        return DEFAULT_MAX_CONCURRENCY
+    try:
+        n = int(raw)
+    except ValueError:
+        raise ValueError(f"V2_SYMPY_MAX_CONCURRENCY 必须是整数，收到 {raw!r}") from None
+    if not 1 <= n <= MAX_CONCURRENCY_LIMIT:
+        raise ValueError(
+            f"V2_SYMPY_MAX_CONCURRENCY 必须在 1..{MAX_CONCURRENCY_LIMIT} 之间，收到 {n}"
+        )
+    return n
+
+
+def queue_timeout() -> float:
+    """`V2_SYMPY_QUEUE_TIMEOUT`（秒，默认 10）。同样 fail-closed。"""
+    raw = os.environ.get("V2_SYMPY_QUEUE_TIMEOUT", "").strip()
+    if not raw:
+        return DEFAULT_QUEUE_TIMEOUT
+    try:
+        v = float(raw)
+    except ValueError:
+        raise ValueError(f"V2_SYMPY_QUEUE_TIMEOUT 必须是数字，收到 {raw!r}") from None
+    if not (0 < v <= MAX_QUEUE_TIMEOUT):
+        raise ValueError(
+            f"V2_SYMPY_QUEUE_TIMEOUT 必须在 (0, {MAX_QUEUE_TIMEOUT:g}] 秒之间，收到 {v}"
+        )
+    return v
+
+
+def _gate() -> asyncio.Semaphore:
+    """当前事件循环的闸（首次用的时候按 env 建）。"""
+    loop = asyncio.get_running_loop()
+    sem = _GATES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(max_concurrency())
+        _GATES[loop] = sem
+    return sem
 
 
 def _child_env() -> dict[str, str]:
@@ -306,13 +380,51 @@ async def run_worker_job(
     token: Any = None,
     worker_path: Path | None = None,
     extra_args: Sequence[str] = (),
+    queue_timeout_override: float | None = None,
+    gate: asyncio.Semaphore | None = None,
 ) -> dict[str, Any]:
     """跑一次隔离子进程验算，返回它那行 JSON（`{"ok": ..., ...}`）。
 
     超时 / 取消 / 协议错误都抛 `SympyToolError` 的子类；**无论怎么退出都强杀并回收**。
     `worker_path` / `extra_args` 是**测试注入口**（用假 worker 验"超时会杀干净"
     与"环境变量没漏"），生产不传。
+
+    **并发闸**（ADR-068）：起子进程前先抢一个名额（全局 ≤ `V2_SYMPY_MAX_CONCURRENCY`），
+    排队超过 `V2_SYMPY_QUEUE_TIMEOUT` 就抛 `SympyBusy`（**不排队硬等** —— 门口的
+    那 40 个 AnyIO 线程等不起）。`gate` / `queue_timeout_override` 是测试注入口。
     """
+    sem = gate if gate is not None else _gate()
+    qtimeout = queue_timeout() if queue_timeout_override is None else queue_timeout_override
+    try:
+        await asyncio.wait_for(sem.acquire(), timeout=qtimeout)
+    except (TimeoutError, asyncio.TimeoutError):
+        raise SympyBusy(
+            f"当前符号验算队列繁忙，请稍后重试（排队已超过 {qtimeout:g}s）"
+        ) from None
+
+    try:
+        return await _run_worker_job_holding_slot(
+            payload,
+            timeout=timeout,
+            token=token,
+            worker_path=worker_path,
+            extra_args=extra_args,
+        )
+    finally:
+        # ⚠️ 无论如何都要还名额：异常/超时/取消都不许把闸吃掉 —— 漏一次就永久少一格，
+        #    直到重启进程，而那种"越用越慢"的故障没人查得出来。
+        sem.release()
+
+
+async def _run_worker_job_holding_slot(
+    payload: dict[str, Any],
+    *,
+    timeout: float,
+    token: Any,
+    worker_path: Path | None,
+    extra_args: Sequence[str],
+) -> dict[str, Any]:
+    """真的起子进程那一段（调用方已持有并发名额）。"""
     argv = [sys.executable, "-I", str(worker_path or WORKER_PATH), *extra_args]
     proc = await asyncio.create_subprocess_exec(
         *argv,
@@ -518,7 +630,13 @@ _VERIFY_DESCRIPTION = (
 def make_math_verify(
     *, timeout: float = DEFAULT_TIMEOUT, worker_path: Path | None = None
 ) -> tuple[ToolSpec, Any]:
-    """造一份 `math_verify`，返回 `(spec, impl)`（与 `probe_tools` 同形）。"""
+    """造一份 `math_verify`，返回 `(spec, impl)`（与 `probe_tools` 同形）。
+
+    ⚠️ 构造时就把并发闸的两个 env 读一遍（`max_concurrency()` / `queue_timeout()`）——
+    **写错了要在这里炸，不是等第一个用户来验算时才炸**（ADR-068 fail-closed）。
+    """
+    max_concurrency()
+    queue_timeout()
 
     async def _impl(args: MathVerifyArgs, token: Any = None) -> ToolResult:
         problem = validate_args(args)
@@ -537,6 +655,9 @@ def make_math_verify(
                 content=f"{exc} —— 表达式可能过于复杂；换更小的子式，或对矩阵降维后再试",
                 ok=False,
             )
+        except SympyBusy as exc:
+            # 没起子进程 ⇒ 确定没执行。给一句能给用户照念的话，别让它去猜"是不是我式子写错了"。
+            return ToolResult(content=str(exc), ok=False)
         except SympyCancelled:
             return ToolResult(content="math_verify 被取消（本轮停止）", ok=False)
         except SympyToolError as exc:
@@ -567,10 +688,15 @@ __all__ = [
     "MAX_STDERR_BYTES",
     "MAX_STDOUT_BYTES",
     "MathVerifyArgs",
+    "DEFAULT_MAX_CONCURRENCY",
+    "DEFAULT_QUEUE_TIMEOUT",
+    "SympyBusy",
     "SympyCancelled",
     "SympyTimeout",
     "SympyToolError",
     "make_math_verify",
+    "max_concurrency",
+    "queue_timeout",
     "run_worker_job",
     "validate_args",
     "validate_expression",

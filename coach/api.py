@@ -107,6 +107,7 @@ from coach.run_context import run_as
 from coach.run_manager import (
     AlreadyResolved,
     NotFound,
+    RunCapacityError,
     RunConflictError,
     RunManager,
     RunNotWaiting,
@@ -1447,10 +1448,25 @@ def create_app(state: AppState) -> FastAPI:
         """
         async with state.maker() as s:
             await _owned_session(s, sid, actor)      # 别人的会话 ⇒ 404（ADR-064）
+        # ⚠️ **先解析上游（可能 400），再建 Run**（2026-12-20 片 21 修正）。
+        #
+        # 这两步原来是反的：`create_run` 落库并占住内存句柄之后才 `_upstream_for_actor`，
+        # 于是"没配自己的 key"的普通用户点一次发送就得到 400 —— 而**库里那条
+        # `status='running'` 的 Run 行永远没人收尾**（没有 task 会被启起来）。
+        # 后果是这个会话被单活唯一索引永久锁死：用户配好 key 再发，拿到的是一串 409。
+        # 把解析挪到前面，400 就发生在**任何一行写入之前**，什么都不留。
+        _llm = _upstream_for_actor(state, actor, is_admin=_actor_is_admin(request))
         try:
-            handle = await state.manager.create_run(sid, body.text)
+            handle = await state.manager.create_run(sid, body.text, user_id=actor)
         except SessionNotFoundError:
             raise HTTPException(404, "会话不存在") from None
+        except RunCapacityError as e:
+            # 429 而不是 409：这是"你自己/整机满了，退避再来"，不是"这个会话在跑"
+            raise HTTPException(
+                status_code=429,
+                detail=str(e),
+                headers={"Retry-After": "5"},
+            ) from None
         except RunConflictError as e:
             # ⚠️⚠️ 用 `JSONResponse` **平铺**，不要用 `HTTPException(detail={...})`。
             #
@@ -1466,7 +1482,6 @@ def create_app(state: AppState) -> FastAPI:
             # 现在统一用 `ConflictOut`（`{detail, active_run_id}`）平铺。
             raise _conflict("该会话已有活跃 Run", e.active_run_id) from None
 
-        _llm = _upstream_for_actor(state, actor, is_admin=_actor_is_admin(request))
         deps = LoopDeps(
             manager=state.manager,
             log=state.log,

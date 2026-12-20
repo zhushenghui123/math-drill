@@ -95,14 +95,6 @@ def _attempt_index(store) -> dict[str, dict]:
     return {r["qid"]: r for r in store.list_attempt_stats()}
 
 
-def _note_index(store) -> dict[str, dict]:
-    """qid → 最新一条复盘（按 id 递增，后者覆盖前者）。"""
-    out: dict[str, dict] = {}
-    for r in store.list_notes():
-        out[r["qid"]] = r
-    return out
-
-
 def _difficulty_index(store) -> dict[str, dict]:
     """qid → **最新一条 agent 判定难度**（ADR-018）。没有条目的题 = agent 还没评过。"""
     return store.latest_difficulties()
@@ -143,11 +135,6 @@ def _limit_of(payload: dict) -> int:
     except (TypeError, ValueError):
         n = DEFAULT_LIMIT
     return max(1, min(MAX_LIMIT, n))
-
-
-def _chapter_of(kp: dict, q: dict) -> str:
-    """题 → 它所属的「题目类型」（= kp 的章）。查不到落「未归类」，与 `_list` 同口径。"""
-    return (kp.get(q.get("kid") or "", {}) or {}).get("chapter") or "未归类"
 
 
 def _difficulty_of(payload: dict) -> int | None:
@@ -229,6 +216,16 @@ def _bool_of(v):
 # ---------------------------------------------------------------- list
 
 def _list(store, payload: dict) -> dict:
+    """题库栏目页：**筛选/统计/分页全部下推到 SQLite**（ADR-068）。
+
+    改造前这里把 `questions` 整表（6,120 行、连通题面）拉进 Python 再过滤分页，
+    `limit=1` 也要搬 6,120 行 —— 50 并发时把 AnyIO 的 40 线程池堵了 ~23 秒。
+    现在只有**命中页那 ≤200 行**进 Python（`Store.qbank_browse`），
+    学科/章/考点的计数用 SQL `GROUP BY` 算。
+
+    响应形状、筛选语义、排序（做过的在前，同组按题号）、错误码、`with_answer=False`
+    的答案零泄露**都与改造前一致** —— 契约与既有单测是判据。
+    """
     subject = payload.get("subject") or None
     chapter = payload.get("chapter") or None      # 题目类型（= kp 的章，如「第八章 行列式」）
     kid = payload.get("kid") or None
@@ -241,108 +238,54 @@ def _list(store, payload: dict) -> dict:
     practiceable_filter = _practiceable_of(payload)   # ADR-025 补：只回能练的（与 practice_pool 同源）
     limit = _limit_of(payload)
 
+    # ⚠️ `user` 由 `UserScopedStore` 注入（bridge 传的就是那个包装）—— 模块自己拿不到身份，
+    #    这也正是"按人过滤"必须靠包装层的原因（绕开它去查全局作答 = 假绿）。
+    data = store.qbank_browse(
+        subject=subject,
+        chapter=chapter,
+        kid=kid,
+        done=None if done_filter is None else bool(done_filter),
+        wrong=None if wrong_filter is None else bool(wrong_filter),
+        difficulty=difficulty_filter,
+        exclude=exclude_qids,
+        learned=learned_filter,
+        practiceable=practiceable_filter,
+        limit=limit,
+    )
+
+    # ---------- 聚合：学科 / 章 / 考点（全量口径，**不含任何筛选**）----------
+    # 数据库只按 kid 分组（那是唯一真的分组键）；「kid → 学科 / 章 / 考点名」是知识树的
+    # 属性，从 `store.list_kp()`（68 行）查。这样那条聚合不必 JOIN kp —— 6120 行的
+    # 三表 JOIN 换成了 6120 行的单表 GROUP BY + 68 次 dict 查找（0.26ms vs 4.9ms）。
     kp = _kp_index(store)
-    stats = _attempt_index(store)      # 已按调用方身份过滤（bridge 传的是 UserScopedStore）
-    notes = _note_index(store)
-    adiff = _difficulty_index(store)
-    vmap = _verify_index(store)
-    views = store.list_question_views()
-    unrated = 0                        # 被难度那一刀切掉的题里，**根本没标难度**的条数（C1）
-
-    # 「已学范围」= 本用户**做过题的章**的集合（按章，不按 kid —— 章是既有粒度，见 ADR-025）
-    learned_chapters: set[str] = set()
-    if learned_filter:
-        for q in views:
-            if q["id"] in stats:
-                learned_chapters.add(_chapter_of(kp, q))
-
-    items: list[dict] = []
     buckets: dict[str, dict] = {}
     chapter_buckets: dict[tuple[str, str], dict] = {}
-    for q in views:
-        node = kp.get(q.get("kid") or "", {})
+    for r in data["kids"]:
+        node = kp.get(r["kid"] or "", {}) or {}
         subj = node.get("subject") or "unknown"
         chap = node.get("chapter") or "未归类"
-        st = stats.get(q["id"])
-        n_att = int(st["n"]) if st else 0
-        n_ok = int(st["correct"] or 0) if st else 0
-        n_wrong = int(st["wrong"] or 0) if st else 0      # ← **显式数"错"**，见下
-        done = n_att > 0
-        # 「做错」= 做过但**从没做对过**（有过错题记录）。注意 attempts 只存判定结果，
-        # 不存作答原文（ADR-017 代价 1），所以这里只能按"对/错计数"判，不能按最后一次的对错判
-        # —— 后者要新列，属架构级改动，本期不做。
-        # ⚠️ 用 `st["wrong"]`（`correct = 0` 的条数）而**不是** `n_att - n_ok`：
-        # `correct` 有三种取值（1 / 0 / NULL=待自评，ADR-030），"没做对" ≠ "做错了"
-        # —— 拿 `n_att - n_ok` 会把"待自评"算成错（复核报告 缺陷-10 的缝：
-        # 同一道题 qbank 列表说"做错了"、详情说"待自评"）。
-        wrong = n_wrong > 0 and n_ok == 0
-        diff = _difficulty_fields(q["id"], q.get("difficulty"), adiff)   # 生效难度（agent 优先）
-
-        b = buckets.setdefault(subj, {"id": subj, "total": 0, "done": 0, "mastered": 0, "attempts": 0, "correct": 0})
-        b["total"] += 1
-        b["done"] += 1 if done else 0
-        b["mastered"] += 1 if n_ok > 0 else 0
-        b["attempts"] += n_att
-        b["correct"] += n_ok
+        b = buckets.setdefault(subj, {"id": subj, "total": 0, "done": 0, "mastered": 0,
+                                      "attempts": 0, "correct": 0})
+        b["total"] += r["total"]
+        b["done"] += r["done"]
+        b["mastered"] += r["mastered"]
+        b["attempts"] += r["attempts"]
+        b["correct"] += r["correct"]
 
         cb = chapter_buckets.setdefault((subj, chap), {
             "chapter": chap, "subject": subj, "total": 0, "done": 0, "mastered": 0,
             "attempts": 0, "correct": 0, "kids": {}})
-        cb["total"] += 1
-        cb["done"] += 1 if done else 0
-        cb["mastered"] += 1 if n_ok > 0 else 0
-        cb["attempts"] += n_att
-        cb["correct"] += n_ok
-        cb["kids"].setdefault(node.get("id") or q.get("kid") or "未归类",
-                              {"kid": node.get("id") or q.get("kid"), "title": node.get("title"), "total": 0})
-        cb["kids"][node.get("id") or q.get("kid") or "未归类"]["total"] += 1
-
-        if subject and subj != subject:
-            continue
-        if chapter and chap != chapter:
-            continue
-        if kid and q.get("kid") != kid:
-            continue
-        if done_filter is not None and bool(done_filter) != done:
-            continue
-        if wrong_filter is not None and bool(wrong_filter) != wrong:
-            continue
-        if learned_filter and chap not in learned_chapters:
-            continue
-        if practiceable_filter and vmap.get(q["id"], "auto_verified") == "unverified":
-            continue       # 与 Store.practice_pool() 同一判据：未审核的语料题不进练习池
-        if q["id"] in exclude_qids:
-            continue
-        if difficulty_filter is not None:
-            if diff["difficulty"] is None:
-                unrated += 1           # 无难度的题**必然**过不了难度筛选 —— 单独报数，别让它看起来像"库里没题"
-                continue
-            if diff["difficulty"] != difficulty_filter:
-                continue
-        items.append({
-            "qid": q["id"],
-            "kid": q.get("kid"),
-            "kidTitle": node.get("title"),
-            "chapter": node.get("chapter"),
-            "subject": subj,
-            "done": done,
-            "wrong": wrong,
-            "type": q.get("type"),
-            "answerType": q.get("answer_type"),
-            **diff,
-            # 题面**给**（卡片要显示它）；答案与解析不在白名单里，结构上出不来。
-            "stem": q.get("stem"),
-            # ⚠️ 这里曾经**又写了一遍** `"done": done`（同一个 dict 字面量里出现两次，
-            #    ruff F601）。两次的值一字不差 ⇒ 行为无变化，但"重复键"是那种
-            #    "哪天有人只改了第一处"就会静默失效的写法，2026-12-17 删掉重复的那一份。
-            "attempts": n_att,
-            "correct": n_ok,
-            "lastDay": _day(st["last_ts"]) if st else None,
-            "hasNote": q["id"] in notes,
-            # ADR-019：`unverified` 的语料题**看得见、不能练** —— 界面必须标出来
-            "verify": vmap.get(q["id"], "auto_verified"),
-            "source": q.get("source"),
-        })
+        cb["total"] += r["total"]
+        cb["done"] += r["done"]
+        cb["mastered"] += r["mastered"]
+        cb["attempts"] += r["attempts"]
+        cb["correct"] += r["correct"]
+        # 考点桶的键 = kp 的 id，查不到就退回题上的 kid，再没有才是「未归类」——
+        # 与改造前 `node.get("id") or q.get("kid") or "未归类"` 同口径。
+        kid_key = node.get("id") or r["kid"] or "未归类"
+        entry = cb["kids"].setdefault(
+            kid_key, {"kid": kid_key, "title": node.get("title"), "total": 0})
+        entry["total"] += r["total"]
 
     subjects = []
     for b in buckets.values():
@@ -390,21 +333,65 @@ def _list(store, payload: dict) -> dict:
         })
     groups.sort(key=lambda g: (order.get(g["chapter"], 10 ** 6), g["chapter"]))
 
-    # **做过的排前面**（`not done` ⇒ False=0 在前），同组按题号稳定排序。
-    # 反着写（`i["done"]`）会把 48 张未做的卡全推到前面，做完的两张沉到列表尾部 —— 实测踩过。
-    items.sort(key=lambda i: (not i["done"], i["qid"]))
+    # ---------- 命中页（≤ limit 行）拼卡片 ----------
+    items: list[dict] = []
+    for r in data["rows"]:
+        n_att = int(r.get("n") or 0)
+        n_ok = int(r.get("correct") or 0)
+        n_wrong = int(r.get("wrong") or 0)     # **显式数"错"**（见模块头 ④ 与缺陷-10）
+        done = n_att > 0
+        # 「做错」= 做过但**从没做对过**（`correct = 0` 的行数 > 0）
+        wrong = n_wrong > 0 and n_ok == 0
+        base_diff = r.get("difficulty")
+        if r.get("adiff") is not None:
+            diff = {
+                "difficulty": r["adiff"],
+                "difficultyBase": base_diff,
+                "difficultySource": "agent",
+                "difficultyReason": r.get("areason"),
+                "difficultyDay": _day(r.get("ats")),
+            }
+        else:
+            diff = {
+                "difficulty": base_diff,
+                "difficultyBase": base_diff,
+                "difficultySource": "question" if base_diff is not None else "none",
+                "difficultyReason": None,
+                "difficultyDay": None,
+            }
+        items.append({
+            "qid": r["id"],
+            "kid": r.get("kid"),
+            "kidTitle": r.get("kid_title"),
+            "chapter": r.get("chapter"),
+            "subject": r.get("subject") or "unknown",
+            "done": done,
+            "wrong": wrong,
+            "type": r.get("type"),
+            "answerType": r.get("answer_type"),
+            **diff,
+            # 题面**给**（卡片要显示它）；答案与解析不在 `_VIEW_COLS` 白名单里，结构上出不来。
+            "stem": r.get("stem"),
+            "attempts": n_att,
+            "correct": n_ok,
+            "lastDay": _day(r.get("last_ts")),
+            "hasNote": bool(r.get("has_note")),
+            # ADR-019：`unverified` 的语料题**看得见、不能练** —— 界面必须标出来
+            "verify": r.get("verify") or "auto_verified",
+            "source": r.get("source"),
+        })
 
-    counts = {"matched": len(items), "returned": min(len(items), limit)}
+    counts = {"matched": data["matched"], "returned": len(items)}
     if difficulty_filter is not None:
         # C1（复核清单）：难度筛选下"没标难度的题必然不可见"，把这一类**单独报数** ——
         # 否则调用方分不清"被筛没了"还是"数据里本来就没有难度"，前者要改条件、后者要补数据。
-        counts["difficultyUnrated"] = unrated
+        counts["difficultyUnrated"] = data["unrated"] or 0
 
     return {
         "schemaVersion": 1,
         "subjects": subjects,
         "groups": groups,
-        "items": items[:limit],
+        "items": items,
         "counts": counts,
     }
 

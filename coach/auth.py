@@ -60,8 +60,9 @@ MAX_PROXY_USER_LENGTH: Final[int] = 64
 #: 前置反代注入的**组**头（ADR-066；与 `bridge/auth.py` 同一口径）。
 PROXY_GROUPS_HEADER: Final[str] = "remote-groups"
 
-#: 保留用户名：`owner` = 历史数据归属名、`local` = 旧归并值。**不是人**。
-RESERVED_PROXY_USERS: Final[frozenset[str]] = frozenset({"owner", "local"})
+#: 保留用户名：`owner` = 历史数据归属名、`local` = 旧归并值、`admin` = IdP 超级管理员的
+#: 默认名（ADR-068）。**不是人**。
+RESERVED_PROXY_USERS: Final[frozenset[str]] = frozenset({"owner", "local", "admin"})
 
 #: 口令的最短长度。太短的口令 + 只靠 Cookie 摘要 = 可离线爆破（摘要没有盐以外的成本）。
 MIN_TOKEN_LENGTH: Final[int] = 8

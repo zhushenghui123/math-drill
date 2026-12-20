@@ -41,9 +41,10 @@ ADMIN_USER = "owner"
 REMOTE_GROUPS_HEADER = "remote-groups"
 
 #: ⚠️ 保留用户名（ADR-066）：`owner` 是历史数据的归属名（`ADMIN_USER`），`local` 是
-#: `build_state` 会归并进 `owner` 的旧值。**任何代理送来的**这两个名字一律拒（403），
+#: `build_state` 会归并进 `owner` 的旧值、`admin` 是 Casdoor 全局管理员的默认名（ADR-068：
+#: Casdoor 侧也已建好 `zhulab/admin` 且 `isForbidden=true`）。**任何代理送来的**这几个名字一律拒（403），
 #: 否则一个注册成 `owner` 的新用户会直接落进历史数据里（= 拿走主任的全部作答）。
-RESERVED_REMOTE_USERS = frozenset({"owner", "local"})
+RESERVED_REMOTE_USERS = frozenset({"owner", "local", "admin"})
 
 
 def parse_remote_groups(values: Iterable[str]) -> frozenset[str]:

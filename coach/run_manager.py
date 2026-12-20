@@ -42,12 +42,14 @@ from __future__ import annotations
 
 import asyncio
 
-import structlog
 import contextlib
 import json
+import os
+
+import structlog
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Final
 
 from sqlalchemy import exists, select, update
 from sqlalchemy.exc import IntegrityError
@@ -79,6 +81,19 @@ class RunConflictError(Exception):
     def __init__(self, active_run_id: str) -> None:
         self.active_run_id = active_run_id
         super().__init__(f"该会话已有活跃 Run：{active_run_id}")
+
+
+class RunCapacityError(Exception):
+    """装机总量到顶（ADR-068 舱壁）：全局并发的 Run 数或**单用户**并发的 Run 数超限。
+
+    为什么要和 `RunConflictError` 分开：409 说的是"这个会话正忙，去看那一条"，
+    429 说的是"整台机器/你自己这一摊已经满了，等一下再来"——客户端该做的事不同
+    （跳转 vs 退避），所以状态码和异常都不能复用。
+    """
+
+    def __init__(self, message: str, *, scope: str) -> None:
+        self.scope = scope          # "global" | "user"
+        super().__init__(message)
 
 
 class RunNotFoundError(Exception):
@@ -163,6 +178,9 @@ class RunHandle:
     token: CancelToken
     task: asyncio.Task[None] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    #: 这一轮是谁的（ADR-068 的单用户并发上限按它算）。默认 "owner" —— 所有
+    #: 老调用方与老单测不传也对得上（单用户时代就只有 owner 一个人）。
+    user_id: str = "owner"
 
 
 # ============================================================
@@ -532,6 +550,33 @@ class ApprovalRequest:
 # （比如有人绕开 write_txn 直接写 run_events）。
 
 
+#: 全局同时活跃的 Run 上限（ADR-068 舱壁）。默认 12：超过这个数，瓶颈已经不是
+#: SQLite/上游配额而是**这台 3.7G 的机器**（每个 Run 还挂着 SSE 连接与一个 httpx 客户端）。
+DEFAULT_MAX_CONCURRENT_RUNS: Final = 12
+#: 单用户同时活跃的 Run 上限。默认 2：一个人开三个标签页各问一题是很常见的手势，
+#: 但一个人开十个就是刷 —— 刷出来的不是配额，是别人的 429。
+DEFAULT_MAX_RUNS_PER_USER: Final = 2
+#: 两个上限的取值天花板（env 只允许在 1..32 之间 —— 再高就等于没闸）。
+MAX_RUN_LIMIT: Final = 32
+
+
+def _env_limit(name: str, default: int) -> int:
+    """读一个并行上限的 env。**非法值 fail-closed**（抛 `ValueError`，不静默回落默认）。
+
+    静默回落的代价：把 `2` 打成 `12` 的那天没人发现，直到机器被 OOM Killer 打穿。
+    """
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        n = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} 必须是整数，收到 {raw!r}") from None
+    if not 1 <= n <= MAX_RUN_LIMIT:
+        raise ValueError(f"{name} 必须在 1..{MAX_RUN_LIMIT} 之间，收到 {n}")
+    return n
+
+
 class RunManager:
     """创建、取消、收尾 Run。
 
@@ -548,6 +593,8 @@ class RunManager:
         bus: EventBus,
         log: EventLog,
         buffer: ActiveRunBuffer | None = None,
+        max_concurrent_runs: int | None = None,
+        max_runs_per_user: int | None = None,
     ) -> None:
         self._maker = maker
         self._bus = bus
@@ -569,6 +616,20 @@ class RunManager:
         # 这个 bug 让我把"buffer 残留"误判成 loop 的退出路径问题，
         # 而真正该干的活（让 finish 的清理生效）一直是死的。
         self._buffer = buffer if buffer is not None else ActiveRunBuffer()
+        # 并发闸（ADR-068）：构造时就定型（写错 env 在启动期炸，不在第一个用户到来时炸）
+        self.max_concurrent_runs = (
+            _env_limit("V2_MAX_CONCURRENT_RUNS", DEFAULT_MAX_CONCURRENT_RUNS)
+            if max_concurrent_runs is None
+            else max_concurrent_runs
+        )
+        self.max_runs_per_user = (
+            _env_limit("V2_MAX_RUNS_PER_USER", DEFAULT_MAX_RUNS_PER_USER)
+            if max_runs_per_user is None
+            else max_runs_per_user
+        )
+        if self.max_concurrent_runs < self.max_runs_per_user:
+            # 全局比单用户还小 ⇒ 单人就能占满 —— 那不是配置，那是自找 429
+            raise ValueError("V2_MAX_CONCURRENT_RUNS 不能小于 V2_MAX_RUNS_PER_USER")
         self._active: dict[str, RunHandle] = {}  # run_id -> handle
         self._by_session: dict[str, str] = {}  # session_id -> run_id
         # run_id -> 等审批结果的 Future。
@@ -603,7 +664,9 @@ class RunManager:
 
     # ---------- 创建 ----------
 
-    async def create_run(self, session_id: str, user_text: str) -> RunHandle:
+    async def create_run(
+        self, session_id: str, user_text: str, *, user_id: str = "owner"
+    ) -> RunHandle:
         """建一个 Run 并落 user 消息。**整笔一个 `BEGIN IMMEDIATE` 事务。**
 
         ## 为什么必须是一个事务（这是被外审逐行查出来的真 BUG）
@@ -634,6 +697,26 @@ class RunManager:
         # 应用层预检：给可读错误，不是给裸露的 IntegrityError
         if (existing := self._by_session.get(session_id)) is not None:
             raise RunConflictError(existing)
+
+        # ---- 舱壁（ADR-068）：**在写库之前**判 ----
+        # 顺序是刻意的：先说"这个会话正忙"（409，客户端该跳转去看那一条），
+        # 再说"你自己/整机满了"（429，客户端该退避）。
+        # 而且必须在 `write_txn` 之前 —— 那时还没有 Run 行，所以被拒的请求
+        # **不会在库里留下一条 running 的幽灵**（单活索引会据此把这个会话锁死）。
+        mine = self.active_count_of(user_id)
+        if mine >= self.max_runs_per_user:
+            raise RunCapacityError(
+                f"你已有 {mine} 个对话在生成（上限 {self.max_runs_per_user}）"
+                "—— 等其中一个跑完，或先取消它再来",
+                scope="user",
+            )
+        total = self.active_count
+        if total >= self.max_concurrent_runs:
+            raise RunCapacityError(
+                f"当前正在生成的对话太多（{total}/{self.max_concurrent_runs}）"
+                "—— 稍等几秒再试",
+                scope="global",
+            )
 
         run_id = new_id("run")
         user_payload = {"role": "user", "content": user_text}
@@ -679,7 +762,9 @@ class RunManager:
             raise RunConflictError(active or "unknown") from e
 
         # ---- 以下只在 commit 成功之后执行：内存里只映已提交的事实 ----
-        handle = RunHandle(run_id=run_id, session_id=session_id, token=CancelToken())
+        handle = RunHandle(
+            run_id=run_id, session_id=session_id, token=CancelToken(), user_id=user_id
+        )
         self._active[run_id] = handle
         self._by_session[session_id] = run_id
 
@@ -1429,6 +1514,16 @@ class RunManager:
     @property
     def active_count(self) -> int:
         return len(self._active)
+
+    def active_count_of(self, user_id: str) -> int:
+        """这个用户当前有几个活跃 Run。
+
+        ⚠️ **刻意从 `_active` 现算**，不另设一个"每用户计数器"：
+        计数器要在 `_post_converge` / 崩溃 / 取消三条路径上各减一次，
+        漏一条就是**永久吃掉的配额**（"这个人怎么突然开不了新一轮了"）。
+        现算的话，句柄被摘掉的那一刻配额就还回去了 —— 没有第二处真值要对齐。
+        """
+        return sum(1 for h in self._active.values() if h.user_id == user_id)
 
 
 # ============================================================

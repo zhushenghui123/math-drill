@@ -247,6 +247,12 @@ CREATE TABLE IF NOT EXISTS daily_plan (
 _ENSURE_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_attempts_user ON attempts(user_id, id)",
     "CREATE INDEX IF NOT EXISTS idx_agent_notes_user ON agent_notes(user_id, kind)",
+    # ADR-068：题库浏览的 SQL 下推（`qbank_browse`）靠这三条走索引。
+    # 缺 `idx_attempts_user_qid` 时按人聚合要扫全部作答；缺 `idx_questions_kid`
+    # 时 JOIN kp 是 6120×68 的交叉扫描。
+    "CREATE INDEX IF NOT EXISTS idx_attempts_user_qid ON attempts(user_id, qid)",
+    "CREATE INDEX IF NOT EXISTS idx_questions_kid ON questions(kid)",
+    "CREATE INDEX IF NOT EXISTS idx_agent_notes_qid_user ON agent_notes(qid, user_id, kind)",
 )
 
 
@@ -329,6 +335,8 @@ _REQUIRED_INDEXES: tuple[str, ...] = (
     "idx_attempts_user", "idx_agent_notes_user", "idx_agent_notes_qid",
     "idx_agent_difficulty_qid", "idx_agent_creds_user", "idx_question_reports_status",
     "idx_question_provenance_verify",
+    # ADR-068：题库浏览 SQL 下推的读路径依赖这三条（缺了不报错，但会退化成全表扫）
+    "idx_attempts_user_qid", "idx_questions_kid", "idx_agent_notes_qid_user",
 )
 
 
@@ -1084,6 +1092,275 @@ class Store:
             for r in rows:
                 out[r["id"]] = dict(r)
         return out
+
+    # ------------------------------------------------------------ 题库浏览的 SQL 下推（ADR-068）
+
+    def qbank_browse(
+        self,
+        *,
+        user: str | None = None,
+        subject: str | None = None,
+        chapter: str | None = None,
+        kid: str | None = None,
+        done: bool | None = None,
+        wrong: bool | None = None,
+        difficulty: int | None = None,
+        exclude: frozenset[str] | set[str] = frozenset(),
+        learned: bool = False,
+        practiceable: bool = False,
+        limit: int = 80,
+    ) -> dict:
+        """题库栏目页的**一次**查询：聚合 + 命中数 + **命中页那几行**。
+
+        为什么要有它（ADR-068）：原来的 `modules/qbank._list` 把 `questions` 整表
+        （实测 6,120 行、连通题面）拉进 Python 再过滤分页 —— `limit=1` 也要搬 6,120 行。
+        50 并发时实测把 AnyIO 的 40 线程池堵了 ~23 秒。
+
+        **列白名单**：题目列只从 `_VIEW_COLS` 生成（`q.` 前缀），所以 `answer` /
+        `analysis` 在结构上就进不来 —— 与 `list_question_views` 同一个真值。
+
+        **口径**（与改造前 `_list` 一字不差，改这里先看 `modules/qbank/module.py` 的文档）：
+        · `done` = 该用户有作答记录；`wrong` = 有错记录且**从未做对过**（`correct=0` 的行 > 0）；
+        · `mastered` = 做对过（`correct=1` 的行 > 0）；`accuracy` = 答对次数 ÷ 作答次数；
+        · 难度取**生效值** = `COALESCE(最新 agent 判定, 题库原生)`。
+
+        ## 为什么拆成五条小查询（而不是一条大 JOIN）
+
+        实测（6,120 题 / 6,022 条 agent 难度 / 5 条作答，见 `scripts/bench_qbank_list.py`）：
+        一条"把 kp + 作答聚合 + 最新难度 + 出处全 JOIN 上"的大查询要 **~9ms**，其中
+        `latest_ad` 那一跳就占 4ms 以上（每行一次相关子查询），而**那 9ms 里绝大部分
+        与本次请求无关**。拆开之后：
+
+        · 学科/章/考点的计数 = 按 kid 的 `GROUP BY`（0.26ms）+ **作答侧**按 kid 的聚合（0.01ms）
+          —— 后者的代价只跟"我这个用户有多少条作答"成正比，不跟题量成正比；
+        · 命中页：只有需要 `difficulty` 那一刀时才 JOIN 最新难度（否则单独按 qid 取这一页的，
+          200 个 qid 走 `idx_agent_difficulty_qid`，0.01ms）；
+        · `matched`：**没有任何筛选条件时就是 `COUNT(*) FROM questions`**（0.01ms），
+          有筛选条件才算一遍。
+
+        返回 `{"kids": [...], "matched": int, "unrated": int | None, "rows": [...]}`。
+        `kids` 是**全量口径**的分组计数（不含任何筛选 —— 页面上那几个百分比的分母）。
+        """
+        cols = ", ".join("q." + c.strip() for c in self._VIEW_COLS.split(","))
+
+        # ---------- ① 全量口径的计数：按 kid（学科/章在 Python 里查 kp 拼）----------
+        kids: dict[str, dict] = {}
+        for r in self.conn.execute(
+            "SELECT COALESCE(kid, '') AS kid, COUNT(*) AS total FROM questions GROUP BY 1"
+        ):
+            kids[r["kid"]] = {"kid": r["kid"], "total": int(r["total"]), "done": 0,
+                              "mastered": 0, "attempts": 0, "correct": 0}
+        # ---------- ② 我这个用户的作答，按 kid 聚合（代价 ∝ 我的作答数）----------
+        ustat_sql = (
+            "SELECT COALESCE(q.kid, '') AS kid,"
+            " COUNT(DISTINCT a.qid) AS done,"
+            " COUNT(DISTINCT CASE WHEN a.correct = 1 THEN a.qid END) AS mastered,"
+            " COUNT(*) AS attempts,"
+            " SUM(CASE WHEN a.correct = 1 THEN 1 ELSE 0 END) AS correct"
+            " FROM attempts a JOIN questions q ON q.id = a.qid"
+            + (" WHERE a.user_id = ?" if user else "")
+            + " GROUP BY 1"
+        )
+        for r in self.conn.execute(ustat_sql, ((user,) if user else ())):
+            slot = kids.setdefault(
+                r["kid"], {"kid": r["kid"], "total": 0, "done": 0, "mastered": 0,
+                           "attempts": 0, "correct": 0}
+            )
+            slot["done"] = int(r["done"] or 0)
+            slot["mastered"] = int(r["mastered"] or 0)
+            slot["attempts"] = int(r["attempts"] or 0)
+            slot["correct"] = int(r["correct"] or 0)
+
+        # ---------- ③ 命中页 ----------
+        cte_args: list = [user] if user else []
+        cte = (
+            "WITH att AS (SELECT qid, COUNT(*) AS n,"
+            " SUM(CASE WHEN correct = 1 THEN 1 ELSE 0 END) AS correct,"
+            " SUM(CASE WHEN correct = 0 THEN 1 ELSE 0 END) AS wrong,"
+            " MIN(ts) AS first_ts, MAX(ts) AS last_ts FROM attempts"
+            + (" WHERE user_id = ?" if user else "")
+            + " GROUP BY qid)"
+        )
+        base = (
+            " FROM questions q"
+            " LEFT JOIN kp k ON k.id = q.kid"
+            " LEFT JOIN att a ON a.qid = q.id"
+            " LEFT JOIN question_provenance p ON p.qid = q.id"
+        )
+        eff = "COALESCE(ad.difficulty, q.difficulty)"
+        need_diff = difficulty is not None
+        if need_diff:
+            # 只有"按难度筛"才需要把**最新一条** agent 判定 JOIN 进来。
+            #
+            # ⚠️ 必须是**先物化成 CTE 再 LEFT JOIN**，不能写成 `LEFT JOIN (相关子查询) ad`：
+            #    后者会让那条 NOT EXISTS 被**每道题重算一次**（6,120 × 6,022 的索引查找）——
+            #    实测 16ms，而物化后整条语句只算一遍（2.2ms）。
+            cte += (
+                ", ad AS MATERIALIZED (SELECT a2.qid, a2.difficulty, a2.reason, a2.ts"
+                " FROM agent_difficulty a2 WHERE NOT EXISTS ("
+                "SELECT 1 FROM agent_difficulty b WHERE b.qid = a2.qid"
+                " AND (b.ts > a2.ts OR (b.ts = a2.ts AND b.id > a2.id))))"
+            )
+            base += " LEFT JOIN ad ON ad.qid = q.id"
+
+        where, args = self._qbank_where(
+            user=user, subject=subject, chapter=chapter, kid=kid, done=done, wrong=wrong,
+            exclude=exclude, learned=learned, practiceable=practiceable,
+        )
+        where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+
+        def _where(extra: str | None = None) -> str:
+            """把"基础条件 + 一条附加条件"拼成 WHERE。
+
+            ⚠️ 不能写成 `where_sql + " AND " + extra`：**空 where 时那会变成一个
+            JOIN 的 ON 条件**（`LEFT JOIN … ad ON ad.qid = q.id AND COALESCE(...) = ?`），
+            于是"筛难度"退化成"不过滤"，而且不报错 —— 最难查的那一类假绿。
+            """
+            parts = where + ([extra] if extra else [])
+            return (" WHERE " + " AND ".join(parts)) if parts else ""
+
+        has_note = (
+            "CASE WHEN EXISTS (SELECT 1 FROM agent_notes nt WHERE nt.qid = q.id"
+            + (
+                " AND (nt.user_id = ? OR nt.kind NOT IN ("
+                + ",".join("?" * len(PERSONAL_NOTE_KINDS))
+                + ")))"
+                if user
+                else ")"
+            )
+            + " THEN 1 ELSE 0 END"
+        )
+        note_args: list = [user, *PERSONAL_NOTE_KINDS] if user else []
+
+        if need_diff:
+            rows_sql = (
+                cte
+                + f" SELECT {cols},"
+                " k.title AS kid_title, k.chapter AS chapter, k.subject AS subject,"
+                " COALESCE(a.n, 0) AS n, COALESCE(a.correct, 0) AS correct,"
+                " COALESCE(a.wrong, 0) AS wrong, a.last_ts AS last_ts,"
+                " COALESCE(p.verify, 'auto_verified') AS verify,"
+                " ad.difficulty AS adiff, ad.reason AS areason, ad.ts AS ats,"
+                f" {has_note} AS has_note"
+                + base
+                + _where(f"{eff} = ?")
+                + " ORDER BY CASE WHEN COALESCE(a.n, 0) > 0 THEN 0 ELSE 1 END, q.id"
+                + " LIMIT ?"
+            )
+            rows_args = cte_args + note_args + args + [difficulty, int(limit)]
+        else:
+            rows_sql = (
+                cte
+                + f" SELECT {cols},"
+                " k.title AS kid_title, k.chapter AS chapter, k.subject AS subject,"
+                " COALESCE(a.n, 0) AS n, COALESCE(a.correct, 0) AS correct,"
+                " COALESCE(a.wrong, 0) AS wrong, a.last_ts AS last_ts,"
+                " COALESCE(p.verify, 'auto_verified') AS verify,"
+                " NULL AS adiff, NULL AS areason, NULL AS ats,"
+                f" {has_note} AS has_note"
+                + base
+                + where_sql
+                + " ORDER BY CASE WHEN COALESCE(a.n, 0) > 0 THEN 0 ELSE 1 END, q.id"
+                + " LIMIT ?"
+            )
+            rows_args = cte_args + note_args + args + [int(limit)]
+        rows = [dict(r) for r in self.conn.execute(rows_sql, tuple(rows_args)).fetchall()]
+
+        # ---------- ④ 命中数（有难度筛选时顺带数出"根本没标难度"的，一次扫描）----------
+        unrated: int | None = None
+        if not where and not need_diff:
+            matched = int(
+                self.conn.execute("SELECT COUNT(*) AS c FROM questions").fetchone()["c"]
+            )
+        elif need_diff:
+            # 一次扫描同时得到 matched 与 unrated（`difficultyUnrated`）——
+            # 分两条 SQL 就要把这 6,120 行连四张表扫两遍。
+            row = self.conn.execute(
+                cte + f" SELECT COALESCE(SUM(CASE WHEN {eff} = ? THEN 1 ELSE 0 END), 0),"
+                f" COALESCE(SUM(CASE WHEN {eff} IS NULL THEN 1 ELSE 0 END), 0)"
+                + base + where_sql,
+                tuple(cte_args + [difficulty] + args),
+            ).fetchone()
+            matched, unrated = int(row[0]), int(row[1])
+        else:
+            matched = int(
+                self.conn.execute(
+                    cte + " SELECT COUNT(*)" + base + where_sql,
+                    tuple(cte_args + args),
+                ).fetchone()[0]
+            )
+
+        # ---------- ⑤ 命中页的最新生效难度（按 qid 取这一页的，走索引）----------
+        page_ids = [r["id"] for r in rows]
+        if page_ids and not need_diff:
+            marks = ",".join("?" * len(page_ids))
+            for r in self.conn.execute(
+                "SELECT a.qid, a.difficulty, a.reason, a.ts FROM agent_difficulty a"
+                f" WHERE a.qid IN ({marks}) AND NOT EXISTS ("
+                "SELECT 1 FROM agent_difficulty b WHERE b.qid = a.qid"
+                " AND (b.ts > a.ts OR (b.ts = a.ts AND b.id > a.id)))",
+                page_ids,
+            ):
+                for row in rows:
+                    if row["id"] == r["qid"]:
+                        row["adiff"], row["areason"], row["ats"] = (
+                            r["difficulty"], r["reason"], r["ts"]
+                        )
+                        break
+
+        return {"kids": list(kids.values()), "matched": matched,
+                "unrated": unrated, "rows": rows}
+
+    def _qbank_where(
+        self,
+        *,
+        user: str | None,
+        subject: str | None,
+        chapter: str | None,
+        kid: str | None,
+        done: bool | None,
+        wrong: bool | None,
+        exclude: frozenset[str] | set[str],
+        learned: bool,
+        practiceable: bool,
+    ) -> tuple[list[str], list]:
+        """题库浏览的 WHERE 片段（与 `qbank_browse` 拆开只为让它短一点）。
+
+        **每个条件只在需要时才加对应的 JOIN 依赖** —— `subject`/`chapter` 要 `k` 表，
+        `done`/`wrong` 要 `att`，`practiceable` 要 `p`。没加的条件里那些 LEFT JOIN
+        仍然在（LEFT JOIN 不筛行，只在最后 LIMIT 之后才被真实用上）。
+        """
+        where: list[str] = []
+        args: list = []
+        if subject:
+            where.append("COALESCE(k.subject, 'unknown') = ?"); args.append(subject)
+        if chapter:
+            where.append("COALESCE(k.chapter, '未归类') = ?"); args.append(chapter)
+        if kid:
+            where.append("q.kid = ?"); args.append(kid)
+        if done is not None:
+            where.append("COALESCE(a.n, 0) > 0" if done else "COALESCE(a.n, 0) = 0")
+        if wrong is not None:
+            cond = "(COALESCE(a.wrong, 0) > 0 AND COALESCE(a.correct, 0) = 0)"
+            where.append(cond if wrong else f"NOT {cond}")
+        if practiceable:
+            where.append("COALESCE(p.verify, 'auto_verified') != 'unverified'")
+        if exclude:
+            qs = ",".join("?" * len(exclude))
+            where.append(f"q.id NOT IN ({qs})")
+            args.extend(sorted(exclude))
+        if learned:
+            where.append(
+                "COALESCE(k.chapter, '未归类') IN ("
+                "SELECT COALESCE(k2.chapter, '未归类') FROM questions q2"
+                " JOIN attempts a2 ON a2.qid = q2.id"
+                " LEFT JOIN kp k2 ON k2.id = q2.kid"
+                + (" WHERE a2.user_id = ?" if user else "")
+                + ")"
+            )
+            if user:
+                args.append(user)
+        return where, args
 
     def list_question_views(self) -> list[dict]:
         """题库浏览用的题目行（不含答案与解析）。"""

@@ -269,7 +269,7 @@ class AdminGroupCase(unittest.TestCase):
 
     · `Remote-Groups` 含 `admins` ⇒ `Principal.admin`；不含 ⇒ 不是（哪怕名字是 `zhu`）。
     · `admin_group=""` 才退回老判据（`user == ADMIN_USER`）—— 那是没配组的部署的退路。
-    · 保留名 `owner` / `local` 被代理送来 ⇒ identity=`forbidden`（中间件翻 403）。
+    · 保留名 `owner` / `local` / `admin` 被代理送来 ⇒ identity=`forbidden`（中间件翻 403）。
     """
 
     def _p(self, *, owner_user: str = "zhu", admin_group: str = "admins", **kw):
@@ -306,7 +306,7 @@ class AdminGroupCase(unittest.TestCase):
         self.assertFalse(p.admin)
 
     def test_reserved_names_are_forbidden(self):
-        for name in ("owner", "local"):
+        for name in ("owner", "local", "admin"):
             with self.subTest(name=name):
                 p = self._p(remote_user=name)
                 self.assertEqual(p.identity, "forbidden")

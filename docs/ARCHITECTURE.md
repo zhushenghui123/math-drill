@@ -256,6 +256,7 @@ math-drill/                    ← 工作名（命名开放：可换 kanm-drill 
 | 版本 | 日期 | 内容 |
 |---|---|---|
 | **v2.76** | 2026-12-20 | **换 IdP（ADR-067）+ 角色判据按组（ADR-066）+ 评审 P0 止血（ADR-065 修订）**。① **片 18（P0）**：BYOK 删掉用户自填 `provider_url`（SSRF + `startswith` 前缀欺骗），改服务端 `PROVIDERS` 枚举表；用户 key 的请求只带 `Authorization`（不再合并实例 `V2_HEADER_*`）；`/m/feedback/list` 进 `admin_rpc`（跨租户泄漏）；`_USER_KW` 补 `record_report`；`Principal.edge` ⇒ 边缘身份不再下发 `md_session`（那值在 cookie 档判 owner+admin，可提权）；httpx/httpcore 日志降 WARNING。② **片 19（ADR-066）**：管理员判据统一到 `Remote-Groups` 的组（`bridge.auth.admin_group` / `coach` 的 `V2_ADMIN_GROUPS`，与 `V2_ADMIN_USERS` 互斥拒启）；保留名 `owner`/`local` 从代理送来一律 403。③ **片 20（ADR-067）**：Authelia 退役 → **Casdoor 4.38.0**（systemd）+ **oauth2-proxy 7.6.0**（docker，:4180）+ `sso-redis`；Caddy 16 块改写：`copy_headers` `X-Auth-Request-Preferred-Username>Remote-User` 等改名，后端零改动；`/api/*`·`/m/*`·`/coach-api/*` 保持 401，页面 401→302（`rd` 用 `{http.request.hostport}`）；4 个私有 DSH 站（8 块）加 `allowed_groups=admins` 并补上 `request_header -Remote-*`；邀请码注册（`disableSelfSignup`）、`admins`/`members` 组、`owner`/`local`/`root`/`system` 占位禁用。④ 生产实测：zhu 走完整 OIDC 登录后 `/api/state` 200、`set_difficulty` 过闸、`dsh:8443` 200；testmember 全部 403 面正确；邀请码注册建号 → 自动 members。⑤ 门禁：unittest **364** · coach pytest **690** · 契约 87/0/0 · refcheck 全绿。⚠️ 待办：SMTP 未配（注册邮箱当前 `No verification`）、`docs/ARCHITECTURE.md` 旧的 Authelia 叙述留待下片统一改 |
+| **v2.77** | 2026-12-20 | **并发舱壁 + 题库热路径下推 SQL + IdP 运维收口（ADR-068，片 21）**。① **SymPy 全局并发闸**：`V2_SYMPY_MAX_CONCURRENCY`（默认 3）+ `V2_SYMPY_QUEUE_TIMEOUT`（默认 10s），闸在 `run_worker_job`（起子进程那层）；排队超时抛 `SympyBusy`（工具回人话、`ok=False`，**没起进程=确定没执行**）；闸**按事件循环分**（`WeakKeyDictionary`）—— 模块级单例会让第二条异步用例 `bound to a different event loop`；env 非法 fail-closed（`make_math_verify()` 构造时就读）。② **Run 并发准入**：`V2_MAX_CONCURRENT_RUNS`（12）+ `V2_MAX_RUNS_PER_USER`（2）⇒ `RunCapacityError` = **429**（带 `Retry-After: 5`；409 仍是"这个会话正忙，去看那一条"）；判据在 `write_txn` 之前 ⇒ 被拒的请求不留 `running` 幽灵；每用户计数**从 `_active` 现算**（不设第二份计数器）。顺手修掉 **原告订单 BUG**：`create_run` 先落库后 `_upstream_for_actor` ⇒ 没配 key 的普通用户得到 400 而那条 `running` 行没人收尾、会话被单活索引永久锁成 409。③ **`/m/qbank/list` 下推 SQL**（`Store.qbank_browse`）：聚合按 kid `GROUP BY` + 作答侧聚合 + 命中页 `LIMIT`；「最新 agent 判定」**必须物化成 CTE**（相关子查询会被每题重算一次）；附加条件走 `_where(extra)`（`where_sql + " AND …"` 在空 where 时是一个 LEFT JOIN 的 ON 条件 ⇒ 假绿）；新增三条索引。实测 `limit=1` p95 **3.7ms**（旧 41ms，11×）、`subject` 3.7ms（35ms）、`difficulty=2` 14.5ms（35ms）。④ **IdP 运维**：`casdoor` 只绑 `127.0.0.1:8000`（`httpaddr`）、`CPUQuota=150%`、**root-only `casdoor-backup.{sh,service,timer}`**（每日 04:20，`/var/backups/casdoor/`，保留 7 份，不读口令）；保留名扩到 `admin`（Casdoor 侧 `zhulab/admin` 已 `isForbidden`）；`casdoor_app` 的 PG 口令当场轮换。⑤ 门禁：unittest **366** · coach pytest **698** · 契约 87/0/0 · refcheck 全绿。⚠️ 待办：前端「设置 → 模型」界面（片 22/ADR-069）、SMTP 未配、`difficulty` 筛选仍 14.5ms |
 | **v2.75** | 2026-12-20 | **评审回件收口（片 9–15）：安全/运维 + 产品闭环 + 限速分桶 + 反熵增 + 文档刷新**。① **片 9**：`backup.service` 加 `UMask=0027` + `backup_check.sh` `umask 027`/目录 0750（主服务的 UMask 管不到备份单元）；`vite.config.ts` 的 `/coach-api` 代理回到 8081 并**删掉 rewrite**（8770 的旧目标已不存在）。② **片 10**：`/m/*` 写 rpc 只许 POST/PUT（`write_rpc` 声明进 manifest + registry 校验 + 方法闸，GET/HEAD → 404）；写方法带 `Origin` 就必须与 `Host` 同源（`Origin: null` 算不同源，缺 Origin 放行）；`deploy/caddy.block` 主 handle 补 `request_header -Remote-*`（与 `/coach-api/*` 块同款）；`deploy/authelia/README.md` 删掉教人加 `not header Authorization *` 的那行。③ **片 11（ADR-063）**：新增两个浏览器专属端点 —— `GET /api/question?qid=`（单题，含 answer/analysis，agent 一律 403）与 `PUT /api/settings`（`blob.settings` 的版本仲裁写，409 + latest）；端点集合 **五 → 七**，四处活载体 + `refcheck` 的 `ENDPOINT_SET_EXPECTED` 同批改齐（C2b 先红后绿）；新增 `Store.question_full()`（与 `_VIEW_COLS` 并列，不动白名单）。④ **片 12**：产品闭环三项 —— 任意题开练（`/drill?qid=…&any=1` 单题轮次：题目走 `/api/question`、判分仍走 `/api/judge`、**不读不写** blob 的 `daily` 段；`QuestionDetail` 的 `inDaily` 闸与「复制题号让 Agent 排题」的绕路文案删除）；SM-2 翻面答案（错题卡背面改从 `/api/question` 取，**只在翻面后请求**，「未在复习通道下发」那句删除）；设置落库（`SyncEngine.pushSettings()` 版本仲裁 + 409 重放一次；`usePrefsActions().set()` 推**生效值**四键全量，只推显式键会把服务端那份 `examTrack` 抹掉 —— 单测钉住）。⑤ **片 13**：限速**按用户** —— 边缘身份（`Remote-User`）桶键由 `ip:` 改 `user:<sha256[:16]>`（部署态来源 IP 恒为回环 ⇒ 按 IP 就是一个全局桶）；`/coach-api/*` 进限速（桶键 `coach:` 前缀，与研数面分账；**只吃限速**，凭据仍归教练）。⑥ **片 14**：`modules/{practice,daily}` 的 manifest 不再谎报 `enabled:true`（module.py 是空壳 ⇒ 声明了不存在的 rpc）；`/api/attempts` 的整表扫描（`list_questions()` 6120 行）改 `Store.questions_by_ids()` 分批 IN（500/批，避开 SQLite 999 参数上限）。⑦ **片 15**：§12.1/§12.2 的过时部署件（ExecStart 的 `/usr/bin/python3` → venv、Caddy 的 8770/strip_prefix/rewrite、vite 的 8770 注释）更正。⑧ 门禁：unittest **350** · 教练 pytest **676** · 契约 **87/0/0** · refcheck C1–C4 全绿 · vitest **622** · 插件 33 · web 647。⚠️ 仍未做：异地备份（要外网存储凭据）、失败心跳（决策人此前明确不要推送类功能 ⇒ 只留 `systemctl --failed` 可见）、题库 `/m/qbank/list` 的整表 + 内存过滤（改成 SQL 聚合 / FTS5 是独立一片）。 |
 | **v2.74** | 2026-12-16 | **语料矫正方法论 v2 入仓（ADR-059）**：`docs/CORPUS_REPAIR_METHOD.md` 从「线代 676 题复盘」重写为**跨书通用版**（八本跑完后的账）—— 五层模型（新增 **L0 书契约** 与 **L4 审计**）· RUBRIC2 四条硬判据 + **追加口径表**（编号残字/水印/终式单处 OCR/尾挂尺度）· **回扫纪律**（`agent_rated` ⇔ 三栏 0 KaTeX 错 + 结构硬不变量全过）· **净退率 >10% 触发根因排查** · §0 收工快照（6072 题 / 池 **3661**）· 反模式与挂账；`docs/` 树行补齐 2 篇未入树的文档（CORPUS_PLAN / CORPUS_REPAIR_METHOD；原两行共列 8 篇，并成一行后 10 篇全） |
 | **v2.73** | 2026-12-16 | **Caddy 鉴权追平（K1 · P0 线上洞）**：仓内 `deploy/caddy.block` 的 3 处 `@browser { not header Authorization * }` 条件豁免（`math.*` 主 handle / `math-dsh.*` / `dsh.*`）全部删掉 → 无条件 `forward_auth`。该 matcher **只判断头存在、不校验有效性**，带 `Authorization: x` 即绕过 Authelia；`dsh.*` 下游 `go-redirect.py` 零鉴权、直接回含明文 launch token 的跳转页。线上 **2026-12-03** 已修（10 站点块 × 443/8443），仓内模板是**漂移**的旧版 —— 本轮对齐。同时重启 `dsh-math`（11-11 起未换）与 `dsh-eng`（10-30 起未换）**轮换 launch token**；线上复测 443/8443 假头全 401、无 token 泄露；片段用 `caddy validate` 验过（Valid configuration）。§12.2 示例同步去掉 `@browser` |
@@ -427,6 +428,7 @@ math-drill/
 │       ├── test_lifespan.py       # 优雅关闭 / 连接线程归零
 │       ├── test_math_tools.py     # 研数 8 工具客户端
 │       ├── test_sympy_tool.py     # math_verify 隔离子进程
+│       ├── test_capacity.py       # 并发舱壁（ADR-068）：SymPy 闸 / Run 准入 429 / 400 不留半截 Run
 │       ├── test_multitenant.py    # 多租户隔离（ADR-064）：跨用户 404 / 角色闸 / 老行收纳 / 工具上下文
 │       ├── test_llm_settings.py   # 每用户上游凭据（ADR-065）：不回显 · 0600/哈希命名 · 谁花钱的回落规则
 │       ├── test_context_budget.py # 预算门控 / pairing / tiktoken 降级
@@ -809,7 +811,7 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │   ├── server_harness.py          # 测试夹具：在**线程**里起真 uvicorn（`port=0` + `LiveServer`），不是 `TestClient`（ASGI 直连会把线缆级契约顺手做对）
 │   ├── contract_diff.py           # **黑盒契约对拍**（片 1 立，施工单 §2.5 的机器化）：自己起临时"仓影分身" + 随机端口 + 独立 data_dir/静态根，不碰工作区；单端口基线 / 双端口逐项对拍
 │   └── contract_cases.py          # 上面那台的**用例表**（MUST = 现状基线必须逐字不变；NEW = 第 2.5 节明文要求、现状缺失的三项，只许装这三项）
-├── scripts/                       # gen_bundles.py（打包 bundle）· db_init.py（**建表 + schema_version + 灌 bundle**，T7 部署前置）· backup_check.sh · refcheck.py（**文档自洽护栏，规格见 §14**） · prepush_check.sh（**推送前门禁**：暂存区快照 + 四类扫描 + 门禁组，ADR-060 / GIT_WORKFLOW §4） · mint_agent_cred.py（下发 **per-user** agent 凭据，ADR-021） · verify_and_import.sh（跑批收尾：核对条数 → 补齐缺口 → 灌库；规格见 DATA_PIPELINE §10/§9）
+├── scripts/                       # gen_bundles.py（打包 bundle）· db_init.py（**建表 + schema_version + 灌 bundle**，T7 部署前置）· backup_check.sh · refcheck.py（**文档自洽护栏，规格见 §14**） · bench_qbank_list.py（题库浏览读路径基准，同库对比改造前实现；ADR-068） · prepush_check.sh（**推送前门禁**：暂存区快照 + 四类扫描 + 门禁组，ADR-060 / GIT_WORKFLOW §4） · mint_agent_cred.py（下发 **per-user** agent 凭据，ADR-021） · verify_and_import.sh（跑批收尾：核对条数 → 补齐缺口 → 灌库；规格见 DATA_PIPELINE §10/§9）
 │                                  #   ★ 数据管线（ADR-019）：segment_corpus.py（② A 组基线·纯正则）· segment_ab.py（② A/B 实验台）
 │                                  #     · segment_hybrid.py（② **生产**：机械锚点+模型语义+校验）· annotate_kp.py（④ 68 考点标注）
 │                                  #     · normalize_candidates.py（题号归一 + qid 重建成阅读序 s0001…）· clean_stems.py（**题面/解析清洗**：页眉·水印·表格标签·`<eq>`·不平衡 `$`，规格见 DATA_PIPELINE §10）
@@ -818,6 +820,7 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 ├── deploy/                        # math-drill.service / caddy.block / backup.timer + backup.service（timer 必须配对 oneshot）/ logrotate.d/math-drill（**必须 copytruncate**，见 §12.1 注①）
 │   ├── authelia/                  # ★ 边缘鉴权（ADR-021）：服务器文件布局 / docker run 命令 / 开户改密 / 回滚（README 只有模板，密钥与用户文件永不入仓）
 │   ├── sso/                        # ★ 换 IdP（ADR-067）：Casdoor（OIDC IdP，systemd）+ oauth2-proxy（forward_auth 桥）的拓扑/密钥落点/踩坑/回滚（deploy/sso/README.md）
+│                                  #   + **casdoor 库的独立备份**（ADR-068，root-only）：casdoor-backup.sh / casdoor-backup.service / casdoor-backup.timer
 │   ├── tmpfiles.d/                # 日志与状态文件的权限位（§13.3⑤ 的脱敏配套）：math-drill.conf
 │   └── dsh-math/                  # ★ 服务器上的「数学 DSH」实例：README（形态表 · 已知缺口更正 · 复验命令）+ dsh-math.service + setup.sh（幂等脚本）
 ├── docs/                          # ARCHITECTURE / DECISIONS / JUDGE_CONTRACT / BOUNDARY / CORPUS_PLAN / CORPUS_REPAIR_METHOD / DATA_PIPELINE / IMPLEMENTATION_BRIEF / MODULE_TEMPLATE / OPEN_SOURCE / GIT_WORKFLOW（**Git 四档制度 + 更新单 + 推送前门禁**，ADR-060）（11 篇，全）
@@ -890,69 +893,121 @@ clone 后删 `.git`（上游以 `ATTRIBUTION` 声明，见 `IMPLEMENTATION_BRIEF
 
 ### 12.2 Caddy 站点块（`deploy/caddy.block`，**追加**到 `/root/obsidian-livesync/Caddyfile`）
 
-按既有文件同构写法。**实测（2026-09-17，复核者登机只读核查）**：Caddy 是 **Docker 容器 `caddy-for-ols`**（compose 服务名 `caddy`，镜像 `caddy-cloudflare:2.11.4`；宿主**没有** caddy systemd 单元，`systemctl is-active caddy` = inactive）；Caddyfile 确在 `/root/obsidian-livesync/Caddyfile`；既有两块是 `obsidian.zhu2006.xyz`（纯 `reverse_proxy`，**无 `tls` 块**）与 `reader.zhu2006.xyz`（**有** `tls { dns cloudflare {env.CLOUDFLARE_API_TOKEN} }`）。⇒ **math 块照 `reader.*` 写，别照 `obsidian.*`**（原文"同用 DNS-01"只对了一半）：
+> **2026-12-20（ADR-067）换 IdP 之后本节的样本块已整体更换**：Authelia（`:9091`，
+> `/api/authz/forward-auth`）退役 → **oauth2-proxy（`:4180`，`/oauth2/auth`）+ Casdoor（`:8000`，systemd）**。
+> 拓扑、密钥落点、踩过的坑、回滚 → **`deploy/sso/README.md`**；本节只留"站点块长什么样"。
 
-```
-math.zhu2006.xyz {
-    tls {
-        dns cloudflare {env.CLOUDFLARE_API_TOKEN}
-    }
+**实测（2026-09-17，复核者登机只读核查）**：Caddy 是 **Docker 容器 `caddy-for-ols`**（compose 服务名 `caddy`，
+镜像 `caddy-cloudflare:2.11.4`；宿主**没有** caddy systemd 单元，`systemctl is-active caddy` = inactive）；
+Caddyfile 确在 `/root/obsidian-livesync/Caddyfile`（单文件 bind mount 进容器 → `/etc/caddy/Caddyfile`，ro）。
+**16 个站点块**（5 个业务域名 + auth 域，各 443 + 8443）；每个业务块里 `/api/*`、`/m/*`、`/coach-api/*`
+与兜底 `handle` 四个落点各自**无条件** `forward_auth`。
 
-    # 教练（`/coach-api/*`）：**不走 @browser 豁免**（无条件过 Authelia，
-    # 阻断「伪造 Authorization + Remote-User」绕过）；route 块锁死顺序：
-    # ① 剥离客户端自带 Remote-* → ② Authelia forward_auth 写真实身份 →
-    # ③ 反代 127.0.0.1:8081（**同一个端口**，单进程 ADR-061；flush_interval -1 保 SSE）
-    # ⚠️ **不再** strip_prefix / rewrite：那是"两个进程两个 app"时代的产物，
-    #    单进程里 `bridge/api.py` 的 `CoachApiMount` 自己把 `/coach-api/<x>` 映射到 `/api/<x>`
-    #    —— 这里再改一次会得到 `/api/api/...` 全线 404（2026-12-17 片 6 更正）。
-    handle /coach-api/* {
-        route {
-            request_header -Remote-User
-            request_header -Remote-Groups
-            request_header -Remote-Email
-            request_header -Remote-Name
-            forward_auth 127.0.0.1:9091 {
-                uri /api/authz/forward-auth
-                copy_headers Remote-User Remote-Groups Remote-Email Remote-Name
-            }
-            reverse_proxy 127.0.0.1:8081 {
-                flush_interval -1
-            }
-        }
-    }
+auth 域（`auth.zhu2006.xyz`）—— 换 IdP 后它归 Casdoor：
 
-    # 研数（math-drill）主应用：**无条件** forward_auth
-    # （2026-12-03 线上安全修复：原 `@browser { not header Authorization * }` 只判断"有没有这个头"、
-    #   不校验有效性 ⇒ 任何 `Authorization: x` 都能绕过 Authelia。线上已改，本示例同步）
-    handle {
-        forward_auth 127.0.0.1:9091 {
-            uri /api/authz/forward-auth
-            copy_headers Remote-User Remote-Groups Remote-Email Remote-Name
-        }
-        reverse_proxy 127.0.0.1:8081
-    }
+```caddy
+auth.zhu2006.xyz {
+	encode zstd gzip
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+	}
+	# /oauth2/* 归 oauth2-proxy（4180），其余归 Casdoor（8000，systemd casdoor.service）
+	handle /oauth2/* {
+		reverse_proxy 127.0.0.1:4180
+	}
+	# Casdoor 的高危 API 面在网关层封死（评审提的 CVE 面）
+	handle /api/mcp*  { respond 404 }
+	handle /api/saml* { respond 404 }
+	handle /api/ldap* { respond 404 }
+	handle /api/scim* { respond 404 }
+	handle /static/* {
+		header Cache-Control "public, max-age=31536000, immutable"
+		reverse_proxy 127.0.0.1:8000
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8000
+	}
 }
 ```
 
-> **v2.71 补（ADR-057）**：上面这块现在是**两段 `handle`**（`/coach-api/*` 在前、兜底 `handle` 在后），
-> 与 `deploy/caddy.block` 逐字一致。三条硬纪律：
-> ① `/coach-api/*` **不许**挂 `@browser` 豁免 —— 一旦豁免，「伪造 Authorization + 伪造 Remote-User」就能绕过 Authelia；
-> ② `request_header -Remote-*` 必须写在 `forward_auth` **之前**（否则客户端自带的同名头会先到应用）。
->    ⚠️ v2.52 更正：**不再有** `uri strip_prefix` / `rewrite` —— 单进程之后（ADR-061）`/coach-api/<x>`
->    由 `bridge/api.py` 的 `CoachApiMount` 自己映射到 `/api/<x>`，Caddy 再改一次就是 `/api/api/...` 全 404；
-> ③ `flush_interval -1` 是 SSE 的必要条件 —— 少了它教练的流式输出会攒成一坨再吐。
-> 改完照 §12.x 的操作纪律走：先 `caddy validate` 再 `caddy reload`，**不碰** `docker compose up -d`。
->
-> **v2.73（2026-12-16）· 安全追平**：仓内 `deploy/caddy.block` 一直留着 3 处 `@browser` 条件豁免
-> （`math.*` 主应用 handle / `math-dsh.*` / `dsh.*`），而线上 **2026-12-03 已全部改成无条件 `forward_auth`**
-> （10 个站点块 × 443/8443 两块全改；`dsh.*` 曾是最高危的那个 —— 下游 `go-redirect.py` 零鉴权，
-> 带任意 `Authorization` 头即可拿到含明文 launch token 的跳转页）。本轮把仓内片段与线上对齐，
-> 并把 `dsh-math` / `dsh-eng` 重启以**轮换**自 11-11 / 10-30 起就没换过的 launch token（事故现场与处置见 `deploy/caddy.block` 的 `dsh.zhu2006.xyz` 块注释）。
-> 教训：**一个域名有 N 个站点块**（443 + 8443），改鉴权按块改、按块验；仓内模板与线上配置**会漂移**，
-> 每次动鉴权都要顺手核对 `deploy/caddy.block` 与线上真身。
+业务域（`math.zhu2006.xyz`）—— 与 R1 的 block 相比只有三处变化（前缀 `route` + 头名）：
 
-**操作纪律**：① 改前 `cp Caddyfile Caddyfile.bak-<date>` **并记录原文件 `sha256sum`**（用于回滚校验，见 §12.4⑩）（该目录已 git 化，改动可回滚）② 只追加，不动 `obsidian.*` / `reader.*` 两块 ③ **先 validate 再 reload**：`docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile` 绿了，才执行 `docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile` ④ **只准**上面的 `caddy reload` 或 `docker restart <caddy 容器名>`；**禁止 `docker compose up -d` / `docker compose restart` 一类全栈操作**（可能连带重建 CouchDB / dsh-web 容器，直接违反「不得改动既有服务」）⑤ 失败立刻回滚备份。
-**DNS（决策人手动）**：Cloudflare 加 `math.zhu2006.xyz` A 记录 → `<your-server>`，**DNS only（灰云）**（与既有规范一致，避免 CF 代理干扰）。
+```caddy
+math.zhu2006.xyz {
+	encode zstd gzip
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+	}
+	@static path /assets/* /plugins/* /favicon.svg /manifest.webmanifest
+	header @static Cache-Control "public, max-age=31536000, immutable"
+
+	# ⚠️ `handle` 在 Caddy 的默认指令序里排在 `route` **之前** ⇒ forward_auth 必须与 handle
+	#    写在**同一个 `route {}`** 里（写在顶层 route 会被后面的 handle 抢走 —— 实测：DSH 站
+	#    302 到了自己的一键入口，鉴权整层没跑）。
+	handle /coach-api/* {
+		route {
+			request_header -Remote-User
+			request_header -Remote-Groups
+			request_header -Remote-Email
+			request_header -Remote-Name
+			request_header -X-Auth-Request-User
+			request_header -X-Auth-Request-Preferred-Username
+			request_header -X-Auth-Request-Groups
+			request_header -X-Auth-Request-Email
+			forward_auth 127.0.0.1:4180 {
+				uri /oauth2/auth
+				copy_headers {
+					X-Auth-Request-Preferred-Username>Remote-User
+					X-Auth-Request-Groups>Remote-Groups
+					X-Auth-Request-Email>Remote-Email
+				}
+			}
+			reverse_proxy 127.0.0.1:8081 {
+				flush_interval -1
+			}
+		}
+	}
+	handle /api/* { /* 同上，reverse_proxy 127.0.0.1:8081（无 flush_interval） */ }
+	handle /m/*   { /* 同上 */ }
+	handle {
+		forward_auth 127.0.0.1:4180 {
+			uri /oauth2/auth
+			copy_headers {
+				X-Auth-Request-Preferred-Username>Remote-User
+				X-Auth-Request-Groups>Remote-Groups
+				X-Auth-Request-Email>Remote-Email
+			}
+		}
+		reverse_proxy 127.0.0.1:8081
+	}
+}
+```
+
+> **v2.78（2026-12-20，ADR-067/068）· 换 IdP 之后的硬纪律**（改任何一块之前先读）：
+> ① **先剥客户端自带的 `Remote-*` 与 `X-Auth-Request-*`，再 `forward_auth`** —— 否则伪造头直通
+>    （`request_header -X` 必须在 `forward_auth` 之前；每个 handle 都要写，不能只写一处）；
+> ② **`forward_auth` 与 `handle` 同一个 `route`**（见上）；**`/coach-api/*` 不许挂 `@browser` 豁免** ——
+>    一旦豁免，「伪造 Authorization + 伪造 Remote-User」就绕过 IdP；**API 路由保持 401 不跳转**
+>    （`/api/*`、`/m/*`、`/coach-api/*` —— 302 会把 agent 打懵），页面路由才 302 到
+>    `https://auth.zhu2006.xyz:8443/oauth2/start?rd={scheme}://{http.request.hostport}{uri}`
+>    （**必须 `hostport`**：用 `host` 会把 8443 的 rd 写成 443 的地址，而 443 在移动蜂窝下被掐）；
+> ③ **`flush_interval -1`** 是 SSE 的必要条件（少了它教练的流式输出会攒成一坨再吐）；
+> ④ 4 个私有 DSH 站（`math-dsh` / `dsh` / `english-dsh` / `eng`，各 443+8443）**强制 `allowed_groups=admins`**
+>    —— 否则任何新注册的 `members` 用户都能拿到含明文 launch token 的跳转页；
+> ⑤ **不再** `strip_prefix` / `rewrite`：单进程（ADR-061）里 `bridge/api.py` 的 `CoachApiMount`
+>    自己把 `/coach-api/<x>` 映射到 `/api/<x>`，Caddy 再改一次就是 `/api/api/...` 全线 404。
+>
+> **操作纪律**：① 改前 `cp Caddyfile Caddyfile.bak-<date>` 并记 `sha256sum`
+> ② 只追加/只改目标块，不动 `obsidian.*` / `reader.*` ③ **先 validate 再 reload**：
+> `docker exec caddy-for-ols caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile`
+> ④ 只准 `caddy reload` 或 `docker restart caddy-for-ols`；**禁止** `docker compose up -d` / `restart`
+> ⑤ 失败立刻回滚备份 ⑥ **单文件 bind mount 换 inode**：`sed -i` / `mv` 之后容器读的还是旧内容
+> （必须就地重写那个 inode，或 `docker restart caddy-for-ols`）。
+> **DNS（决策人手动）**：Cloudflare 加 `math.zhu2006.xyz` A 记录 → `<your-server>`，**DNS only（灰云）**。
+>
+> ⚠️ **v2.73（2026-12-16）· 仓内模板与线上会漂移**：`deploy/caddy.block` 曾一直留着 3 处 `@browser` 条件豁免，
+> 而线上 2026-12-03 已全部改成无条件 `forward_auth`。教训：**一个域名有 N 个站点块**（443 + 8443），
+> 改鉴权按块改、按块验；每次动鉴权都要顺手核对 `deploy/caddy.block` 与线上真身。
 
 ### 12.3 备份与自检（`deploy/backup.timer` → `deploy/backup.service` → `scripts/backup_check.sh`）
 

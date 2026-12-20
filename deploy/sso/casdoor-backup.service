@@ -1,0 +1,12 @@
+[Unit]
+Description=Casdoor DB backup (研数 IdP · root-only, ADR-068)
+Documentation=https://github.com/zhushenghui123/math-drill
+After=network.target docker.service
+
+[Service]
+Type=oneshot
+# 脚本不含任何凭据（走容器内 unix socket 的 trust），所以 0755 无所谓
+ExecStart=/usr/local/sbin/casdoor-backup
+Nice=10
+# 不许把这台小机器的 IO 打满（备份只是几十 KB 的 SQL，但 gzip 会争 CPU）
+CPUQuota=25%

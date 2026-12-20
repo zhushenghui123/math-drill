@@ -2707,3 +2707,92 @@ Remote-Groups Remote-Email Remote-Name`），没读它的是 Python。于是判�
 **代价 / 待办**：SMTP 未配（注册邮箱**未验证**）；Casdoor 的 `/api/mcp* /api/saml* /api/ldap* /api/scim*`
 已在 Caddy 回 404（评审提的 CVE 面）；`casdoor`/`sso-redis`/`oauth2-proxy` 未入任何自动备份；
 `docs/ARCHITECTURE.md` 里"Authelia"字样留待下片统一改（本轮只改 `deploy/caddy.block` + 新增 `deploy/sso/`）。
+
+---
+
+## ADR-068 · 并发舱壁（SymPy / Run 准入）+ 题库热路径下推 SQL + IdP 运维收口（2026-12-20，片 21）
+
+**背景**：片 18–20 把"多用户"打通了（真账号、邀请码、管理员组），独立复核在生产实测后给出四条
+"发邀请码之前必须补"的漏口：① `casdoor` 库不在任何定时备份里；② `casdoor` 监听 `0.0.0.0:8000`
+且**没有 CPU 上限**（密码哈希是 CPU 密集）；③ 教练对未配 key 的普通用户回 400，但前端**还没有**
+"设置 → 模型"页面（产品链条差最后一公里，留给 ADR-069 / 片 22）；④ 多并发没有舱壁：SymPy 子进程
+（每个 512MB）与并发 Run 都没有上限，`/m/qbank/list` 每次把 6,120 行题表拉进 Python。
+本片做 ①②④（+ 顺手 `admin` 保留名），③ 是下一片。
+
+### 决策 1 · SymPy 验算的全局并发闸（`coach/sympy_tool.py`）
+
+- `V2_SYMPY_MAX_CONCURRENCY`（**默认 3**，合法 1..8）+ `V2_SYMPY_QUEUE_TIMEOUT`（默认 10s）。
+- 闸放在 **`run_worker_job`**（起子进程的那一层），不是放在工具函数里 —— 谁起进程谁排队。
+- **非法值 fail-closed**（`max_concurrency()` / `queue_timeout()` 抛 `ValueError`，
+  `make_math_verify()` 构造时就先读一遍 ⇒ 写错 env 在**启动期**炸，不是等第一个用户来验算时炸）。
+  静默回落默认值的代价：把 `3` 打成 `O` 的那天没人发现。
+- **闸按事件循环分**（`weakref.WeakKeyDictionary[loop, Semaphore]`）。**不能**做成模块级单例：
+  `asyncio.Semaphore` 绑第一次 await 它的 loop，而测试每条用例一个新 loop ⇒ 单例会让第二条用例
+  直接 `bound to a different event loop`。
+- 排不上队抛 `SympyBusy`（`SympyToolError` 的子类）⇒ 工具回一句人话、`ok=False`
+  （**没起子进程 = 确定没执行**，不是"未确认"）。`finally: sem.release()` —— 漏一次就永久少一格。
+
+### 决策 2 · Run 的全局 + 每用户并发准入（`coach/run_manager.py` / `coach/api.py`）
+
+- `V2_MAX_CONCURRENT_RUNS`（**默认 12**）+ `V2_MAX_RUNS_PER_USER`（**默认 2**），越界/非整数
+  fail-closed；且**全局不许小于单用户**（`ValueError`，否则单人就能占满 ⇒ 自找 429）。
+- 校验顺序：**① 单会话单活 → `RunConflictError` = 409**（客户端该去看那一条）；
+  **② 每用户 → ③ 全局 → `RunCapacityError` = 429**（客户端该退避；带 `Retry-After: 5`）。
+  两步都在 **`write_txn` 之前** ⇒ 被拒的请求**不会留下 `status='running'` 的幽灵行**
+  （那条幽灵会被单活唯一索引变成永久 409）。
+- **每用户计数从 `_active` 现算**（`active_count_of(user_id)`），不设第二份计数器：计数器要在
+  正常/取消/崩溃三条路径上各减一次，漏一条就是"这个人突然开不了新一轮了"。
+- `RunHandle` 新增 `user_id`（默认 `"owner"`，老调用方与老单测不受影响）。
+- **顺手修掉一个真 BUG（原告订单）**：`create_run` 原来先落库+占句柄、再 `_upstream_for_actor`。
+  于是"没配自己的 key"的普通用户点发送 → **400 而库里那条 running 行永远没人收尾** ⇒
+  该会话被永久锁成 409（配好 key 也救不回来）。现在先解析上游（可能 400），再建 Run。
+
+### 决策 3 · `/m/qbank/list` 的筛选/统计/分页下推 SQL（`core/store.py` `qbank_browse`）
+
+- **`Store.qbank_browse()`**：一次拿齐「按 kid 的聚合 + 命中数 + 命中页那几行」。模块
+  （`modules/qbank/module.py`）只做"kid → 学科/章/考点名"的翻译与响应拼装。
+- **列白名单不外溢**：题目列由 `_VIEW_COLS` 生成（`q.` 前缀），`answer` / `analysis`
+  仍然结构上进不来（与 `list_question_views` 同一个真值）。
+- **不是一条大 JOIN，而是五条小查询**（实测 6,120 题 / 6,022 条 agent 难度 / 5 条作答）：
+  | 查询 | 代价 | 说明 |
+  |---|---|---|
+  | 按 kid 的 `GROUP BY questions` | 0.26ms | 全量口径的分母 |
+  | 作答侧按 kid 聚合（`attempts JOIN questions`） | 0.01ms | 代价 ∝ **我的作答数**，不 ∝ 题量 |
+  | 命中页（`ORDER BY done, qid LIMIT ?`） | ~1.9ms | 只有 `difficulty` 筛选命中时才 JOIN「最新 agent 判定」 |
+  | `matched` | 无筛选时 = `COUNT(*)` | 有筛选才算；**难度筛选那一次扫描同时数出 `difficultyUnrated`** |
+  | 命中页的最新生效难度（按 qid，走 `idx_agent_difficulty_qid`） | 0.01ms | 只取这一页的 |
+- **两个实测踩出来的陷阱**（都会静默变成"假绿"）：
+  1. 「最新 agent 判定」必须**先物化成 CTE** 再 LEFT JOIN。写成 `LEFT JOIN (相关子查询)` 会被
+     **每道题重算一次**（6,120 × 6,022 的索引查找）⇒ 难度筛选 16ms；物化后 2.2ms。
+  2. 附加条件**不能**拼成 `where_sql + " AND x"`：**空 where 时那是一个 LEFT JOIN 的 ON 条件**
+     ⇒ "筛难度"退化成"不过滤"。统一走 `_where(extra)`。
+- 新增三条索引（`_ENSURE_INDEXES` + `_REQUIRED_INDEXES`，新建库与迁移库同时到位）：
+  `idx_attempts_user_qid`、`idx_questions_kid`、`idx_agent_notes_qid_user`。
+- **量化（`scripts/bench_qbank_list.py`，同库对比改造前实现）**：
+  `limit=1` p95 **3.7ms**（改造前 41ms，11×；目标 <10ms）；`subject=…&limit=20` 3.7ms（35ms）；
+  `chapter+done` 3.4ms（33ms）；`practiceable` 4.2ms（38ms）；**`difficulty=2` 14.5ms**（35ms）——
+  这一条仍偏慢：难度筛选必须全表 JOIN 一次「最新判定」（2.2ms）+ 一次排序，是它自己的地板。
+  不再"把 6,120 行题干搬进 Python"由**两条回归测试**盯着（把 `list_question_views` 打瘸，
+  `list` 仍要能答）。
+
+### 决策 4 · IdP 运维收口（生产，模板在 `deploy/sso/`）
+
+- **`casdoor` 只绑回环**（`app.conf` 加 `httpaddr = 127.0.0.1`，实测 `ss -lntp` 只见 `127.0.0.1:8000`）
+  —— 不再靠云安全组兜底。
+- **`CPUQuota=150%`**（`casdoor.service`）：密码哈希是 CPU 密集，MemoryMax=256M 挡不住它把 4 核打满。
+- **`casdoor` 库独立备份**：`deploy/sso/casdoor-backup.sh` + `.service` + `.timer`（**root-only**，
+  每日 04:20，`umask 077`，落 `/var/backups/casdoor/`，保留 7 份）。
+  为什么不并进 `deploy/backup.timer`：那套跑在 `math-drill` 用户下，而进 PG 容器要 root 权限 ——
+  把 root 通道塞进业务账号的脚本里等于白送整台机器。脚本**不读任何口令**（容器内 unix socket 是
+  trust，`casdoor_app` 又是 `casdoor` 库的 owner）。首跑实测 70,902 字节、0600。
+- **保留名扩到 `admin`**：Casdoor 侧建好 `zhulab/admin` 且 `isForbidden=true`；后端
+  `RESERVED_REMOTE_USERS` / `RESERVED_PROXY_USERS` 加 `admin`（403）。
+- **轮换**：本轮排查时 `casdoor_app` 的 PG 口令曾被打印进会话 ⇒ 当场 `ALTER ROLE` 换新、
+  `app.conf` 同步、`/root/idp/pg_pass` 覆盖、`casdoor` 重启，并用 `e2e.py zhu` 复验登录链 200。
+
+### 代价 / 待办
+
+- `difficulty` 筛选路径仍是 14.5ms（见上）；`/m/qbank/list` 的 50 并发实测留到片 23 的 k6 压测。
+- 前端「设置 → 模型」界面仍缺（片 22 / ADR-069）；SMTP 仍未配（注册邮箱不校验）。
+- `docs/ARCHITECTURE.md` §12.2 本轮同步改成 Casdoor + oauth2-proxy 的样本块；
+  `web/`（回滚保留目录）里的 Authelia 叙述**不动**（那是历史留档）。

@@ -160,10 +160,10 @@ async def test_admin_groups_policy_and_mutual_exclusion():
 
 
 async def test_reserved_proxy_users_are_403():
-    """保留名 `owner` / `local` 被代理送来 ⇒ 403（不是"当成历史数据主人"）。"""
+    """保留名 `owner` / `local` / `admin` 被代理送来 ⇒ 403（不是"当成历史数据主人"）。"""
     from coach.auth import proxy_actor
     policy = ProxyPolicy(None, frozenset())
-    for name in ("owner", "local"):
+    for name in ("owner", "local", "admin"):
         assert proxy_actor([name], policy) == (403, None)
     assert proxy_actor(["alice"], policy) == (None, "alice")
 

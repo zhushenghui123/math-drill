@@ -335,7 +335,10 @@ class UserScopedStore:
                 # 2026-12-20 安全收口（评审 #4）：报错回流是**按人**写的
                 #（`question_reports.user_id`）—— 漏了它，`record_report` 只能靠
                 # 模块自己从 payload 里取 `_user` 侥幸没串。列进来 = 结构上收口。
-                "record_report")
+                "record_report",
+                # ADR-068：题库浏览的 SQL 下推查询也是按人的（`att` CTE / `learned` /
+                # 笔记可见性都吃 `user_id`）—— 漏进这张表就是**全体用户的作答混在一起**。
+                "qbank_browse")
 
     def __init__(self, store, user: str) -> None:
         self._store = store
