@@ -22,6 +22,7 @@ __all__ = [
     "EXAM_TRACKS",
     "REVIEW_RATIO",
     "exam_matches",
+    "filter_by_exam",
     "pick",
     "chapter_of",
 ]
@@ -40,20 +41,35 @@ def exam_matches(exam: str | None, track: str) -> bool:
     raw = (exam or "").strip().lower()
     if not raw or raw == "all":
         return True
-    short = EXAM_TRACKS.get(track) or track
+    # `track` 也归一化：HTTP 路由那边已经 lowercase 了，但这个函数会被直接调用 ——
+    # `exam_matches("m2", "MATH2")` 不该给出 False（口径要在两个入口都一样）。
+    key = (track or "").strip().lower()
+    short = EXAM_TRACKS.get(key) or key
     return short in {part.strip() for part in raw.split(",")}
 
 
 def filter_by_exam(rows: list[dict], kp: dict, track: str | None) -> list[dict]:
     """按考纲过滤题目行（`track` 为空 ⇒ 原样返回，**向后兼容**）。
 
-    查不到 `kid` 的题（kp 里没有）算"考纲未知" ⇒ **保留**（不给没有元数据的题判死刑）。
+    ## ⚠️ 查不到 `kid` 的题：**显式选了轨道时一律排除**（2026-12-20 复核实测的真漏网）
+
+    第一版是"考纲未知 ⇒ 保留"（不给没有元数据的题判死刑）。生产真库一测就漏：
+    练习池 2,779 题里有 **267 道**的 `kid` 不在 68 个考点里，其中 **34 道直接来自概率论书源**
+    （`zheda-quanjie` 22 / `zheda-jiaocai` 10 / `jmdw-gailv` 2），另有 126 道是高数下册
+    （含仅数一考的曲面积分/级数）。它们全落进「未归类」那一章参与跨章轮转 ⇒
+    **数二用户约每 8 天就会刷到一道没标考点的概率题**（复核用只读查询在生产上数出来的）。
+
+    所以：**`track` 为空时仍原样返回全量**（老行为、无考纲的部署不受影响）；
+    **一旦显式给了轨道**，就按"查不到考点 = 不在考纲内"处理 —— 宁可少给几道，
+    也不给数二的人塞概率论。这些题在题库浏览页仍**看得见**（那是浏览面，不受考纲约束）。
     """
     if not track:
         return rows
     out = []
     for r in rows:
-        node = kp.get(r.get("kid") or "") or {}
+        node = kp.get(r.get("kid") or "")
+        if not node:
+            continue                       # 考点查不到 ⇒ 无法证明在考纲内 ⇒ 排除
         if exam_matches(node.get("exam"), track):
             out.append(r)
     return out

@@ -77,7 +77,7 @@ class Bridge:
             # ADR-071：顺手补透传。此前这里没传 ⇒ `Bridge._principal` 判出来的 Principal
             # 永远 `admin=False`（只有走 `DrillGateMiddleware` 的那条路才带组）。
             # 目前没有调用方读这个 `admin`，但"两条路判同一件事却给出不同答案"本身就是雷。
-            admin_group=getattr(self.cfg, "admin_group", "admins"),
+            admin_group=self.cfg.admin_group,
         )
 
     def identity(self, ctx: AuthContext) -> str:

@@ -90,7 +90,8 @@ def _bridge(lookup) -> SimpleNamespace:
     """够闸门用的假 bridge（只放闸门真会碰到的属性）。"""
     limiter = SimpleNamespace(hit_api=lambda bucket: True)
     return SimpleNamespace(
-        cfg=SimpleNamespace(cookie_name="md_session", owner_user="owner"),
+        cfg=SimpleNamespace(cookie_name="md_session", owner_user="owner",
+                            admin_group="admins"),
         cookie_value=SESSION_VALUE,
         agent_value=INSTANCE_CRED,
         limiter=limiter,

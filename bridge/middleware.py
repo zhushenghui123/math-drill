@@ -430,7 +430,7 @@ class DrillGateMiddleware:
         kwargs = dict(cookie_name=b.cfg.cookie_name, cookie_value=b.cookie_value,
                       agent_value_=b.agent_value,
                       owner_user=getattr(b.cfg, "owner_user", "owner"),
-                      admin_group=getattr(b.cfg, "admin_group", "admins"))
+                      admin_group=b.cfg.admin_group)
         fast = decide_without_lookup(ctx, **kwargs)
         if fast is not None:
             return fast

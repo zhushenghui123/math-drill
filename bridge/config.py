@@ -121,6 +121,11 @@ class Config:
     setup_max_failures: int
     setup_window_seconds: int
     owner_user: str = "owner"
+    #: 管理员的**边缘组名**（`Remote-Groups` 里含它 ⇒ `Principal.admin=True`；ADR-066）。
+    #: ⚠️ 2026-12-20 补：`AuthSection` 上一直有这个字段，但 `Config` **没接** ——
+    #:    于是 `getattr(cfg, "admin_group", "admins")` 在两条路上都悄悄退回硬编码默认值，
+    #:    "改 server.toml 的 admin_group" 从来没有生效过（假绿；被 `BridgePrincipalAdminCase` 抓到）。
+    admin_group: str = "admins"
     tau_days: int = 10
 
 
@@ -136,6 +141,7 @@ def load_config(repo: Path | str = REPO) -> Config:
         setup_max_failures=int(r.setup_max_failures),
         setup_window_seconds=int(r.setup_window_seconds),
         owner_user=a.owner_user,
+        admin_group=a.admin_group,
         tau_days=int(p.tau_days),
     )
 

@@ -389,7 +389,7 @@ export default function DrillPage() {
   // ---- 离开本页才刷新题单/作答聚合（ADR-027：答题中不许重排）
   useEffect(
     () => () => {
-      void queryClient.invalidateQueries({ queryKey: ['daily'] })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.dailyAll() })
       void queryClient.invalidateQueries({ queryKey: queryKeys.attemptsAll() })
     },
     [queryClient],

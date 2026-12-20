@@ -869,6 +869,29 @@ class AgentReadSurfaceCase(APITestCase):
         self.assertEqual(status, 400, body)
 
 
+class BridgePrincipalAdminCase(ServerCase):
+    """`Bridge._principal` 必须与 middleware 那条路**同口径**地判 admin（ADR-071 顺手补的）。
+
+    此前 `Bridge._principal` 调 `resolve_principal` 时没传 `admin_group` ⇒ 这条路判出的
+    Principal **永远 `admin=False`**，而 `DrillGateMiddleware` 那条路是带组的。
+    今天没有调用方读这个 `admin`，但"两条路判同一件事给出不同答案"本身就是雷 ——
+    这条用例就是让那颗雷没法再回来。
+    """
+
+    def test_60_bridge_principal_honours_admin_group(self):
+        from bridge.auth import AuthContext
+
+        def ctx(groups: frozenset[str]) -> AuthContext:
+            return AuthContext(cookies={}, authorization="", client_ip="127.0.0.1",
+                               remote_user="someone", remote_groups=groups)
+
+        self.assertTrue(self.bridge._principal(ctx(frozenset({"admins"}))).admin,
+                        "Remote-Groups 里有 admins ⇒ admin=True（与中间件同口径）")
+        self.assertFalse(self.bridge._principal(ctx(frozenset({"members"}))).admin)
+        self.assertEqual(self.cfg.admin_group, "admins",
+                         "判据的组名来自 config（单源），别在调用的地方写死")
+
+
 class DailyExamScopeCase(ServerCase):
     """`?exam=` —— 每日题单按考试轨道收窄考纲（ADR-071）。
 

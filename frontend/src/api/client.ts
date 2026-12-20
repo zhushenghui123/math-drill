@@ -252,6 +252,11 @@ export function stripNonWritableSections(data: BlobData): BlobData {
 export const queryKeys = {
   state: () => ['state'] as const,
   daily: (exam?: string) => ['daily', exam ?? null] as const,
+  /**
+   * `daily` 的**前缀**键，只用于 `invalidateQueries`（ADR-071）—— 轨道进 key 之后，
+   * 失效必须打掉**所有**轨道，用具体键会漏掉别的轨道那一份（同一类坑见 `attemptsAll`）。
+   */
+  dailyAll: () => ['daily'] as const,
   kp: () => ['kp'] as const,
   attempts: (q: AttemptsQuery = {}) => ['attempts', q.days ?? 30, q.limit ?? 200] as const,
   /**

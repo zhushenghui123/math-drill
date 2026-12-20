@@ -39,7 +39,7 @@ def _ctx(*, bearer: str | None = None, remote_user: str | None = None,
 def _bridge(store: Store) -> Bridge:
     b = Bridge.__new__(Bridge)          # 只装 identity/user_of/bucket_key 需要的那几个属性
     b.store = store
-    b.cfg = SimpleNamespace(cookie_name="md_session", owner_user="zhu")
+    b.cfg = SimpleNamespace(cookie_name="md_session", owner_user="zhu", admin_group="admins")
     b.cookie_value = "session-value"
     b.agent_value = "legacy-instance-cred"
     return b

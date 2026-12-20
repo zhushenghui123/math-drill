@@ -99,20 +99,28 @@ class ExamScopeCase(unittest.TestCase):
         # 也认缩写直接传进来（`m2`），与 track id 两个入口同一结果
         self.assertTrue(exam_matches("m2", "math2"))
 
-    def test_02_filter_by_exam_keeps_unknown_kid(self):
+    def test_02_filter_by_exam_drops_unknown_kid_when_track_given(self):
+        """★ 显式给轨道时，**考点查不到的题一律排除**（复核实测的生产真漏网）。
+
+        原因：生产练习池 2,779 题里 267 道 `kid` 不在 68 考点里，其中 34 道直接来自
+        概率论书源 —— 第一版"考纲未知 ⇒ 保留"让它们全进了「未归类」章参与轮转，
+        数二用户约每 8 天刷到一道没标考点的概率题。判据：给 `track` ⇒ 未映射的**不出现**；
+        不给 ⇒ 原样（老行为，无考纲的部署不受影响）。
+        """
         rows = [{"id": "a", "kid": "k1"}, {"id": "b", "kid": "k2"},
-                {"id": "c", "kid": "k-missing"}]
+                {"id": "c", "kid": "k-missing"}, {"id": "d", "kid": None}]
         kp = {"k1": {"exam": "all"}, "k2": {"exam": "m1,m3"}}
         got = filter_by_exam(rows, kp, "math2")
-        self.assertEqual([r["id"] for r in got], ["a", "c"],
-                         "数二：`all` 留、`m1,m3` 走；kp 里查不到的题保留（不给没元数据的题判死刑）")
-        self.assertEqual([r["id"] for r in filter_by_exam(rows, kp, None)], ["a", "b", "c"],
-                         "不传轨道 ⇒ 原样返回（向后兼容）")
+        self.assertEqual([r["id"] for r in got], ["a"],
+                         "数二：`all` 留、`m1,m3` 走、**考点查不到/没有 kid 的一律排除**")
+        self.assertEqual([r["id"] for r in filter_by_exam(rows, kp, None)],
+                         ["a", "b", "c", "d"], "不传轨道 ⇒ 原样返回（向后兼容）")
 
     def test_03_filter_never_empties_a_mixed_pool_for_math1(self):
         rows = [{"id": f"q{i}", "kid": f"k{i}"} for i in range(3)]
         kp = {"k0": {"exam": "all"}, "k1": {"exam": "m1"}, "k2": {"exam": "m1,m3"}}
         self.assertEqual(len(filter_by_exam(rows, kp, "math1")), 3, "数一拿到全部三类")
+        self.assertTrue(exam_matches("m2", "MATH2"), "track 大小写也要归一化（直调入口）")
         self.assertEqual(len(filter_by_exam(rows, kp, "math2")), 1, "数二只剩 all")
         self.assertIn("math2", EXAM_TRACKS)
 

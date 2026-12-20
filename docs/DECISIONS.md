@@ -3005,3 +3005,49 @@ refcheck 全绿 · frontend `tsc` 干净 + vitest **639**（+4：client 2 条 + 
   要根治得把 `examTrack` 变成**服务端偏好**（`blob.settings` 是 `server_authoritative`，
   得另开 ADR —— 那是写面改动，不塞进本片）。
 - 题库页（`/m/qbank/list`）仍未按考纲过滤 —— 那是"浏览"面，看得见超纲题是合理的（知识树也这么干）。
+
+---
+
+### ADR-071 修订（2026-12-20，片 24 验收回件）· 三类题必须被排除 + 一个"`admin_group` 从没生效"的假绿
+
+复核在**生产真库**上量出来一个漏网，另附四处小瑕疵。本修订把它们一并收口。
+
+**① P2 真漏网：未标考点的题（含 34 道概率论真题）会漏进数二题单**
+
+`filter_by_exam` 第一版写的是"查不到 `kid` ⇒ 保留"（不想给没元数据的题判死刑）。
+生产实测把这个善意变成了漏洞：练习池 2,779 题里 **267 道**的 `kid` 不在 68 考点树里，
+其中 **34 道来自概率论书源**（`zheda-quanjie` 22 / `zheda-jiaocai` 10 / `jmdw-gailv` 2），
+另有 126 道是高数下册（含仅数一考的曲面积分/级数）。它们全落进「未归类」那一章参与跨章轮转
+⇒ **数二用户约每 8 天刷到一道没标考点的概率题**（复核用只读查询在本机库上数出来的）。
+
+修法：**`track` 为空仍原样返回全量**（老行为、无考纲的部署不受影响）；
+**一旦显式给了轨道，查不到考点 = 不在考纲内 ⇒ 排除**（`kid` 为空同理）。
+代价：`math2` 可练池 1,863 → 1,596 题（仍然够刷半年），这些题在**题库浏览页照旧看得见**
+（浏览面不受考纲约束）。判据写进 `test_02_filter_by_exam_drops_unknown_kid_when_track_given`。
+
+**② 顺手把 `EXAM_TRACKS` 的入口归一化**：`exam_matches("m2", "MATH2")` 此前给 `False`
+（HTTP 路由那边 lowercase 过，直调没有）⇒ 现在 `track` 也 `.strip().lower()`；
+`__all__` 补上 `filter_by_exam`（漏了它，`from core.picker import *` 会缺一个公开函数）。
+
+**③ `Bridge._principal` 的测试把「`admin_group` 从没接进 Config」这件事炸了出来**
+
+`Config` 上**根本没有** `admin_group` 字段（它在 `AuthSection` 上）——
+于是 `bridge/middleware.py` 与 `bridge/service.py` 的 `getattr(cfg, "admin_group", "admins")`
+**两条路都悄悄退回硬编码默认值**：`config/server.toml` 里写 `admin_group = "xxx"` 从来没生效过。
+这正是本仓最恨的"假绿"（看起来单源、其实硬编码）。
+修法：`Config` 加 `admin_group` 字段、`load_config` 从 `AuthSection` 搬过来，
+并且**去掉两处 `getattr(..., 默认值)` 兜底**（兜底会把"没接上"伪装成"用默认"）。
+新用例 `BridgePrincipalAdminCase`（`tests/test_api.py`）断言两条路同口径。
+⚠️ 这一条是**行为修正**：线上此前跑的就是默认 `admins`，所以**线上表现不变**，
+变的是"现在改 server.toml 真的会生效"。
+
+**④ 三处小洁癖**：`queryKeys.dailyAll()`（`DrillPage` 不再手写 `['daily']`，
+与前缀失效的既有约定一致）；`SettingsPage` 的「考试范围」提示语改成"影响知识树与**每日题单的
+考纲范围**"（原文还写着"只影响界面显示"，已经不真了）。
+
+**⑤ 冻结**：复核明确反对再开片 25 去把 `examTrack` 做进服务端偏好 —— DSH 只有 `admins` 能进
+（Caddy `allowed_groups=admins`），为一个人的工具去破 `server_authoritative` 不值。
+**接受**：`math_drill_today` / `math_drill_pick` 仍按全范围出题，等有真反馈再说。
+
+**门禁**：unittest **375** · 契约 87/0/0 · refcheck 全绿 · frontend 639 + build:prod ·
+plugin 33 · web 647。

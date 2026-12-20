@@ -103,7 +103,7 @@ export default function SettingsPage() {
 
       {/* ---- 1. 学习计划（本机偏好，即时生效） ---- */}
       <Group title="学习计划">
-        <Row label="考试范围" hint="只影响界面显示与默认筛选，不改服务端数据" testId="row-exam-track">
+        <Row label="考试范围" hint="影响知识树与**每日题单的考纲范围**（题单在服务端按它筛，ADR-071）；不改服务端数据" testId="row-exam-track">
           <SegmentedControl
             options={(Object.keys(EXAM_TRACK_LABEL) as ExamTrack[]).map((id) => ({
               value: id,
