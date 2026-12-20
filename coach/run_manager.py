@@ -632,6 +632,16 @@ class RunManager:
             raise ValueError("V2_MAX_CONCURRENT_RUNS 不能小于 V2_MAX_RUNS_PER_USER")
         self._active: dict[str, RunHandle] = {}  # run_id -> handle
         self._by_session: dict[str, str] = {}  # session_id -> run_id
+        # 已过闸、但**还没 commit** 的名额（ADR-070 竞态修补）。
+        #
+        # 为什么必须有它：`_active[run_id]` 要等 `write_txn` commit 之后才写，而
+        # 事务里第一个 `await` 之前所有同 tick 的请求都读到同一个 `active_count`
+        # ⇒ 上限被击穿。预占在**没有 await 的同步段**里记账，"检查 + 占位"因此原子。
+        self._pending_global: int = 0
+        self._pending_by_user: dict[str, int] = {}
+        # session_id → 正在创建中的 run_id（同 tick 的第二个请求要据此拿到 409，
+        # 而不是被每用户上限拦成 429）
+        self._pending_sessions: dict[str, str] = {}
         # run_id -> 等审批结果的 Future。
         #
         # 为什么由 manager 持有、而不是塞进 RunHandle.extra：
@@ -697,76 +707,105 @@ class RunManager:
         # 应用层预检：给可读错误，不是给裸露的 IntegrityError
         if (existing := self._by_session.get(session_id)) is not None:
             raise RunConflictError(existing)
+        # ⚠️ 同 tick 的第二个请求：`_by_session` 还没写上（要等 commit），但名额已经预占了
+        # ⇒ 这里必须也认"正在创建中的那个 run_id"，否则同一个会话并发三发会先撞上
+        # 每用户上限（429），把本该是 409「这个会话正忙，去看那一条」的语义盖掉。
+        if (pending_id := self._pending_sessions.get(session_id)) is not None:
+            raise RunConflictError(pending_id)
 
         # ---- 舱壁（ADR-068）：**在写库之前**判 ----
         # 顺序是刻意的：先说"这个会话正忙"（409，客户端该跳转去看那一条），
         # 再说"你自己/整机满了"（429，客户端该退避）。
         # 而且必须在 `write_txn` 之前 —— 那时还没有 Run 行，所以被拒的请求
         # **不会在库里留下一条 running 的幽灵**（单活索引会据此把这个会话锁死）。
-        mine = self.active_count_of(user_id)
+        # ⚠️⚠️ **判定必须把"正在创建中"的那些也算上**（2026-12-20 片 23 修掉的竞态）。
+        #
+        # 只数 `_active` 是被独立复核逐行读出来的真 BUG：`_active[run_id]` 要等到
+        # `write_txn` commit **之后**才写，而 `write_txn` 里第一件事就是 `await`。
+        # 于是"同一个事件循环 tick 里的 N 个请求"全都在**第一个 await 之前**读到
+        # 同一个 `mine = 0` ⇒ 全部过闸 ⇒ 一个脚本连发 6 个会话就能把
+        # `max_runs_per_user=2` 击穿成 6 个并发 Run（实测复现，见
+        # `tests/coach/test_capacity.py::test_same_tick_burst_cannot_pierce_the_per_user_cap`）。
+        #
+        # 修法：**同步预占**。判定之后立刻在同一个"没有 await"的同步段里把名额记进
+        # `_pending_*`，用完（或失败/异常）再还回去。asyncio 是协作式单线程调度 ——
+        # "检查 + 占位"中间没有一个 await，就**不可能**被别的协程插进来。
+        run_id = new_id("run")      # 先有 id，预占才能把它挂到 `_pending_sessions` 上（409 要回它）
+
+        mine = self.active_count_of(user_id) + self._pending_by_user.get(user_id, 0)
         if mine >= self.max_runs_per_user:
             raise RunCapacityError(
                 f"你已有 {mine} 个对话在生成（上限 {self.max_runs_per_user}）"
                 "—— 等其中一个跑完，或先取消它再来",
                 scope="user",
             )
-        total = self.active_count
+        total = self.active_count + self._pending_global
         if total >= self.max_concurrent_runs:
             raise RunCapacityError(
                 f"当前正在生成的对话太多（{total}/{self.max_concurrent_runs}）"
                 "—— 稍等几秒再试",
                 scope="global",
             )
+        self._reserve_slot(user_id, session_id, run_id)
 
-        run_id = new_id("run")
         user_payload = {"role": "user", "content": user_text}
 
         try:
-            async with write_txn(self._maker) as s:
-                sess = await s.get(Session, session_id)
-                if sess is None:
-                    raise SessionNotFoundError(session_id)
+            try:
+                async with write_txn(self._maker) as s:
+                    sess = await s.get(Session, session_id)
+                    if sess is None:
+                        raise SessionNotFoundError(session_id)
 
-                s.add(
-                    Run(
-                        id=run_id,
-                        session_id=session_id,
-                        status="running",
-                        created_at=now_iso(),
+                    s.add(
+                        Run(
+                            id=run_id,
+                            session_id=session_id,
+                            status="running",
+                            created_at=now_iso(),
+                        )
                     )
-                )
-                # 先把 Run 刷下去：单活部分唯一索引在这里判，而不是等到
-                # 写消息时由一个不相干的语句顺手炸出来。
-                await s.flush()
+                    # 先把 Run 刷下去：单活部分唯一索引在这里判，而不是等到
+                    # 写消息时由一个不相干的语句顺手炸出来。
+                    await s.flush()
 
-                msg_id, msg_seq = await append_message_in(
-                    s, session_id=session_id, payload=user_payload, run_id=run_id
-                )
-                # 回填 user_message_id（建 Run 行时还不知道消息 id）
-                await s.execute(
-                    update(Run).where(Run.id == run_id).values(user_message_id=msg_id)
-                )
+                    msg_id, msg_seq = await append_message_in(
+                        s, session_id=session_id, payload=user_payload, run_id=run_id
+                    )
+                    # 回填 user_message_id（建 Run 行时还不知道消息 id）
+                    await s.execute(
+                        update(Run).where(Run.id == run_id).values(user_message_id=msg_id)
+                    )
 
-                # `run_started` 也在这个事务里（以前是第 4 个独立事务）。
-                # seq 由写事务内的 MAX(seq)+1 分配 —— 对一个刚建的 Run
-                # 而言必然是 1，但仍然走分配器，不写死数字。
-                base = await self._log.next_seq_in(s, run_id)
-                await self._log.append_in(
-                    s, run_id, "run_started", {"session_id": session_id}, seq=base
-                )
-                await s.commit()
-        except IntegrityError as e:
-            # 数据库层拦住了 —— 说明应用层预检被绕过了（并发 / 多进程）。
-            # 查出是谁在占位，给同样的 409。
-            active = await self._find_active(session_id)
-            raise RunConflictError(active or "unknown") from e
+                    # `run_started` 也在这个事务里（以前是第 4 个独立事务）。
+                    # seq 由写事务内的 MAX(seq)+1 分配 —— 对一个刚建的 Run
+                    # 而言必然是 1，但仍然走分配器，不写死数字。
+                    base = await self._log.next_seq_in(s, run_id)
+                    await self._log.append_in(
+                        s, run_id, "run_started", {"session_id": session_id}, seq=base
+                    )
+                    await s.commit()
+            except IntegrityError as e:
+                # 数据库层拦住了 —— 说明应用层预检被绕过了（并发 / 多进程）。
+                # 查出是谁在占位，给同样的 409。
+                active = await self._find_active(session_id)
+                raise RunConflictError(active or "unknown") from e
 
-        # ---- 以下只在 commit 成功之后执行：内存里只映已提交的事实 ----
-        handle = RunHandle(
-            run_id=run_id, session_id=session_id, token=CancelToken(), user_id=user_id
-        )
-        self._active[run_id] = handle
-        self._by_session[session_id] = run_id
+            # ---- 以下只在 commit 成功之后执行：内存里只映已提交的事实 ----
+            handle = RunHandle(
+                run_id=run_id, session_id=session_id, token=CancelToken(), user_id=user_id
+            )
+            self._active[run_id] = handle
+            self._by_session[session_id] = run_id
+        except BaseException:
+            # 任何异常离开（会话不存在 / IntegrityError / 取消）都要还名额 ——
+            # 预占漏还一次，那个用户就"永久少一格"，只能重启进程才恢复。
+            self._release_pending(user_id, session_id)
+            raise
+        # 成功路径：名额从"预占"交给"活跃"。
+        # 这一行与上面 `self._active[...] = handle` 之间**没有 await** ⇒ 不存在
+        # "两边都没算"的窗口（如果先减预占、过一拍再写 _active，就会漏出一格空窗）。
+        self._release_pending(user_id, session_id)
 
         # ⚠️ 把刚落库的 user 消息挂到 handle 上。
         #
@@ -1514,6 +1553,22 @@ class RunManager:
     @property
     def active_count(self) -> int:
         return len(self._active)
+
+    def _reserve_slot(self, user_id: str, session_id: str, run_id: str) -> None:
+        """占一个名额（**同步**，调用方紧挨着准入判定 —— 中间不许有 await）。"""
+        self._pending_global += 1
+        self._pending_by_user[user_id] = self._pending_by_user.get(user_id, 0) + 1
+        self._pending_sessions[session_id] = run_id
+
+    def _release_pending(self, user_id: str, session_id: str) -> None:
+        """还一个名额。**防负**：宁可少算也不许变成 -1（那会永久放宽上限）。"""
+        self._pending_global = max(0, self._pending_global - 1)
+        left = self._pending_by_user.get(user_id, 0) - 1
+        if left > 0:
+            self._pending_by_user[user_id] = left
+        else:
+            self._pending_by_user.pop(user_id, None)
+        self._pending_sessions.pop(session_id, None)
 
     def active_count_of(self, user_id: str) -> int:
         """这个用户当前有几个活跃 Run。

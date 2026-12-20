@@ -2861,3 +2861,95 @@ Remote-Groups Remote-Email Remote-Name`），没读它的是 Python。于是判�
   这是 ADR-065 的边界，不在本片开。
 - SMTP 仍未配（注册邮箱不校验）；`/api/settings/llm` 没有"测试这把 key 能不能用"的按钮
   （要试就得发一轮对话 —— 省一次上游调用，也省一次"我帮你花钱"）。
+
+---
+
+## ADR-070 · 同 tick 并发竞态修补（预占名额）+ 构建防呆 + 本地压测基线（2026-12-20，片 23）
+
+**背景**：片 21/22 过了独立验收，但复核逐行读代码又抓出两条：
+① `RunManager.create_run` 的并发闸**能被同 tick 突发击穿**；
+② `VITE_COACH_ENABLED=1` 仍是"靠人脑记"的手动构建坑（我自己就漏过一次）。
+两条都是"功能测试全绿但线上会出事"的那种，本片一并收口；另外补上**第一份真实容量基线**
+（这是"要不要上 PG/Redis"唯一站得住的判据）。
+
+### 决策 1 · 名额**预占**（`coach/run_manager.py`）
+
+竞态的全貌：准入判定读 `_active`，而 `_active[run_id] = handle` 要等 `write_txn` commit
+（里面有 `await`）**之后**才写 ⇒ 同一事件循环 tick 里的 N 个请求在**第一个 await 之前**
+全都读到同一个 `mine = 0`，全部过闸。脚本连发 6 个会话就能把
+`V2_MAX_RUNS_PER_USER=2` 击穿成 6 个并发 Run。**修前复现、修后不复现**（见下）。
+
+修法（三张账面，全部**同步**改，中间没有 `await`）：
+- `_pending_global: int` · `_pending_by_user: dict[str, int]` · `_pending_sessions: dict[str, str]`
+- 判定用 `active_count + pending`；通过后 `_reserve_slot(user_id, session_id, run_id)`
+  **立刻**占位（`run_id` 因此要提到判定之前生成）；
+- `try / except BaseException: _release_pending(); raise` 兜住"会话不存在 / IntegrityError /
+  取消"这些出口；**成功路径**在 `_active[run_id] = handle` 之后、**同一个同步段里**还掉预占
+  ⇒ 不存在"两边都没算"的空窗；
+- `_pending_sessions` 这一张是**顺带修掉的语义**：同 tick 的第二个请求原本会撞上"每用户上限"
+  拿到 **429**，而正确语义是 **409**（这个会话正忙，去看那一条）。现在它认得到"正在创建中的
+  那个 run_id"。
+- 结构上不引入第二处真值：活跃数仍然**从 `_active` 现算**，预占只是把"还没 commit 的"
+  补进同一个判定式。
+
+判据测试（`tests/coach` 里的 `test_capacity.py`）：
+`test_same_tick_burst_cannot_pierce_the_per_user_cap`（同 tick 6 个 ⇒ 严格 2 过 / 4 个
+`RunCapacityError`，且结束后 `_pending_*` 全空）+
+`test_same_tick_burst_cannot_pierce_the_global_cap`（全局 3 个名额同样守得住）。
+**拿旧代码跑这两条是红的**（已实测），所以它们不是"描述现状"的装饰。
+
+### 决策 2 · 生产构建防呆（`frontend/package.json` + `frontend/scripts/check-prod-dist.mjs`）
+
+- 新增 `npm run build:prod` = `VITE_COACH_ENABLED=1 vite build && node scripts/check-prod-dist.mjs`。
+  **生产线一律用它**（`scripts/prepush_check.sh` 那条 build 门禁本来就是这么设的，这次是把它
+  搬进仓库可发现的位置）。
+- 自检脚本查两件事：① 产物里有 `AI 教练模型` / `沿用实例默认` / `去设置模型密钥`（面板没被树摇掉）；
+  ② **entry chunk** 里的开关编译成了 `return!0`（`VITE_COACH_ENABLED=1` 才是 `!0`，未设是 `!1`）。
+- ⚠️ **只认 entry chunk**：第一版在整包上搜 `return!0`，拿未设开关的产物一试就穿
+  （别的 chunk 里也有恒真小函数）—— 这条写进脚本注释，免得下次又被"整包 grep"骗过。
+- 它能证明什么、不能证明什么，也写在脚本头：这是**第二道闸**（第一道是 `build:prod` 里的 env），
+  真值判据永远是"打开 `#/settings` 看得到「AI 教练模型」分组"。
+
+### 决策 3 · 本地隔离压测基线（`scripts/loadtest_baseline.py`）
+
+**红线**：它只打本机 `127.0.0.1:<随机端口>`，永不指向生产机 / 公网域名。做法是在
+`/tmp/md-loadtest-<ts>/` 搭一个临时仓库根（代码是软链接、`config/` 与 `data/` 是自己的，**库是副本**），
+与 `~/math-drill-dev` 同一套路；另起一个假 SSE 上游（20 片 × 0.075s），否则一个 Run 几毫秒
+结束、并发闸根本来不及被压到。
+
+踩过的坑（写在脚本里）：**子进程 stdout 必须落文件**——压测一分钟刷出几十万字节日志，
+没人读的 PIPE 写满 64KB 之后**子进程阻塞在 write 上**，客户端看到的是 ReadTimeout
+（我第一版就是这样，排查了半天才想到日志管道）。
+
+**实测（32 核本机 / 单进程 / 6,120 题 / `attempts` 0 / `agent_difficulty` 7,570；
+报告全文 `math-drill-audit/loadtest-baseline-2026-12-20.md`）**：
+
+| 场景 | 结论 |
+|---|---|
+| A 题库读阶梯 | `limit=20`：c=10 → **146 rps / p95 80ms**；c=50 → 101 rps / 570ms；c=100 → 99 rps / 1109ms。**吞吐 c≈10 就饱和**（CPU 型） |
+| A（difficulty） | `difficulty=2`：**45 rps**（固定慢一倍多）+ p95 2.49s @ c=100 —— 当前**最贵的一条查询** |
+| B 写锁拐点 | 纯写 `/api/judge`：**1,775 写 QPS，`503` 占比 0.0**（5/20/50 并发皆 0）；读多写少 80/20：0.0 |
+| C 教练闸 | 同 tick 6 个 ⇒ **2 × 202 / 4 × 429**；10 用户 × 2 ⇒ **12 / 8**；收回后再发 ⇒ 202 |
+| D SymPy 闸 | 10 并发 ⇒ 峰值子进程 **3**（= 上限）；排队上限压到 1s ⇒ **3 ok / 7 SympyBusy**、无 500、无 OOM |
+| R 默认限速 | 同用户第 **61** 个请求 429；另一个用户 200（桶按用户）|
+
+**三条硬结论**：① 现在这形态足以支撑**第一批 10–30 个同学**（读路径约 100 rps，页面级
+≈ 3–6 次 list ⇒ 同时在线几十人；写路径离墙两个数量级）；② **最先饱和的是读路径的单进程
+Python/线程池**，不是 SQLite、不是内存；③ 下一步唯一值得优化的是 **`difficulty` 那条 SQL**
+（给 latest 判定加持久化 latest 表 / 覆盖索引）。**明确不建议现在上 PG/Redis**——
+没有任何一条数据支持它（写锁在本量级 0 个 503）。
+
+### 决策 4 · Authelia 退役脚本（只提交，**不执行**）
+
+`deploy/sso/retire-authelia.sh`：幂等；顺序是"先 `tar` 归档 `/root/authelia`（0600）→
+`docker rm authelia` → **确认 oauth2-proxy 的会话在 `sso-redis:6380`** 之后才删 `authelia-redis`
+→ 删目录"，收尾会报一遍"该活的还活着"（caddy / oauth2-proxy / sso-redis / kaoyan-vocab-db /
+couchdb-for-ols / casdoor / math-drill）。
+⚠️ 判据那一行查的是 **`.Config.Env` 的 `OAUTH2_PROXY_REDIS_CONNECTION_URL`** ——
+这个容器的配置全走 env、`.Args` 是空的（我第一版查 `.Args`，会一路走到"保留"分支，永远清不掉）。
+切流才几个小时（<24h）⇒ 本片**只提交脚本**，等观察期满再跑。
+
+### 门禁
+
+unittest **366**（含新 2 条竞态回归）· coach pytest **702** · 契约 87/0/0 · refcheck 全绿 ·
+frontend `tsc` 干净 + vitest 635 + `build:prod`（自检通过）· plugin 33 · web 647。

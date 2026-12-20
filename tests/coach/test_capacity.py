@@ -211,6 +211,62 @@ async def test_global_capacity_is_429_and_counts_every_user(rmenv):
     assert mgr.active_count == 0
 
 
+async def test_same_tick_burst_cannot_pierce_the_per_user_cap(rmenv):
+    """★ 同一事件循环 tick 里的 6 个请求，**严格只有 2 个**能过（ADR-070 修掉的竞态）。
+
+    这就是独立验收逐行读出来的那个 BUG：判定读 `_active`，而 `_active[run_id]` 要等
+    `write_txn` commit（里面有 `await`）之后才写 ⇒ 6 个请求在**第一个 await 之前**
+    全都读到 `mine = 0`，全部过闸，上限 2 被击穿成 6 个并发 Run。
+
+    判据是"`gather` 同时发 6 个，只有 2 个拿到 run_id"，而不是"代码里加了锁"。
+    """
+    mgr = rmenv["mgr"]
+    sids = [rmenv["sids"][k] for k in ("u1-a", "u1-b", "u1-c")]
+    # 再造三个会话给同一个用户（原夹具的 u1 只有三个会话，这里补到六个）
+    async with rmenv["maker"]() as s:
+        for i in range(3):
+            sid = new_id("sess")
+            s.add(Session(id=sid, user_id="u1", title=f"extra-{i}",
+                          created_at=now_iso(), updated_at=now_iso()))
+            sids.append(sid)
+        await s.commit()
+
+    results = await asyncio.gather(
+        *[mgr.create_run(sid, f"突发{i}", user_id="u1") for i, sid in enumerate(sids)],
+        return_exceptions=True,
+    )
+    ok = [r for r in results if not isinstance(r, BaseException)]
+    rejected = [r for r in results if isinstance(r, RunCapacityError)]
+    assert len(ok) == 2, f"上限是 2，却有 {len(ok)} 个过闸：{results}"
+    assert len(rejected) == 4, f"应当有 4 个 429，实际：{results}"
+    assert mgr._pending_global == 0, "预占名额漏还了（那个用户会永久少一格）"
+    assert mgr._pending_by_user == {}, f"每用户预占泄漏：{mgr._pending_by_user}"
+    assert mgr._pending_sessions == {}, f"会话预占泄漏：{mgr._pending_sessions}"
+    assert mgr.active_count_of("u1") == 2
+
+    # 还回去之后要能继续用：结束一个即可再开一个
+    await mgr.finish(ok[0].run_id, "completed", "done")
+    h = await mgr.create_run(sids[-1], "恢复后", user_id="u1")
+    assert h.run_id
+    for x in (ok[1], h):
+        await mgr.finish(x.run_id, "completed", "done")
+
+
+async def test_same_tick_burst_cannot_pierce_the_global_cap(rmenv):
+    """多用户同 tick 突发：全局 3 个名额也要**严格**守住（预占对全局同样生效）。"""
+    mgr = rmenv["mgr"]
+    sids = [rmenv["sids"][k] for k in ("u1-a", "u2-a", "u2-b", "u1-b")]
+    results = await asyncio.gather(
+        *[mgr.create_run(sid, f"g{i}", user_id=f"u{i}") for i, sid in enumerate(sids)],
+        return_exceptions=True,
+    )
+    ok = [r for r in results if not isinstance(r, BaseException)]
+    assert len(ok) == 3, f"全局上限 3（夹具值），实际过闸 {len(ok)}：{results}"
+    assert mgr._pending_global == 0
+    for x in ok:
+        await mgr.finish(x.run_id, "completed", "done")
+
+
 async def test_session_conflict_wins_over_capacity(rmenv):
     """409 排在 429 前面：客户端该"去看那一条"，不是"退避"。"""
     from coach.run_manager import RunConflictError
