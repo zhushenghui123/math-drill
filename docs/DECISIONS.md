@@ -2411,6 +2411,24 @@ agent_post_judge => HTTP/1.1 200 OK | {"canonical": "SECRET_ANSWER_42", ...}
 4. 前端两条写路径（`PUT /api/state` 与 `PUT /api/settings`）会**各自**推进 `server_version`
    ⇒ 并发写会 409。前端按"先状态后设置、409 取 `latest` 重放一次"处理。
 
+**配套前端（同一批，`frontend/src`）**
+
+1. `api/client.ts` 补 `getQuestion(qid)` / `putSettings(...)` 与 `queryKeys.question(qid)`。
+2. **任意题开练**：刷题页新开**单题模式** `/drill?qid=<题号>&any=1` —— 题目来自
+   `/api/question`（不依赖今日题单），判分仍走 `/api/judge`（照常落 attempts）、答错照常建错题卡；
+   但**不读也不写** blob 的 `daily` 段（这题不在今天的题单里，写"今日已完成"就是撒谎）。
+   `QuestionDetail` 删掉 `inDaily` 闸与那段"复制题号让 Agent 排题"的绕路文案，
+   入口变成常驻的 `<Link to="/drill?qid=…&any=1">练这道题 →</Link>`（Link 而非 onClick：可复制、可断言）。
+   浏览面仍然不剧透 —— 详情端点里根本没有答案，答案只在答题区提交之后出现。
+3. **SM-2 翻面答案**：`ReviewPage` 的错题卡背面改从 `/api/question` 取答案与解析，
+   **只在翻面后请求**（`enabled: flipped`，正面连请求都不发）；那句"标准答案未在复习通道下发"删除。
+   顺带删掉一个只为这条旧逻辑存在的 `getDaily()` 请求（页面里再没人用它）。
+4. **设置落库**：`SyncEngine` 加 `pushSettings()`（版本仲裁 + 409 取 `latest` 重放一次，
+   与 `mutate()` 同一策略）与 `useOptionalSyncEngine()`；`usePrefsActions().set()` 写本机之后
+   顺手推一份**生效值**（四键全量）到服务端 —— 只推"本机显式设过的那几个键"会把服务端那份
+   `examTrack` 抹掉（层叠兜底随即退回默认），这是实测过的回归点，用例钉住了。
+   「恢复默认偏好」推 `{}`（服务端也清）。
+
 **验收**：`tests/test_api.py` 的 `SingleQuestionAndSettingsCase`（2 条 × 4 个用例口径）——
 浏览器 200 且带 answer/analysis；Bearer **403** 且响应体只有 `{"error":"forbidden"}`；
 匿名 401；缺 qid 400 / 未知 qid 404；settings 写读回一致、旧版本 409、非 dict 400、

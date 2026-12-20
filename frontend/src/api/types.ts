@@ -163,6 +163,18 @@ export interface DailyQuestion {
   analysis?: string
 }
 
+/** `GET /api/question` 的响应（ADR-063）—— **单题**，浏览器会话专属（含 answer/analysis）。 */
+export interface QuestionResponse {
+  question: DailyQuestion
+}
+
+/** `PUT /api/settings` 的请求体（ADR-063）：设置段自己的版本仲裁写。 */
+export interface SettingsPutRequest {
+  /** 客户端见过的版本号；服务端不匹配 ⇒ 409（同 `/api/state`）。 */
+  base_version: number
+  settings: Record<string, unknown>
+}
+
 /** `GET /api/daily` 的响应。 */
 export interface DailyResponse {
   server_version: number

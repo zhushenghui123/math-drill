@@ -16,7 +16,7 @@
 
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import { ClipboardCopy, Flag, GraduationCap, Info, TriangleAlert } from 'lucide-react'
 import { api, queryKeys } from '../../api/client'
@@ -156,21 +156,12 @@ export interface QuestionDetailProps {
 
 export function QuestionDetail({ qid, onOpenInQbank, className }: QuestionDetailProps) {
   const [feedbackOpen, setFeedbackOpen] = useState(false)
-  const navigate = useNavigate()
 
   const detailQuery = useQuery({
     queryKey: queryKeys.qbankDetail(qid),
     queryFn: () => api.qbankDetail(qid),
     staleTime: 30_000,
   })
-
-  // 今日题单：决定"去练这道题"这个入口给不给（ADR-017 / ADR-027）
-  const dailyQuery = useQuery({
-    queryKey: queryKeys.daily(),
-    queryFn: () => api.getDaily(),
-    staleTime: 60_000,
-  })
-  const inDaily = (dailyQuery.data?.questions ?? []).some((question) => question.id === qid)
 
   if (detailQuery.isPending) {
     return (
@@ -292,23 +283,22 @@ export function QuestionDetail({ qid, onOpenInQbank, className }: QuestionDetail
 
         <ReadonlyOptions question={question} />
 
-        {/* ---- 练题入口：严格遵循 ADR-017（浏览不剧透、练题走题单） ---- */}
+        {/* ---- 练题入口：**任何一道题都能练**（ADR-063） ----
+            以前这里按「在不在今日题单」分流：不在题单就只能看，还要用户去求 Agent 排题。
+            现在刷题页能开**单题轮次**（`/drill?qid=…&any=1`，答案/解析走 `/api/question`，
+            浏览器会话专属），所以入口无条件给。浏览这一面仍然不剧透 —— `detail` 里没有答案，
+            答案只有进了答题区、提交之后才出现。 */}
         <div className="mt-5 border-t border-black/[0.06] pt-4">
-          {inDaily ? (
-            <div className="flex flex-wrap items-center gap-2.5">
-              <Button
-                variant="primary"
-                onClick={() => navigate(`/drill?qid=${encodeURIComponent(question.qid)}`)}
-              >
-                去今日练题作答 →
-              </Button>
-              <span className="text-[12px] text-ink/40">这道题在今天的题单里</span>
-            </div>
-          ) : (
-            <p className="m-0 max-w-[46ch] text-[12.5px] leading-relaxed text-ink/45">
-              题库浏览不剧透答案；若需专项练习本题，可复制题号让 Agent 排入今日题单，或直接让 Agent 讲这道题。
-            </p>
-          )}
+          <div className="flex flex-wrap items-center gap-2.5">
+            {/* 用 `<Link>` 而不是 `onClick`：入口必须**可右键/可复制/可被测试断言 href** */}
+            <Link
+              to={`/drill?qid=${encodeURIComponent(question.qid)}&any=1`}
+              className={buttonClasses({ variant: 'primary' })}
+            >
+              练这道题 →
+            </Link>
+            <span className="text-[12px] text-ink/40">不在今日题单也能练，作答照常落库</span>
+          </div>
           {onOpenInQbank ? (
             <p className="mt-3 mb-0">
               <button
@@ -351,13 +341,6 @@ export function QuestionDetail({ qid, onOpenInQbank, className }: QuestionDetail
           </p>
         )}
 
-        {!inDaily ? (
-          <p className="mt-3 mb-0">
-            <Link to="/drill" className="text-[13px] font-medium text-accent hover:underline">
-              去今日练题 →
-            </Link>
-          </p>
-        ) : null}
       </Surface>
 
       <FeedbackDialog qid={question.qid} open={feedbackOpen} onOpenChange={setFeedbackOpen} />

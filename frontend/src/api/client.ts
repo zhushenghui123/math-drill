@@ -31,6 +31,8 @@ import type {
   QbankDetailResponse,
   QbankListParams,
   QbankListResponse,
+  QuestionResponse,
+  SettingsPutRequest,
 } from './types'
 import { FEEDBACK_MAX_NOTE } from './types'
 
@@ -260,6 +262,8 @@ export const queryKeys = {
   attemptsAll: () => ['attempts'] as const,
   qbankList: (p: QbankListParams = {}) => ['qbank', 'list', p] as const,
   qbankDetail: (qid: string) => ['qbank', 'detail', qid] as const,
+  /** 单题（含 answer/analysis）—— 浏览器会话专属（ADR-063）。 */
+  question: (qid: string) => ['question', qid] as const,
   coachList: (p: CoachListParams = {}) => ['coach', 'list', p.qid ?? null] as const,
 } as const
 
@@ -328,6 +332,16 @@ export const api = {
   getAttempts(query: AttemptsQuery = {}): Promise<AttemptsResponse> {
     const qs = toQuery({ days: query.days, limit: query.limit })
     return request<AttemptsResponse>('GET', `/api/attempts${qs}`)
+  },
+
+  // ---- /api/question（ADR-063：单题面，浏览器会话专属）
+  getQuestion(qid: string): Promise<QuestionResponse> {
+    return request<QuestionResponse>('GET', `/api/question${toQuery({ qid })}`)
+  },
+
+  // ---- /api/settings（ADR-063：设置段自己的版本仲裁写）
+  putSettings(payload: SettingsPutRequest): Promise<BlobEnvelope> {
+    return request<BlobEnvelope>('PUT', '/api/settings', payload)
   },
 
   // ---- /m/qbank/list

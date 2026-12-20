@@ -162,6 +162,8 @@ export interface SyncNotice {
 export interface SyncEngineOptions {
   getState: () => Promise<BlobEnvelope>
   putState: (data: BlobData, baseVersion: number) => Promise<BlobEnvelope>
+  /** `PUT /api/settings`（ADR-063）。不传 = 这个引擎不写设置段（测试夹具的默认）。 */
+  putSettings?: (settings: Record<string, unknown>, baseVersion: number) => Promise<BlobEnvelope>
   /** 时钟注入（测试用）。 */
   now?: () => number
   /** 去抖窗口，默认 600ms（ADR-035：答题连点时把三次改动并成一次 PUT）。 */
@@ -663,6 +665,41 @@ export class SyncEngine {
     this.emit()
   }
 
+  /**
+   * **设置段**（`blob.settings`）的显式写（ADR-063）。
+   *
+   * 为什么不走 `mutate()`：`settings` 的合并规则是 `server_authoritative`，它**不在**
+   * `WRITABLE_SECTIONS` 里 —— `PUT /api/state` 会整段跳过它（那是"两台设备不互踩"的保证）。
+   * 所以它有自己的端点 `/api/settings`，也有自己的这条入口：一次操作 = 一次 PUT，
+   * 不进 600ms 去抖队列（设置不是连点场景，语义清楚比省一次请求重要）。
+   *
+   * 冲突（409，另一台设备刚写过）与 `mutate()` 同款策略：取 `latest.server_version`
+   * 当新基准重放一次；再失败就把错误摆到快照上（不谎报成功）。
+   */
+  async pushSettings(settings: Record<string, unknown>): Promise<boolean> {
+    const put = this.options.putSettings
+    if (!put) return false
+    try {
+      const envelope = await put(settings, this.serverVersion)
+      this.finishSuccess(envelope, {})
+      return true
+    } catch (err) {
+      const latest = conflictLatest(err)
+      if (!latest) {
+        this.fail(err)
+        return false
+      }
+      try {
+        const envelope = await put(settings, Number(latest.server_version) || 0)
+        this.finishSuccess(envelope, {})
+        return true
+      } catch (err2) {
+        this.fail(err2)
+        return false
+      }
+    }
+  }
+
   private requeue(sections: Map<WritableSection, BlobSection>): void {
     for (const [name, value] of sections) {
       // 上行期间用户可能又改了同一段 —— 那份更新，别用旧的盖回去
@@ -685,6 +722,7 @@ export function createSyncEngine(overrides: Partial<SyncEngineOptions> = {}): Sy
   return new SyncEngine({
     getState: overrides.getState ?? (() => api.getState()),
     putState: overrides.putState ?? ((data, baseVersion) => api.putState(data, baseVersion)),
+    putSettings: overrides.putSettings ?? ((settings, baseVersion) => api.putSettings({ base_version: baseVersion, settings })),
     ...(overrides.now === undefined ? {} : { now: overrides.now }),
     ...(overrides.debounceMs === undefined ? {} : { debounceMs: overrides.debounceMs }),
     ...(overrides.onNotice === undefined ? {} : { onNotice: overrides.onNotice }),
@@ -759,6 +797,11 @@ export function useSyncSnapshot(): SyncSnapshot {
  *
  * ⚠️ 不要用它替代 `useSyncSnapshot()`：页面里缺 Provider 是**配置错误**，该炸就炸。
  */
+/** 同 `useOptionalSyncSnapshot()`，但要**引擎本体**（写设置段用）。不在 Provider 里返回 null。 */
+export function useOptionalSyncEngine(): SyncEngine | null {
+  return useContext(SyncContext)
+}
+
 export function useOptionalSyncSnapshot(): SyncSnapshot | null {
   const engine = useContext(SyncContext)
   const subscribe = useCallback(

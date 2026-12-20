@@ -18,6 +18,7 @@ vi.mock('../api/client', async (importOriginal) => {
       ...actual.api,
       getState: vi.fn(),
       putState: vi.fn(),
+      putSettings: vi.fn(),
     },
   }
 })
@@ -33,6 +34,7 @@ import { todayStr } from '../lib/dates'
 interface MockApi {
   getState: ReturnType<typeof vi.fn>
   putState: ReturnType<typeof vi.fn>
+  putSettings: ReturnType<typeof vi.fn>
 }
 
 const mockApi = api as unknown as MockApi
@@ -40,8 +42,13 @@ const mockApi = api as unknown as MockApi
 beforeEach(() => {
   mockApi.getState.mockReset()
   mockApi.putState.mockReset()
+  mockApi.putSettings.mockReset()
   mockApi.getState.mockResolvedValue(makeBlob([]))
   mockApi.putState.mockImplementation(async (data: BlobData, base: number) => ({ server_version: base + 1, data }))
+  mockApi.putSettings.mockImplementation(async (payload: { base_version: number; settings: unknown }) => ({
+    server_version: payload.base_version + 1,
+    data: { settings: payload.settings as never },
+  }))
 })
 
 describe('本机偏好：即时写入 localStorage，且绝不 PUT settings', () => {
@@ -110,6 +117,37 @@ describe('本机偏好：即时写入 localStorage，且绝不 PUT settings', ()
 
     await user.click(await screen.findByRole('button', { name: '恢复默认' }))
     await waitFor(() => expect(window.localStorage.getItem(PREFS_KEY)).toBeNull())
+    expect(mockApi.putState).not.toHaveBeenCalled()
+    // ADR-063：服务端那份 `settings` 也要清（只清本机的话，另一台设备的设置会兜回来）
+    await waitFor(() => expect(mockApi.putSettings).toHaveBeenCalled())
+    expect(mockApi.putSettings.mock.calls.at(-1)?.[0]).toMatchObject({ settings: {} })
+  })
+
+  it('改一项就推一份**生效值**到服务端（`PUT /api/settings`，不是 `/api/state`）', async () => {
+    const user = userEvent.setup()
+    // 本机没设过 examTrack；服务端 settings 里有 examTrack=math2 ⇒ 生效值是 math2
+    mockApi.getState.mockResolvedValue(
+      makeBlob([], { settings: { examTrack: 'math2', examDate: '2027-12-20', llm: { key: 'x' } } }),
+    )
+    renderWithProviders(<SettingsPage />, { route: '/settings' })
+
+    const toggle = await screen.findByRole('switch', { name: '显示快捷键提示条' })
+    await user.click(toggle)
+
+    await waitFor(() => expect(mockApi.putSettings).toHaveBeenCalled())
+    const payload = mockApi.putSettings.mock.calls.at(-1)?.[0] as {
+      base_version: number
+      settings: Record<string, unknown>
+    }
+    // 四个键**全量**（生效值），不是"本机显式设过的那两个"——
+    // 只推显式键会把服务端那份 examTrack 抹掉，层叠兜底随即退回默认（这是真会发生的回归）
+    expect(payload.settings).toMatchObject({
+      examTrack: 'math2',
+      examDate: '2027-12-20',
+      showKeyboardHints: false,
+    })
+    // 旧控制台的遗留键（`llm`）不跟着推上去（settings 段现在只有这四个键）
+    expect(payload.settings).not.toHaveProperty('llm')
     expect(mockApi.putState).not.toHaveBeenCalled()
   })
 })

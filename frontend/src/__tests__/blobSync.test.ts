@@ -321,3 +321,60 @@ describe('合并原语', () => {
     expect(merged.c3).toEqual({ due: 't' }) // 只服务端有
   })
 })
+
+describe('设置段：`pushSettings`（ADR-063）', () => {
+  it('走自己的端点写、采纳返回的版本，并把 settings 落到快照里', async () => {
+    const putSettings = vi.fn(async (settings: Record<string, unknown>, base: number) =>
+      envelope(base + 1, { settings: settings as BlobSection }),
+    )
+    const engine = new SyncEngine({
+      getState: async () => envelope(5, {}),
+      putState: vi.fn(async () => envelope(99, {})),
+      putSettings,
+      now: () => 1000,
+    })
+    await engine.start()
+
+    const ok = await engine.pushSettings({ dailyNew: 3 })
+
+    expect(ok).toBe(true)
+    expect(putSettings).toHaveBeenCalledWith({ dailyNew: 3 }, 5)
+    expect(engine.getSnapshot().serverVersion).toBe(6)
+    expect((engine.getData().settings as Record<string, unknown>).dailyNew).toBe(3)
+  })
+
+  it('409（另一台设备刚写过）⇒ 用 latest 的版本号重放一次', async () => {
+    const putSettings = vi
+      .fn()
+      .mockRejectedValueOnce(
+        Object.assign(new Error('conflict'), {
+          kind: 'conflict',
+          status: 409,
+          latest: envelope(42, {}),
+        }),
+      )
+      .mockResolvedValueOnce(envelope(43, { settings: { dailyNew: 4 } as BlobSection }))
+    const engine = new SyncEngine({
+      getState: async () => envelope(7, {}),
+      putState: vi.fn(async () => envelope(99, {})),
+      putSettings,
+      now: () => 1000,
+    })
+    await engine.start()
+
+    const ok = await engine.pushSettings({ dailyNew: 4 })
+
+    expect(ok).toBe(true)
+    expect(putSettings).toHaveBeenNthCalledWith(1, { dailyNew: 4 }, 7)
+    expect(putSettings).toHaveBeenNthCalledWith(2, { dailyNew: 4 }, 42)
+    expect(engine.getSnapshot().serverVersion).toBe(43)
+  })
+
+  it('没有注入 `putSettings` 的引擎 ⇒ 老实返回 false（不假装写成功）', async () => {
+    const engine = new SyncEngine({
+      getState: async () => envelope(0, {}),
+      putState: vi.fn(async () => envelope(1, {})),
+    })
+    expect(await engine.pushSettings({ dailyNew: 2 })).toBe(false)
+  })
+})

@@ -24,6 +24,7 @@ vi.mock('../api/client', async (importOriginal) => {
       getAttempts: vi.fn(),
       qbankList: vi.fn(),
       qbankDetail: vi.fn(),
+      getQuestion: vi.fn(),
     },
   }
 })
@@ -53,6 +54,7 @@ interface MockApi {
   getAttempts: ReturnType<typeof vi.fn>
   qbankList: ReturnType<typeof vi.fn>
   qbankDetail: ReturnType<typeof vi.fn>
+  getQuestion: ReturnType<typeof vi.fn>
 }
 
 const mockApi = api as unknown as MockApi
@@ -83,6 +85,7 @@ beforeEach(() => {
     mockApi.getAttempts,
     mockApi.qbankList,
     mockApi.qbankDetail,
+    mockApi.getQuestion,
   ]) {
     fn.mockReset()
   }
@@ -93,6 +96,16 @@ beforeEach(() => {
   mockApi.getAttempts.mockResolvedValue(makeAttempts())
   mockApi.qbankList.mockResolvedValue(makeQbankList([]))
   mockApi.qbankDetail.mockResolvedValue(makeQbankDetail(makeQbankDetailQuestion({ qid: 'q1' })))
+  mockApi.getQuestion.mockResolvedValue({
+    question: {
+      ...makeQbankDetailQuestion({ qid: 'q1' }),
+      id: 'q1',
+      answer: '-3',
+      analysis: '按第一行展开',
+      done: false,
+      wrong: false,
+    },
+  })
 })
 
 describe('视图 A：错题本', () => {
@@ -196,6 +209,30 @@ describe('视图 B：SM-2 复习队列', () => {
     expect(Number(cards.updated_at)).toBeGreaterThan(100)
     // 队列清空 ⇒ 收尾态
     expect(await screen.findByText('这一轮复习做完了')).toBeInTheDocument()
+  })
+
+  it('翻面 ⇒ 标准答案与解析来自 `/api/question`（不在今日题单也能看到，ADR-063）', async () => {
+    const user = userEvent.setup()
+    mockApi.getState.mockResolvedValue(
+      makeBlob([], { cards: { mc: card({ id: 'mc', questionId: 'q1', due: todayStr() }) } }),
+    )
+
+    renderWithProviders(<ReviewPage />, { route: '/review' })
+    await user.click(await screen.findByRole('button', { name: /复习队列 · 1/ }))
+
+    // 正面**不发**答案请求（连请求都不发，不只是不渲染）
+    expect(await screen.findByTestId('review-stem')).toBeInTheDocument()
+    expect(mockApi.getQuestion).not.toHaveBeenCalled()
+
+    await user.click(screen.getByRole('button', { name: '翻面查看' }))
+
+    await waitFor(() => expect(mockApi.getQuestion).toHaveBeenCalledWith('q1'))
+    const answer = await screen.findByTestId('review-answer')
+    expect(answer).toHaveTextContent('标准答案')
+    expect(answer).toHaveTextContent('-3')
+    expect(answer).toHaveTextContent('按第一行展开')
+    // 老那句"未在复习通道下发"的兜底文案不再出现
+    expect(screen.queryByText(/未在复习通道下发/)).not.toBeInTheDocument()
   })
 
   it('知识点卡：正面是考点名，背面是 30 天统计 + 去题库入口', async () => {

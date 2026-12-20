@@ -199,7 +199,26 @@ export default function DrillPage() {
     staleTime: 60_000,
   })
 
-  const questions = dailyQuery.data?.questions ?? []
+  /**
+   * **单题模式**（ADR-063）：`/drill?qid=<题号>&any=1`。
+   *
+   * 题库里点「练这道题」进来的就是这条路 —— 题目本体从 `/api/question` 取（浏览器会话专属，
+   * 带 answer/analysis），**不依赖今日题单**。这一模式下：
+   *   · 不读也不写 blob 的 `daily` 段（这题不在今天的题单里，标它"今日已完成"就是撒谎）；
+   *   · 其余全部照旧 —— 判分仍走 `/api/judge`（照常落 attempts）、答错照常建错题卡。
+   */
+  const anyMode = params.get('any') === '1' && Boolean(deepQid)
+  const anyQuery = useQuery({
+    queryKey: queryKeys.question(deepQid ?? ''),
+    queryFn: () => api.getQuestion(deepQid ?? ''),
+    enabled: anyMode,
+    staleTime: 30_000,
+  })
+
+  const questions = useMemo(
+    () => (anyMode ? (anyQuery.data ? [anyQuery.data.question] : []) : (dailyQuery.data?.questions ?? [])),
+    [anyMode, anyQuery.data, dailyQuery.data],
+  )
   const plan = dailyQuery.data?.plan ?? null
   const byId = useMemo(() => new Map(questions.map((q) => [q.id, q])), [questions])
 
@@ -209,9 +228,10 @@ export default function DrillPage() {
   )
 
   useEffect(() => {
+    if (anyMode) return                      // 单题模式不碰 blob 的 daily 段（ADR-063）
     if (!dailyQuery.data || !reconciled.changed) return
     engine.mutate('daily', () => reconciled.daily)
-  }, [dailyQuery.data, reconciled, engine])
+  }, [anyMode, dailyQuery.data, reconciled, engine])
 
   const doneIds = useMemo(() => {
     const set = new Set<string>(reconciled.daily.quizDoneIds ?? [])
@@ -234,8 +254,12 @@ export default function DrillPage() {
 
   useEffect(() => {
     if (round || questions.length === 0) return
-    setRound({ ids: questions.map((q) => q.id), answers: {}, label: '今日练题' })
-  }, [round, questions])
+    setRound({
+      ids: questions.map((q) => q.id),
+      answers: {},
+      label: anyMode ? '单题练习' : '今日练题',
+    })
+  }, [round, questions, anyMode])
 
   // 首次定位：深链 `?qid=` 优先；否则停在**第一道未做题**
   useEffect(() => {
@@ -295,8 +319,10 @@ export default function DrillPage() {
         recordSessionAnswer(question.id, record)
 
         // ---- blob 增量（三条规则，去抖合并成一次 PUT）
-        const nextDaily = markQuizDone(engine.readDaily(), question.id)
-        engine.mutate('daily', () => nextDaily)
+        // 单题模式下**不写 daily**（这题不在今日题单里，标"今日已完成"就是撒谎），
+        // 但仍带出 `nextDaily` 的形状给下面的打卡判断用 —— 所以单题模式干脆整段跳过。
+        const nextDaily = anyMode ? engine.readDaily() : markQuizDone(engine.readDaily(), question.id)
+        if (!anyMode) engine.mutate('daily', () => nextDaily)
 
         if (result.correct === false) {
           engine.mutate('cards', (currentCards) => {
@@ -309,7 +335,7 @@ export default function DrillPage() {
           })
         }
 
-        if (allQuizDone(nextDaily)) {
+        if (!anyMode && allQuizDone(nextDaily)) {
           engine.mutate('checkins', (currentCheckins) => {
             const map = currentCheckins as CheckinMap
             const existing = map[today] ?? { minutes: 0, tasksDone: false }
@@ -325,7 +351,7 @@ export default function DrillPage() {
         setBusy(false)
       }
     },
-    [current, round, busy, engine, today],
+    [current, round, busy, engine, today, anyMode],
   )
 
   const goNext = useCallback(() => {
@@ -454,7 +480,20 @@ export default function DrillPage() {
   }
 
   // ---- 加载 / 空态
-  if (dailyQuery.isPending || !round) {
+  if (anyMode && anyQuery.error) {
+    return (
+      <div className="mx-auto max-w-[720px] px-4 py-10">
+        <p className="m-0 text-[13.5px] text-bad">
+          这道题没拿到：{anyQuery.error instanceof Error ? anyQuery.error.message : String(anyQuery.error)}
+        </p>
+        <Link to="/qbank" className={cn(buttonClasses({ variant: 'ghost', size: 'sm' }), 'mt-4')}>
+          ← 返回题库
+        </Link>
+      </div>
+    )
+  }
+
+  if ((anyMode ? anyQuery.isPending : dailyQuery.isPending) || !round) {
     return (
       <div className="mx-auto max-w-[720px] px-4 py-10">
         <p className="m-0 text-[13px] text-ink/45">正在读取今日题单…</p>

@@ -155,16 +155,18 @@ describe('详情：不剧透 + 三态 + 复盘 kind', () => {
     expect(screen.getByText(/缺少一步恒等变形/)).toBeInTheDocument()
   })
 
-  it('不在今日题单里 ⇒ 不给练题按钮，并且明确说"浏览不剧透答案"', async () => {
+  it('不在今日题单里也**能练**（ADR-063）—— 入口常在，浏览面仍然不剧透', async () => {
     renderWithProviders(<QbankPage />, { route: '/qbank?qid=lin.det.1' })
 
-    expect(await screen.findByText(/题库浏览不剧透答案/)).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /去今日练题作答/ })).not.toBeInTheDocument()
-    // 结构上就不该出现"标准答案"这一块
+    // 练题入口与"在不在今日题单"**无关**了：不在题单也给（走 `/drill?qid=…&any=1` 单题轮次）
+    const entry = await screen.findByRole('link', { name: /练这道题/ })
+    expect(entry).toHaveAttribute('href', '/drill?qid=lin.det.1&any=1')
+    // 但**浏览这一面**照旧不剧透：结构上就不该出现"标准答案"这一块
     expect(screen.queryByText('标准答案')).not.toBeInTheDocument()
+    expect(screen.queryByText('解析')).not.toBeInTheDocument()
   })
 
-  it('在今日题单里 ⇒ 给"去今日练题作答"按钮', async () => {
+  it('在今日题单里 ⇒ 同一个入口（不再有两套按钮）', async () => {
     mockApi.getDaily.mockResolvedValue(makeDaily([{ ...makeQbankDetailQuestion({ qid: 'lin.det.1' }) } as never]))
     // 题单里那道题的形状是 DailyQuestion（`id` 而不是 `qid`）
     mockApi.getDaily.mockResolvedValue(
@@ -190,7 +192,8 @@ describe('详情：不剧透 + 三态 + 复盘 kind', () => {
     )
 
     renderWithProviders(<QbankPage />, { route: '/qbank?qid=lin.det.1' })
-    expect(await screen.findByRole('button', { name: /去今日练题作答/ })).toBeInTheDocument()
+    const entry = await screen.findByRole('link', { name: /练这道题/ })
+    expect(entry).toHaveAttribute('href', '/drill?qid=lin.det.1&any=1')
   })
 
   it('选择题详情：`options` 是 JSON 字符串时也渲染出只读选项（不白屏、不标答案）', async () => {

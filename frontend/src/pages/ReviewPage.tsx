@@ -23,7 +23,7 @@ import { toast } from 'sonner'
 import { Dialog } from '@base-ui/react/dialog'
 import { ArrowRight, BookOpen, RotateCw, Sparkles } from 'lucide-react'
 import { api, queryKeys } from '../api/client'
-import type { DailyQuestion, KpItem, QbankItem } from '../api/types'
+import type { KpItem, QbankItem } from '../api/types'
 import { MathText, previewText } from '../components/math/MathText'
 import { StemPreview } from '../components/math/StemPreview'
 import { QuestionDetail } from '../components/qbank/QuestionDetail'
@@ -137,16 +137,20 @@ function WrongRow({ item, onOpen }: { item: QbankItem; onOpen: () => void }) {
 
 // ---------------------------------------------------------------- 视图 B 的零件
 
-/** 错题卡的正面/背面（正面只有题面；背面是复盘与作答史，绝不猜答案）。 */
-function MistakeCardBody({
-  qid,
-  flipped,
-  daily,
-}: {
-  qid: string
-  flipped: boolean
-  daily: DailyQuestion | null
-}) {
+/** 错题卡的正面/背面（正面只有题面；背面是复盘、作答史与标准答案/解析）。
+ *
+ * ⚠️ 答案从 `/api/question` 取（ADR-063）—— 以前是从**今日题单**里翻，翻不到就只能写一句
+ * "标准答案未在复习通道下发"（复核回件 2026-12-20 点名的第二道缝：复习卡大多是历史错题，
+ * 本来就不在今天的题单里）。而且**只在翻面后才请求**（`enabled: flipped`）：
+ * 正面不该有任何答案数据在页面上，连请求都不发。
+ */
+function MistakeCardBody({ qid, flipped }: { qid: string; flipped: boolean }) {
+  const answerQuery = useQuery({
+    queryKey: queryKeys.question(qid),
+    queryFn: () => api.getQuestion(qid),
+    enabled: flipped,
+    staleTime: 30_000,
+  })
   const detail = useQuery({
     queryKey: queryKeys.qbankDetail(qid),
     queryFn: () => api.qbankDetail(qid),
@@ -231,30 +235,42 @@ function MistakeCardBody({
         </p>
       )}
 
-      {daily?.answer || daily?.analysis ? (
-        <div className="grid gap-2 rounded-[13px] bg-black/[0.028] px-4 py-3.5">
-          {daily.answer ? (
-            <div>
-              <p className="m-0 text-[11.5px] font-medium text-ink/40">标准答案</p>
-              <div className="mt-0.5 text-ink">
-                <MathText text={daily.answer} prose />
-              </div>
+      {(() => {
+        const answer = answerQuery.data?.question.answer ?? null
+        const analysis = answerQuery.data?.question.analysis ?? ''
+        if (answer || analysis) {
+          return (
+            <div className="grid gap-2 rounded-[13px] bg-black/[0.028] px-4 py-3.5" data-testid="review-answer">
+              {answer ? (
+                <div>
+                  <p className="m-0 text-[11.5px] font-medium text-ink/40">标准答案</p>
+                  <div className="mt-0.5 text-ink">
+                    <MathText text={answer} prose />
+                  </div>
+                </div>
+              ) : null}
+              {analysis ? (
+                <div>
+                  <p className="m-0 text-[11.5px] font-medium text-ink/40">解析</p>
+                  <div className="mt-0.5 text-ink/85">
+                    <MathText text={analysis} prose />
+                  </div>
+                </div>
+              ) : null}
             </div>
-          ) : null}
-          {daily.analysis ? (
-            <div>
-              <p className="m-0 text-[11.5px] font-medium text-ink/40">解析</p>
-              <div className="mt-0.5 text-ink/85">
-                <MathText text={daily.analysis} prose />
-              </div>
-            </div>
-          ) : null}
-        </div>
-      ) : (
-        <p className="m-0 text-[12.5px] leading-relaxed text-ink/45">
-          标准答案未在复习通道下发，可对照上方 Agent 复盘自检，或复制题号进 DSH 核对。
-        </p>
-      )}
+          )
+        }
+        if (answerQuery.isPending) {
+          return <p className="m-0 text-[12.5px] text-ink/40">正在读取标准答案…</p>
+        }
+        return (
+          <p className="m-0 text-[12.5px] leading-relaxed text-ink/45">
+            {answerQuery.error
+              ? '标准答案没拿到（网络或后端）—— 可以先对照上方 Agent 复盘自检。'
+              : '这道题在题库里没有登记答案与解析，可对照上方 Agent 复盘自检。'}
+          </p>
+        )
+      })()}
     </div>
   )
 }
@@ -358,7 +374,6 @@ export default function ReviewPage() {
     queryFn: () => api.qbankList({ wrong: true, limit: 200 }),
     staleTime: 60_000,
   })
-  const dailyQuery = useQuery({ queryKey: queryKeys.daily(), queryFn: () => api.getDaily(), staleTime: 60_000 })
 
   const kpById = useMemo(() => {
     const map = new Map<string, KpItem>()
@@ -413,12 +428,6 @@ export default function ReviewPage() {
   const current: ReviewQueueItem | null = pending[0] ?? null
   const doneCount = graded.size
   const roundTotal = doneCount + pending.length
-
-  const dailyById = useMemo(() => {
-    const map = new Map<string, DailyQuestion>()
-    for (const question of dailyQuery.data?.questions ?? []) map.set(question.id, question)
-    return map
-  }, [dailyQuery.data])
 
   const dailyReviewIds = useMemo(() => {
     const daily = snapshot.data.daily as DailySection | undefined
@@ -587,11 +596,7 @@ export default function ReviewPage() {
 
               <Surface variant="sheet" className="px-6 py-6 md:px-8 md:py-7">
                 {current.kind === 'mistake' && current.card.questionId ? (
-                  <MistakeCardBody
-                    qid={current.card.questionId}
-                    flipped={flipped}
-                    daily={dailyById.get(current.card.questionId) ?? null}
-                  />
+                  <MistakeCardBody qid={current.card.questionId} flipped={flipped} />
                 ) : current.kind === 'deck' ? (
                   <div className="grid gap-3" data-testid="review-deck">
                     <div className="text-[16px] leading-[1.8] text-ink">

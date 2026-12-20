@@ -19,7 +19,7 @@
  */
 
 import { useMemo, useSyncExternalStore } from 'react'
-import { useOptionalSyncSnapshot } from '../state/blobSync'
+import { useOptionalSyncEngine, useOptionalSyncSnapshot } from '../state/blobSync'
 
 /** localStorage 的键。**改名等于丢用户的偏好**，别动。 */
 export const PREFS_KEY = 'math_drill_prefs_v1'
@@ -282,10 +282,37 @@ export function usePrefs(): Prefs {
   return useMemo(() => mergePrefs(local, settings), [local, settings])
 }
 
-/** 写偏好的稳定引用集合（组件里少写几层）。 */
+/**
+ * 写偏好的稳定引用集合（组件里少写几层）。
+ *
+ * ⚠️ **ADR-063 起这里会同时推到服务端**（`PUT /api/settings`）：设置不再只是本机的事。
+ * 推的是**生效值**（`mergePrefs(本机, 服务端)` 后的四键全量），不是"本机那几个显式键"——
+ * 否则"我改了一下每日新学量"会把服务端那份考试轨道**清掉**（层叠兜底会退回默认）。
+ * 本机那一份仍然写（离线可用、即时生效），服务端那一份是给别的设备兜底的。
+ *
+ * 没有 `BlobSyncProvider`（单测叶子组件）时 `engine` 为 null ⇒ 退化成纯本机，不抛错。
+ */
 export function usePrefsActions(): {
   set: (patch: Partial<Prefs>) => Partial<Prefs>
   reset: () => void
 } {
-  return useMemo(() => ({ set: setPrefs, reset: resetPrefs }), [])
+  const engine = useOptionalSyncEngine()
+  return useMemo(
+    () => ({
+      set: (patch: Partial<Prefs>) => {
+        const local = setPrefs(patch)
+        if (engine) {
+          const settings = engine.getData().settings ?? null
+          void engine.pushSettings({ ...mergePrefs(local, settings) })
+        }
+        return local
+      },
+      reset: () => {
+        resetPrefs()
+        // 服务端也清空 ⇒ 生效值回到 DEFAULT_PREFS（只清本机的话，另一台设备的设置还会兜回来）
+        if (engine) void engine.pushSettings({})
+      },
+    }),
+    [engine],
+  )
 }

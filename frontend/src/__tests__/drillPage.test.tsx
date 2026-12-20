@@ -22,6 +22,7 @@ vi.mock('../api/client', async (importOriginal) => {
       getDaily: vi.fn(),
       postJudge: vi.fn(),
       feedbackFile: vi.fn(),
+      getQuestion: vi.fn(),
     },
   }
 })
@@ -41,6 +42,7 @@ interface MockApi {
   getDaily: ReturnType<typeof vi.fn>
   postJudge: ReturnType<typeof vi.fn>
   feedbackFile: ReturnType<typeof vi.fn>
+  getQuestion: ReturnType<typeof vi.fn>
 }
 
 const mockApi = api as unknown as MockApi
@@ -71,6 +73,7 @@ beforeEach(() => {
   mockApi.getDaily.mockReset()
   mockApi.postJudge.mockReset()
   mockApi.feedbackFile.mockReset()
+  mockApi.getQuestion.mockReset()
 
   mockApi.putState.mockImplementation(async (data: BlobData, base: number) => ({
     server_version: base + 1,
@@ -375,5 +378,55 @@ describe('自评类型清单与 api/types 同源', () => {
   it('四类自评与上面对齐', async () => {
     const { SELF_ASSESSED_TYPES: TYPES } = await import('../api/types')
     expect([...TYPES]).toEqual(['self_report', 'symbolic', 'interval', 'set'])
+  })
+})
+
+
+describe('单题模式：`/drill?qid=…&any=1`（ADR-063）', () => {
+  it('不在今日题单也能练：题目来自 `/api/question`，判分照常，**不碰 blob 的 daily 段**', async () => {
+    const user = userEvent.setup()
+    const question = makeQuestion({
+      id: 'lin.det.77',
+      answerType: 'rational',
+      type: 'blank',
+      stem: '计算三阶行列式',
+      answer: '-3',
+      analysis: '按第一行展开',
+    })
+    // 今日题单里**没有**这道题（这就是过去"只能看不能练"的那个场景）
+    mockApi.getDaily.mockResolvedValue(makeDaily([]))
+    mockApi.getState.mockResolvedValue(makeBlob([]))
+    mockApi.getQuestion.mockResolvedValue({ question: { ...question, done: false, wrong: false } })
+    mockApi.postJudge.mockResolvedValue(judgeResult({ correct: true, canonical: '-3' }))
+
+    renderWithProviders(<DrillPage />, { route: '/drill?qid=lin.det.77&any=1' })
+
+    // 题面来自单题端点，不是今日题单
+    expect(await screen.findByText('计算三阶行列式')).toBeInTheDocument()
+    expect(mockApi.getQuestion).toHaveBeenCalledWith('lin.det.77')
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '-3' } })
+    await user.click(screen.getByRole('button', { name: /提交/ }))
+
+    await waitFor(() => expect(mockApi.postJudge).toHaveBeenCalled())
+    expect(mockApi.postJudge.mock.calls.at(-1)?.[0]).toMatchObject({
+      qid: 'lin.det.77',
+      raw_answer: '-3',
+    })
+
+    // 答对 ⇒ **一次 blob 写都不该发生**：单题模式不碰 `daily`（这题不在今日题单里，
+    // 把它标成"今日已完成"就是撒谎）、答对也不建错题卡。判分本身由 `/api/judge` 落 attempts。
+    await waitFor(() => expect(mockApi.postJudge).toHaveBeenCalled())
+    expect(mockApi.putState).not.toHaveBeenCalled()
+  })
+
+  it('单题取不到 ⇒ 明说原因，不是转圈', async () => {
+    mockApi.getDaily.mockResolvedValue(makeDaily([]))
+    mockApi.getState.mockResolvedValue(makeBlob([]))
+    mockApi.getQuestion.mockRejectedValue(new Error('题库没有 lin.det.404'))
+
+    renderWithProviders(<DrillPage />, { route: '/drill?qid=lin.det.404&any=1' })
+
+    expect(await screen.findByText(/这道题没拿到/)).toBeInTheDocument()
   })
 })
