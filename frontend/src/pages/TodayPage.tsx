@@ -102,9 +102,11 @@ export default function TodayPage() {
   const prefs = usePrefs()
   const today = todayStr()
 
+  // ADR-071：`exam` 进 queryKey 与请求 —— 换了考试范围就立刻重新排一份（否则缓存里
+  // 还是上一个轨道的题单，症状是"我在设置里改成数二了，今日题单还是概率论"）。
   const dailyQuery = useQuery({
-    queryKey: queryKeys.daily(),
-    queryFn: () => api.getDaily(),
+    queryKey: queryKeys.daily(prefs.examTrack),
+    queryFn: () => api.getDaily(prefs.examTrack),
     staleTime: 60_000,
   })
 

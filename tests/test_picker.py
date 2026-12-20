@@ -15,7 +15,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from core.picker import REVIEW_RATIO, pick  # noqa: E402
+from core.picker import EXAM_TRACKS, REVIEW_RATIO, exam_matches, filter_by_exam, pick  # noqa: E402
 import modules.picker.module as picker_module  # 门面：算法在 core，模块再导出
 
 
@@ -78,6 +78,55 @@ class PickerPropertyCase(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)), "不许重复")
         self.assertEqual(pick(rows, stats={}, kp=kp, limit=0), [])
         self.assertEqual(pick([], stats={}, kp={}, limit=8), [])
+
+
+class ExamScopeCase(unittest.TestCase):
+    """考纲范围（ADR-071）：`kp.exam` 的口径与服务端过滤。
+
+    这一组钉的是**第 1 天数二的用户就会撞到的产品 Bug**：每日题单曾经完全不看
+    `exam`，于是"数学二"的人会在「今日题单」里刷到概率论。
+    """
+
+    def test_01_exam_matches_follows_kp_wording(self):
+        self.assertTrue(exam_matches("all", "math2"), "`all` 是所有轨道都算")
+        self.assertTrue(exam_matches(None, "math2"), "没有考纲元数据 ⇒ 不排除")
+        self.assertTrue(exam_matches("", "math2"))
+        self.assertTrue(exam_matches("m1", "math1"))
+        self.assertFalse(exam_matches("m1", "math2"), "数一独有的考点不该进数二")
+        self.assertTrue(exam_matches("m1,m3", "math3"), "逗号分隔：m3 在列表里")
+        self.assertFalse(exam_matches("m1,m3", "math2"), "数二不含概率论（kp 写的是 m1,m3）")
+        self.assertTrue(exam_matches(" M3 ", "math3"), "大小写与空白都容忍")
+        # 也认缩写直接传进来（`m2`），与 track id 两个入口同一结果
+        self.assertTrue(exam_matches("m2", "math2"))
+
+    def test_02_filter_by_exam_keeps_unknown_kid(self):
+        rows = [{"id": "a", "kid": "k1"}, {"id": "b", "kid": "k2"},
+                {"id": "c", "kid": "k-missing"}]
+        kp = {"k1": {"exam": "all"}, "k2": {"exam": "m1,m3"}}
+        got = filter_by_exam(rows, kp, "math2")
+        self.assertEqual([r["id"] for r in got], ["a", "c"],
+                         "数二：`all` 留、`m1,m3` 走；kp 里查不到的题保留（不给没元数据的题判死刑）")
+        self.assertEqual([r["id"] for r in filter_by_exam(rows, kp, None)], ["a", "b", "c"],
+                         "不传轨道 ⇒ 原样返回（向后兼容）")
+
+    def test_03_filter_never_empties_a_mixed_pool_for_math1(self):
+        rows = [{"id": f"q{i}", "kid": f"k{i}"} for i in range(3)]
+        kp = {"k0": {"exam": "all"}, "k1": {"exam": "m1"}, "k2": {"exam": "m1,m3"}}
+        self.assertEqual(len(filter_by_exam(rows, kp, "math1")), 3, "数一拿到全部三类")
+        self.assertEqual(len(filter_by_exam(rows, kp, "math2")), 1, "数二只剩 all")
+        self.assertIn("math2", EXAM_TRACKS)
+
+    def test_04_pick_over_filtered_pool_still_respects_limit_and_uniqueness(self):
+        rows, kp = _pool(chapters=3, per_chapter=6)
+        for node in kp.values():
+            node["exam"] = "all"
+        kp[next(iter(kp))]["exam"] = "m1"
+        scoped = filter_by_exam(rows, kp, "math2")
+        got = pick(scoped, stats={}, kp=kp, limit=8, today=date(2026, 10, 8))
+        self.assertEqual(len(got), min(8, len(scoped)))
+        self.assertEqual(len({r["id"] for r in got}), len(got))
+        excluded = {r["id"] for r in rows} - {r["id"] for r in scoped}
+        self.assertFalse(excluded & {r["id"] for r in got}, "超纲的题一道都不许出现在题单里")
 
 
 if __name__ == "__main__":

@@ -45,6 +45,7 @@ from fastapi.responses import Response
 
 from bridge.middleware import JSON_CT, MalformedRequest, json_response
 from bridge.service import Bridge, UserScopedStore
+from core.picker import EXAM_TRACKS
 from core.store import ConflictError
 from contracts.answer_types import ErrorCode
 
@@ -141,11 +142,22 @@ def build_router(bridge: Bridge) -> APIRouter:
         user = principal.user
         blob = bridge.store.get_blob(user)
         with_answer = principal.identity == "browser"
+
+        # `?exam=math2`（**可选**）：按考试轨道收窄考纲（ADR-071）。
+        # 缺省 = 全范围（老调用方 / agent / 测试一行不用改）；认不出的值 **fail-closed 400**
+        # —— 静默退化成"不过滤"正是这个仓最恨的那类假绿（`difficulty=abc` 那次教训）。
+        query = parse_qs(request.url.query)
+        exam = (query.get("exam") or [""])[0].strip().lower() or None
+        if exam is not None and exam not in EXAM_TRACKS:
+            return json_response(HTTPStatus.BAD_REQUEST,
+                                 {"error": ErrorCode.MALFORMED_REQUEST.value,
+                                  "message": "exam 只能是 " + " / ".join(sorted(EXAM_TRACKS))})
+
         return json_response(HTTPStatus.OK, {
             "server_version": blob["server_version"],
             "daily": blob["data"].get("daily"),
             "plan": bridge.daily_plan_meta(user=user),
-            "questions": bridge.daily_questions(with_answer=with_answer, user=user),
+            "questions": bridge.daily_questions(with_answer=with_answer, user=user, exam=exam),
         })
 
     # ---------------------------------------------------------------- /api/kp

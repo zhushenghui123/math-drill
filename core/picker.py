@@ -14,7 +14,49 @@ from datetime import date
 #: 复习额度占每日题单的比例（错过的题回炉）；其余额度给"没做过"的题。
 REVIEW_RATIO = 0.25
 
-__all__ = ["REVIEW_RATIO", "pick", "chapter_of"]
+#: 考试轨道 → `kp.exam` 里用的缩写（与前端 `state/prefs.ts` 的 `TRACK_SHORT` 同一张表）。
+#: `kp.exam` 的写法是 `all` / `m1` / `m3` / `m1,m3` —— 逗号分隔的"这个考点属于哪几科"。
+EXAM_TRACKS: dict[str, str] = {"math1": "m1", "math2": "m2", "math3": "m3"}
+
+__all__ = [
+    "EXAM_TRACKS",
+    "REVIEW_RATIO",
+    "exam_matches",
+    "pick",
+    "chapter_of",
+]
+
+
+def exam_matches(exam: str | None, track: str) -> bool:
+    """这个考点在不在**这条考试轨道**的考纲里（口径与前端 `examMatches` 一字不差）。
+
+    - `exam` 为空 / `all` ⇒ 所有轨道都算（历史数据里大量 `all`，也是"没标考纲"的兜底）；
+    - 否则按逗号拆，看有没有 `track` 的缩写。
+
+    ⚠️ 这是**服务端**第一次按考纲过滤（ADR-071）：在此之前 `exam` 只在知识树页面被前端
+    过滤过 —— 于是选了「数学二」的人，每日题单里照样会冒出概率论。判断放这一层的原因：
+    题单是**服务端**排的，只有它知道"哪些题在这个考纲里"。
+    """
+    raw = (exam or "").strip().lower()
+    if not raw or raw == "all":
+        return True
+    short = EXAM_TRACKS.get(track) or track
+    return short in {part.strip() for part in raw.split(",")}
+
+
+def filter_by_exam(rows: list[dict], kp: dict, track: str | None) -> list[dict]:
+    """按考纲过滤题目行（`track` 为空 ⇒ 原样返回，**向后兼容**）。
+
+    查不到 `kid` 的题（kp 里没有）算"考纲未知" ⇒ **保留**（不给没有元数据的题判死刑）。
+    """
+    if not track:
+        return rows
+    out = []
+    for r in rows:
+        node = kp.get(r.get("kid") or "") or {}
+        if exam_matches(node.get("exam"), track):
+            out.append(r)
+    return out
 
 
 def _seed(today: date, salt: str) -> int:

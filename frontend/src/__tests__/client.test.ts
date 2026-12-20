@@ -205,3 +205,30 @@ describe('stripNonWritableSections', () => {
     expect(input).toHaveProperty('attempts')
   })
 })
+
+describe('ADR-071 · 每日题单的考纲参数（?exam=）', () => {
+  it('getDaily() 不带参数 ⇒ URL 里没有 exam（老调用方零改动）', async () => {
+    const urls: string[] = []
+    stubFetch(async (url) => {
+      urls.push(url)
+      return fakeResponse(200, { server_version: 1, daily: null, plan: null, questions: [] })
+    })
+    await api.getDaily()
+    expect(urls[0]).toBe('/api/daily')
+  })
+
+  it('getDaily("math2") ⇒ /api/daily?exam=math2', async () => {
+    const urls: string[] = []
+    stubFetch(async (url) => {
+      urls.push(url)
+      return fakeResponse(200, { server_version: 1, daily: null, plan: null, questions: [] })
+    })
+    await api.getDaily('math2')
+    expect(urls[0]).toBe('/api/daily?exam=math2')
+  })
+
+  it('queryKeys.daily(exam) 把轨道放进键里（换轨道必须重排，不能吃上一个轨道的缓存）', () => {
+    expect(queryKeys.daily('math1')).not.toEqual(queryKeys.daily('math2'))
+    expect(queryKeys.daily()).toEqual(['daily', null])
+  })
+})

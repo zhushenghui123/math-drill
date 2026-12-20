@@ -251,7 +251,7 @@ export function stripNonWritableSections(data: BlobData): BlobData {
  */
 export const queryKeys = {
   state: () => ['state'] as const,
-  daily: () => ['daily'] as const,
+  daily: (exam?: string) => ['daily', exam ?? null] as const,
   kp: () => ['kp'] as const,
   attempts: (q: AttemptsQuery = {}) => ['attempts', q.days ?? 30, q.limit ?? 200] as const,
   /**
@@ -314,8 +314,13 @@ export const api = {
   },
 
   // ---- /api/daily
-  getDaily(): Promise<DailyResponse> {
-    return request<DailyResponse>('GET', '/api/daily')
+  /**
+   * 当日题单。`exam`（可选）= 考试轨道（`math1|math2|math3`）—— 服务端按考纲收窄题池（ADR-071）。
+   * **不传 = 全范围**（老调用方与 agent 行为不变）。
+   */
+  getDaily(exam?: string): Promise<DailyResponse> {
+    const qs = exam ? `?exam=${encodeURIComponent(exam)}` : ''
+    return request<DailyResponse>('GET', `/api/daily${qs}`)
   },
 
   // ---- /api/judge

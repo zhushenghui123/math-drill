@@ -869,6 +869,65 @@ class AgentReadSurfaceCase(APITestCase):
         self.assertEqual(status, 400, body)
 
 
+class DailyExamScopeCase(ServerCase):
+    """`?exam=` —— 每日题单按考试轨道收窄考纲（ADR-071）。
+
+    复核点名的**第 1 天就会撞到的产品 Bug**：设置里选了「数学二」，今日题单照样推概率论。
+    这组用例把它钉死：数二拿不到 `m1,m3` 的考点题；数一拿得到；不传 `exam` 行为不变；
+    认不出的值 **fail-closed 400**（不是静默当"不过滤"）。
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.store.load_kp([
+            {"id": "c1n1", "title": "极限（全科）", "chapter": "第一章 函数、极限与连续",
+             "subject": "calculus", "exam": "all", "related": None},
+            {"id": "p1n1", "title": "随机事件（数一/数三）", "chapter": "第七章 随机事件",
+             "subject": "prob", "exam": "m1,m3", "related": None},
+        ])
+        # 再加一道概率题（原夹具那道 linalg 题的 kid=c1n1 已在库里）
+        self.store.load_questions([{"id": "prob.event.a", "kid": "p1n1", "type": "single",
+                                    "answer_type": "rational", "stem": "概率题",
+                                    "options": None, "answer": "1/2", "analysis": None,
+                                    "difficulty": 2, "source": "test"}])
+
+    def _qids(self, query: str) -> list[str]:
+        status, body, _ = _req(self.url("/api/daily" + query), cookie=self.cookie)
+        self.assertEqual(status, 200, body)
+        return [q["id"] for q in body["questions"]]
+
+    def test_50_math2_never_gets_probability(self) -> None:
+        self.assertIn("prob.event.a", self._qids(""), "不带 exam ⇒ 全范围（含概率题）")
+        self.assertIn("prob.event.a", self._qids("?exam=math1"), "数一含概率论")
+        self.assertNotIn("prob.event.a", self._qids("?exam=math2"),
+                         "★ 数二不该拿到 `m1,m3` 考点的题（复核点名的那个 Bug）")
+        self.assertEqual(self._qids("?exam=math2"), [QUESTION["id"]], "剩下的仍要照常出题")
+
+    def test_51_unknown_exam_is_400_not_silently_ignored(self) -> None:
+        status, body, _ = _req(self.url("/api/daily?exam=math9"), cookie=self.cookie)
+        self.assertEqual(status, 400, body)
+        self.assertEqual(body["error"], "malformed_request")
+        # 空串 = 未传（不是 400）—— query 串里 `?exam=` 常见于前端拼参数
+        status, _, _ = _req(self.url("/api/daily?exam="), cookie=self.cookie)
+        self.assertEqual(status, 200)
+
+    def test_52_exam_does_not_relax_the_answer_boundary(self) -> None:
+        """带 `exam` 时 agent 身份**仍然**拿不到 answer（答案分层没被新参数撬开）。"""
+        status, body, _ = _req(self.url("/api/daily?exam=math1"), bearer=self.bearer)
+        self.assertEqual(status, 200, body)
+        self.assertIsNone(body["questions"][0].get("answer"))
+
+    def test_53_plan_items_outside_the_syllabus_are_skipped(self) -> None:
+        """agent 排的题单里有超纲题 ⇒ 那道题**被跳过**（而不是塞给数二的人）。"""
+        today = date.today().isoformat()
+        self.store.put_daily_plan(day=today, user="owner", src="agent",
+                                  items=[{"qid": "prob.event.a"}, {"qid": QUESTION["id"]}])
+        qids = self._qids("?exam=math2")
+        self.assertEqual(qids, [QUESTION["id"]], "超纲的那道不进题单，另一道照排")
+        self.assertEqual(self._qids("?exam=math1"), ["prob.event.a", QUESTION["id"]],
+                         "数一两条都在（顺序即 plan 顺序）")
+
+
 class QBankSurfaceCase(ServerCase):
     """ADR-017：题库浏览走**模块路由** `/m/qbank/*`（不是新端点）。
 

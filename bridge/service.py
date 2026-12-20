@@ -41,7 +41,7 @@ from contracts.answer_types import ErrorCode
 from core.judge import JudgeError, judge
 from core.registry import Registry
 from core.store import Store
-from core.picker import pick as pick_daily
+from core.picker import filter_by_exam, pick as pick_daily
 
 
 class Bridge:
@@ -74,6 +74,10 @@ class Bridge:
             ctx, cookie_name=self.cfg.cookie_name, cookie_value=self.cookie_value,
             agent_value_=self.agent_value, user_of_agent_cred=self.store.user_of_agent_cred,
             owner_user=getattr(self.cfg, "owner_user", "owner"),
+            # ADR-071：顺手补透传。此前这里没传 ⇒ `Bridge._principal` 判出来的 Principal
+            # 永远 `admin=False`（只有走 `DrillGateMiddleware` 的那条路才带组）。
+            # 目前没有调用方读这个 `admin`，但"两条路判同一件事却给出不同答案"本身就是雷。
+            admin_group=getattr(self.cfg, "admin_group", "admins"),
         )
 
     def identity(self, ctx: AuthContext) -> str:
@@ -216,7 +220,7 @@ class Bridge:
         return q
 
     def daily_questions(self, limit: int = 8, *, with_answer: bool = True,
-                        user: str = "owner") -> list[dict]:
+                        user: str = "owner", exam: str | None = None) -> list[dict]:
         """当日题单：交给 `modules/picker` 选（按天确定 · 跨章铺开 · 先新后旧 · 错题回炉）。
 
         端点只做两件事：**取数**（练习池 + **该用户**的作答统计 + 考点表）与**包装**（`_question_json`）。
@@ -231,8 +235,17 @@ class Bridge:
         # ADR-026：`kp` 多取一个 `title` —— 题单里每道题要能把 kid 翻成**人话**（agent 认得出"哪几道是概率"）。
         # 走 `Store.list_kp()`（公开访问器）：**运行域不许碰 `store.conn`**（片 2 的机械护栏，
         # tests/test_dep_rules.py 的 `.conn` 静态扫描）。表小，一次给全。
-        kp = {r["id"]: {"chapter": r["chapter"], "subject": r["subject"], "title": r["title"]}
+        #
+        # ADR-071：`exam` 也带上 —— 考纲过滤要在**排题之前**做（见下）。
+        kp = {r["id"]: {"chapter": r["chapter"], "subject": r["subject"],
+                        "title": r["title"], "exam": r.get("exam")}
               for r in self.store.list_kp()}
+        # ADR-071：**按考纲收窄题池**（`exam` 为空 ⇒ 原样，向后兼容）。
+        # 为什么在这儿（服务端）而不是前端筛：题单是服务端排的，前端拿到 8 道再筛会剩 3 道；
+        # 而"数二的人每日题单里冒出概率论"就是这么来的（复核点名的第 1 天就会撞到的产品 Bug）。
+        rows = filter_by_exam(rows, kp, exam)
+        if not rows:
+            return []
         # ADR-026 修正：难度取**生效值**（agent 判定优先）—— 与题库页/控制台同一个口径。
         # 实测：`questions.difficulty` 原生列 6071/6120 为空、但 `agent_difficulty` 覆盖 6022 道；
         # 只看原生列 ⇒ 题单里 8/8 显示"难度没标"，而同一批题在题库页明明有难度（两处真值）。

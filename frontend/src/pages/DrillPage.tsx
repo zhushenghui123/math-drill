@@ -193,9 +193,10 @@ export default function DrillPage() {
   const session = useSessionAnswers()
   const prefs = usePrefs()
 
+  // ADR-071：同 TodayPage —— 考纲范围跟着 prefs 走，且进 queryKey（换轨道要重排）。
   const dailyQuery = useQuery({
-    queryKey: queryKeys.daily(),
-    queryFn: () => api.getDaily(),
+    queryKey: queryKeys.daily(prefs.examTrack),
+    queryFn: () => api.getDaily(prefs.examTrack),
     staleTime: 60_000,
   })
 
@@ -388,7 +389,7 @@ export default function DrillPage() {
   // ---- 离开本页才刷新题单/作答聚合（ADR-027：答题中不许重排）
   useEffect(
     () => () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.daily() })
+      void queryClient.invalidateQueries({ queryKey: ['daily'] })
       void queryClient.invalidateQueries({ queryKey: queryKeys.attemptsAll() })
     },
     [queryClient],

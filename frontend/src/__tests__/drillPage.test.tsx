@@ -33,6 +33,7 @@ import DrillPage from '../pages/DrillPage'
 import { renderWithProviders } from '../test/harness'
 import { makeBlob, makeDaily, makeQuestion } from '../test/fixtures'
 import { clearSessionAnswers } from '../state/sessionAnswers'
+import { setPrefs } from '../state/prefs'
 import type { DailySection } from '../state/blobSync'
 import { todayStr } from '../lib/dates'
 
@@ -428,5 +429,20 @@ describe('单题模式：`/drill?qid=…&any=1`（ADR-063）', () => {
     renderWithProviders(<DrillPage />, { route: '/drill?qid=lin.det.404&any=1' })
 
     expect(await screen.findByText(/这道题没拿到/)).toBeInTheDocument()
+  })
+})
+
+describe('ADR-071 · 考纲范围跟着本机 prefs 走', () => {
+  it('设置里选了「数学二」⇒ /api/daily 带 exam=math2（否则题单里会冒出概率论）', async () => {
+    setPrefs({ examTrack: 'math2' })
+    const question = makeQuestion({ id: 'q-exam', answerType: 'rational' })
+    mockApi.getState.mockResolvedValue(makeBlob([question.id]))
+    mockApi.getDaily.mockResolvedValue(makeDaily([question]))
+
+    renderWithProviders(<DrillPage />, { route: '/drill' })
+
+    await waitFor(() => expect(mockApi.getDaily).toHaveBeenCalled())
+    const firstCall = mockApi.getDaily.mock.calls[0] as unknown[] | undefined
+    expect(firstCall?.[0]).toBe('math2')
   })
 })

@@ -2953,3 +2953,55 @@ couchdb-for-ols / casdoor / math-drill）。
 
 unittest **366**（含新 2 条竞态回归）· coach pytest **702** · 契约 87/0/0 · refcheck 全绿 ·
 frontend `tsc` 干净 + vitest 635 + `build:prod`（自检通过）· plugin 33 · web 647。
+
+---
+
+## ADR-071 · `examTrack` 接进每日题单（考纲收窄）+ `Bridge._principal` 补 `admin_group`（2026-12-20，片 24）
+
+**背景**：独立验收点名的"**第 1 天就会撞到的产品 Bug**"—— 用户在设置里选「数学二」，
+`/api/daily` 照样给他推概率论。根因：`kp.exam`（`all` / `m1` / `m3` / `m1,m3`）**只有**知识树页面
+在前端用过（`state/prefs.ts::examMatches`），**题单是服务端排的，服务端一次都没看过这个字段**。
+
+### 决策 1 · 考纲过滤放服务端、题号聚合之前（`core/picker.py` + `bridge/service.py`）
+
+- `core/picker.exam_matches(exam, track)`：口径与前端 `examMatches` **一字不差**
+  （空 / `all` ⇒ 所有轨道；否则按逗号拆，看有没有缩写 `m1/m2/m3`）。`EXAM_TRACKS` 是那张映射表。
+- `core/picker.filter_by_exam(rows, kp, track)`：`track` 为空 ⇒ **原样返回**（向后兼容）；
+  查不到 `kid` 的题（kp 里没有）**保留** —— 不给没有考纲元数据的题判死刑。
+- `Bridge.daily_questions(..., exam=None)`：`kp` 多取一个 `exam` 字段，**排题之前**就 `filter_by_exam`
+  收窄题池。放服务端而不是前端筛的理由：前端拿到 8 道再筛可能剩 3 道，而"题单里不该有这道题"
+  是**排题语义**，不是展示语义。
+- **agent 排的题单同样受考纲约束**：`plan` 路径的 `by_id` 反查用的是**过滤后的池** ⇒
+  超纲的那道被跳过（不给"少数人"塞超纲题）。这条写进用例 `test_53_plan_items_outside_the_syllabus_are_skipped`。
+
+### 决策 2 · 入参是 `?exam=`（可选、fail-closed）
+
+- `GET /api/daily?exam=math1|math2|math3`（**可选**）。缺省 = 全范围 ⇒ **老调用方 / agent /
+  契约用例一行不用改**；认不出的值 ⇒ **400 `malformed_request`**（静默退化成"不过滤"是这个仓
+  最恨的那类假绿，`difficulty=abc` 那次教训）。空串 `?exam=` 视同未传（200）。
+- **响应体不加字段**：`exam` make 不进 body（`test_unified_server.py` 的
+  "adapter 与 HTTP 端点逐键相等"立刻会炸出来 —— 也确实炸了一次，删掉就对了）。
+- 前端：`api.getDaily(exam?)` → `/api/daily` 或 `/api/daily?exam=…`；
+  `queryKeys.daily(exam)` **把轨道放进 key**（换轨道必须重排，否则缓存里还是上一个轨道的题单）；
+  `TodayPage` / `DrillPage` 都传 `prefs.examTrack`；`invalidateQueries` 用前缀 `['daily']`。
+
+### 决策 3 · `Bridge._principal` 补 `admin_group`（顺手，复核的非阻塞洁癖）
+
+`Bridge._principal` 调 `resolve_principal` 时没传 `admin_group` ⇒ 这条路判出的 `Principal`
+永远 `admin=False`，而 `DrillGateMiddleware._principal` 那条路是带组的。今天没有调用方读这个
+`admin`，但"两条路判同一件事给出不同答案"本身就是雷 —— 现在两边同口径
+（`getattr(cfg, "admin_group", "admins")`）。
+
+### 门禁
+
+unittest **374**（+8：picker 4 条考纲口径 + `/api/daily` 4 条端点行为）· 契约 **87/0/0** ·
+refcheck 全绿 · frontend `tsc` 干净 + vitest **639**（+4：client 2 条 + DrillPage 1 条考纲传参，
+以及已有的 today 用例）· `build:prod` 自检通过 · plugin 33 · web 647。
+
+### 代价 / 待办
+
+- **DSH 工具（`math_drill_today` / `math_drill_pick`）拿不到考纲**：`examTrack` 现在是**本机偏好**
+  （`localStorage`），服务端不知道 agent 的用户选了哪一科 ⇒ 那两条工具仍按全范围出题。
+  要根治得把 `examTrack` 变成**服务端偏好**（`blob.settings` 是 `server_authoritative`，
+  得另开 ADR —— 那是写面改动，不塞进本片）。
+- 题库页（`/m/qbank/list`）仍未按考纲过滤 —— 那是"浏览"面，看得见超纲题是合理的（知识树也这么干）。
