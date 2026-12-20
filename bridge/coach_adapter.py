@@ -57,20 +57,30 @@ class InProcessMathDrillClient:
     """`MathDrillClient` 的进程内替身（同一套方法、同一套异常语义）。"""
 
     def __init__(self, bridge: Bridge, *, user: str = "owner") -> None:
-        #: 单租户：教练在部署里持有的本来就是 owner 的那把凭据
-        #: （ADR-021 之前是每人一把 `agent_creds`，教练侧只配了一把 —— owner 的）
+        #: ⚠️ `user` 现在只是**兜底**（ADR-064）。多租户下每次工具调用都要按
+        #: 「这一轮是谁发起的」切数据：`coach.run_context` 的 contextvar 在 Run
+        #: 的协程里设好，工具走到这里现取（并发两个用户各有各的 context）。
+        #: 取不到才回落到构造时的值 —— 那是单用户 / 测试 / 零配置的旧行为。
         self._bridge = bridge
         self._user = user or "owner"
+
+    def _current_user(self) -> str:
+        """这一轮的操作者（见 `coach/run_context.py`）。"""
+        try:
+            from coach.run_context import peek_user
+        except Exception:                     # noqa: BLE001 —— 独立部署不该因此起不来
+            return self._user
+        return peek_user() or self._user
 
     # ---------------------------------------------------------------- 底层
 
     def _ctx(self) -> UserScopedStore:
-        return UserScopedStore(self._bridge.store, self._user)
+        return UserScopedStore(self._bridge.store, self._current_user())
 
     def _rpc(self, key: str, rpc: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         """调一次模块 rpc（**与 HTTP 路由同一段语义**：`_user` 服务端覆写）。"""
         body = dict(payload)
-        body["_user"] = self._user
+        body["_user"] = self._current_user()
         out = self._bridge.registry.dispatch(key, rpc, body, ctx=self._ctx())
         return out if isinstance(out, dict) else {"result": out}
 
@@ -104,7 +114,8 @@ class InProcessMathDrillClient:
     # ---------------------------------------------------------------- 读（六个）
 
     async def state(self) -> dict[str, Any]:
-        return await self._call("state", lambda: self._bridge.store.get_blob(self._user))
+        user = self._current_user()          # 在提交线程池**之前**取（contextvar 不跨线程）
+        return await self._call("state", lambda: self._bridge.store.get_blob(user))
 
     async def kp(self) -> dict[str, Any]:
         return await self._call(
@@ -113,22 +124,25 @@ class InProcessMathDrillClient:
 
     async def attempts(self, days: int = 30) -> dict[str, Any]:
         # 与 HTTP 端点的默认 `limit=200` 对齐（`/api/attempts` 的默认值）
+        user = self._current_user()
         return await self._call(
             "attempts",
-            lambda: self._bridge.attempts_summary(days=days, limit=200, user=self._user),
+            lambda: self._bridge.attempts_summary(days=days, limit=200, user=user),
         )
 
     async def daily(self) -> dict[str, Any]:
         """当日题单 —— ★ `with_answer=False` **硬编码**（agent 身份，红线）。"""
 
+        user = self._current_user()
+
         def _read() -> dict[str, Any]:
             bridge = self._bridge
-            blob = bridge.store.get_blob(self._user)
+            blob = bridge.store.get_blob(user)
             return {
                 "server_version": blob["server_version"],
                 "daily": blob["data"].get("daily"),
-                "plan": bridge.daily_plan_meta(user=self._user),
-                "questions": bridge.daily_questions(with_answer=False, user=self._user),
+                "plan": bridge.daily_plan_meta(user=user),
+                "questions": bridge.daily_questions(with_answer=False, user=user),
             }
 
         return await self._call("daily", _read)
@@ -147,6 +161,16 @@ class InProcessMathDrillClient:
     async def set_difficulty(
         self, qid: str, difficulty: int, reason: str | None = None
     ) -> dict[str, Any]:
+        # ⚠️ 角色闸（ADR-064）：难度是**所有人共用**的题库属性（`agent_difficulty`
+        #    没有 user 列），所以只有管理员能改。普通用户（成员）走教练时**读**可以，
+        #    写会被挡在这里 —— 挡在适配器而不是工具层：工具层只是 schema，
+        #    换条路（脚本 / 别的客户端）就能绕。
+        from coach.run_context import is_admin
+
+        if not is_admin():
+            raise MathDrillApiError(
+                "只有管理员能改题库难度（403）：这个属性是所有人共用的，不属于个人设置。",
+            )
         return await self._call(
             "set_difficulty",
             lambda: self._rpc("modules/qbank", "set_difficulty", {

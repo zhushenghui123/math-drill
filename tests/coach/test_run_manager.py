@@ -49,7 +49,7 @@ async def env(tmp_path):
     mgr = RunManager(maker, bus, log, buf)
     sid = new_id("sess")
     async with maker() as s:
-        s.add(Session(id=sid, user_id="u", title="t", created_at=now_iso(), updated_at=now_iso()))
+        s.add(Session(id=sid, user_id="owner", title="t", created_at=now_iso(), updated_at=now_iso()))
         await s.commit()
     try:
         yield {"maker": maker, "bus": bus, "log": log, "mgr": mgr, "sid": sid, "buf": buf}
@@ -105,7 +105,7 @@ async def test_different_sessions_do_not_conflict(env):
     """跨 session 并发 —— 这是 v1 全局 _ASK_LOCK 剥夺的能力。"""
     sid2 = new_id("sess")
     async with env["maker"]() as s:
-        s.add(Session(id=sid2, user_id="u", title="t2", created_at=now_iso(), updated_at=now_iso()))
+        s.add(Session(id=sid2, user_id="owner", title="t2", created_at=now_iso(), updated_at=now_iso()))
         await s.commit()
 
     h1 = await env["mgr"].create_run(env["sid"], "A")

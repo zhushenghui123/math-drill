@@ -65,7 +65,7 @@ async def env(tmp_path):
     async with maker() as s:
         s.add(
             Session(
-                id=sid, user_id="u", title="t", created_at=now_iso(), updated_at=now_iso()
+                id=sid, user_id="owner", title="t", created_at=now_iso(), updated_at=now_iso()
             )
         )
         await s.commit()
@@ -350,7 +350,7 @@ async def test_approval_of_another_run_is_not_found(env):
     async with env["maker"]() as s:
         s.add(
             Session(
-                id=sid2, user_id="u", title="t2", created_at=now_iso(), updated_at=now_iso()
+                id=sid2, user_id="owner", title="t2", created_at=now_iso(), updated_at=now_iso()
             )
         )
         await s.commit()

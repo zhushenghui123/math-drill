@@ -39,7 +39,7 @@ import contextlib
 import json
 from collections.abc import AsyncIterator
 import os
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 from http.cookies import SimpleCookie
 from urllib.parse import urlsplit
 
@@ -47,7 +47,7 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -61,12 +61,15 @@ from coach.auth import (
     cookie_matches,
     cookie_value,
     looks_like_https,
+    ProxyPolicy,
+    proxy_actor,
     proxy_user_verdict,
     tokens_match,
 )
 from coach.logging_setup import RequestContextMiddleware
 from coach.events import (
     ActiveRunBuffer,
+    Event,
     EventBus,
     EventLog,
     is_heartbeat,
@@ -86,6 +89,7 @@ from coach.models import (
     new_id,
     now_iso,
 )
+from coach.run_context import run_as
 from coach.run_manager import (
     AlreadyResolved,
     NotFound,
@@ -462,6 +466,35 @@ def _proxy_user_verdict(values: list[str] | None, required: str) -> int | None:
     return proxy_user_verdict(values, required)
 
 
+def _actor_from_headers(request: Request) -> str:
+    """**本次请求的操作者**（多租户的 user id）—— 仅在该请求已通过鉴权后调用。
+
+    · 反代多用户模式：`Remote-User` → `state.actor_of()`（`zhu` → `owner`）
+    · 口令模式 / 本机零配置：`owner`（历史数据都挂在它名下）
+    """
+    state_obj = request.app.state.s
+    policy = state_obj.proxy_policy
+    if policy is not None:
+        verdict, remote = proxy_actor(request.headers.getlist(PROXY_USER_HEADER), policy)
+        if verdict is not None or remote is None:
+            # 走到这里说明依赖顺序出错了（`_require_auth` 先跑）。fail-closed。
+            raise HTTPException(status_code=verdict or 401, detail="代理身份不符")
+        return state_obj.actor_of(remote)
+    return getattr(state_obj, "default_user", "owner")
+
+
+def _actor_is_admin(request: Request) -> bool:
+    """本次请求的操作者是不是管理员（`state.proxy_policy.admins`；口令/零配置模式恒真）。"""
+    state_obj = request.app.state.s
+    policy = state_obj.proxy_policy
+    if policy is None:
+        return True
+    verdict, remote = proxy_actor(request.headers.getlist(PROXY_USER_HEADER), policy)
+    if verdict is not None or remote is None:
+        return False
+    return policy.is_admin(remote)
+
+
 def _auth_verdict(request: Request) -> int | None:
     """**唯一的鉴权判据**（`None` = 放行；`401` = 没带凭据；`403` = 不是这个人）。
 
@@ -478,9 +511,10 @@ def _auth_verdict(request: Request) -> int | None:
     Cookie 里放的是 HMAC 摘要，**不是**口令原文（见 `auth.cookie_value`）。
     """
     state_obj = request.app.state.s
-    required = getattr(state_obj, "require_proxy_user", None)
-    if required is not None:
-        return _proxy_user_verdict(request.headers.getlist(PROXY_USER_HEADER), required)
+    policy = getattr(state_obj, "proxy_policy", None)
+    if policy is not None:
+        verdict, _remote = proxy_actor(request.headers.getlist(PROXY_USER_HEADER), policy)
+        return verdict
     token = getattr(state_obj, "access_token", None)
     if token is None:
         return None
@@ -520,6 +554,48 @@ async def _require_auth(request: Request) -> None:
         detail="需要访问口令",
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+
+async def _actor_guard(request: Request, _: None = Depends(_require_auth)) -> str:
+    """多租户的操作者（`Depends(_actor_guard)`）。**必须先过 `_require_auth`**。
+
+    把它做成依赖而不是在路由体里现算：写端点用 `dependencies=_PROTECTED_WRITE`
+    做闸，读端点用 `dependencies=_PROTECTED` —— 两者都要拿到 actor 才能作用域化，
+    而"谁先谁后"由 FastAPI 的依赖图保证（`_actor_guard` 依赖 `_require_auth`）。
+    """
+    return _actor_from_headers(request)
+
+
+async def _owned_session(s, sid: str, actor: str):  # noqa: ANN001, ANN202
+    """按 `sid + user_id` 取会话；不属于我 / 不存在 ⇒ 同一个 404（不区分）。"""
+    row = (
+        await s.execute(
+            select(Session).where(Session.id == sid, Session.user_id == actor)
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(404, "会话不存在")
+    return row
+
+
+async def _assert_run_owned(sid: str, rid: str, actor: str) -> None:
+    """`rid` 属于我的会话吗？不属于 ⇒ 404（与"rid 不存在"同体同文）。
+
+    ⚠️ Run 级端点（审批 / 取消 / 事件流）走的是 `RunManager` 的**内存 + 数据库**
+    路径，那里没有 user 概念（Run 归属在 `sessions.user_id` 上）。所以作用域
+    必须在**进 manager 之前**由这里判 —— 否则 alice 猜到一个 run_id 就能取消
+    别人的生成、批准别人的写操作（ADR-064）。
+    """
+    async with state.maker() as s:
+        owned = (
+            await s.execute(
+                select(Run.id)
+                .join(Session, Run.session_id == Session.id)
+                .where(Run.id == rid, Session.user_id == actor)
+            )
+        ).scalar_one_or_none()
+    if owned is None:
+        raise HTTPException(404, "会话不存在")
 
 
 class LoginBody(BaseModel):
@@ -577,6 +653,8 @@ class AppState:
         extra_http_clients: list[httpx.AsyncClient] | None = None,
         access_token: str | None = None,
         require_proxy_user: str | None = None,
+        proxy_policy: ProxyPolicy | None = None,
+        user_map: Callable[[str], str] | None = None,
     ) -> None:
         self.maker = maker
         self.bus = bus
@@ -659,6 +737,25 @@ class AppState:
         # （`users` 组），而教练握着 owner 的研数 Bearer、`v2.db` 也是单租户。
         # "反代放行了"不等于"进来的人是 owner"。
         self.require_proxy_user: str | None = require_proxy_user
+        # 多用户反代策略（ADR-064）。`None` 且 `require_proxy_user` 非空时按旧的单人闸推导。
+        self._proxy_policy: ProxyPolicy | None = proxy_policy
+        # `Remote-User` → bridge 侧 user id 的映射（管理员 `zhu` → `owner`，
+        # 由 `bridge/api.py` 注入；单进程里两边必须用同一套 user id，否则
+        # 教练读到的与研数写回的会落在**两个不同的人**名下）。默认恒等。
+        self.user_map = user_map or (lambda name: name)
+
+    @property
+    def proxy_policy(self) -> ProxyPolicy | None:
+        """反代身份策略；旧的单人闸 `require_proxy_user` 等价于"白名单只有他、他也是管理员"。"""
+        if self._proxy_policy is not None:
+            return self._proxy_policy
+        if self.require_proxy_user is not None:
+            return ProxyPolicy(frozenset({self.require_proxy_user}), frozenset({self.require_proxy_user}))
+        return None
+
+    def actor_of(self, remote_user: str) -> str:
+        """`Remote-User` → bridge 侧 user id（`zhu` → `owner`）。"""
+        return self.user_map(remote_user)
 
 
 #: 免鉴权的 `/api` 路径（登录门本身）。
@@ -724,9 +821,9 @@ class AccessGateMiddleware:
             raise RuntimeError("AccessGateMiddleware 没有拿到 AppState，拒绝放行")
         # ⚠️ 反代用户模式**先**判（两模式互斥，启动期已拦住同时配置）：
         #    这条分支下 token 必然是 None，走下面的 token 分支会无条件放行。
-        required = getattr(state_obj, "require_proxy_user", None)
-        if required is not None:
-            verdict = _scope_proxy_verdict(scope, required)
+        policy = getattr(state_obj, "proxy_policy", None)
+        if policy is not None:
+            verdict = _scope_proxy_verdict(scope, policy)
             if verdict is None:
                 await self.app(scope, receive, send)
                 return
@@ -789,13 +886,14 @@ def _scope_authenticated(scope: Any, token: str) -> bool:
     return _credentials_ok(auth_header, cookie_header, token)
 
 
-def _scope_proxy_verdict(scope: Any, required: str) -> int | None:
+def _scope_proxy_verdict(scope: Any, policy: ProxyPolicy) -> int | None:
     """纯 ASGI 场景下的 `Remote-User` 判据（收全部同名头，交给 auth 那唯一一处判）。"""
     values: list[str] = []
     for raw_name, raw_value in scope.get("headers") or []:
         if raw_name.decode("latin-1").lower() == PROXY_USER_HEADER:
             values.append(raw_value.decode("latin-1"))
-    return proxy_user_verdict(values, required)
+    verdict, _remote = proxy_actor(values, policy)
+    return verdict
 
 
 async def _send_gate_error(send: Any, status: int) -> None:
@@ -886,7 +984,9 @@ def create_app(state: AppState) -> FastAPI:
             "auth_required": state.access_token is not None,
             "authenticated": _is_authenticated(request),
         }
-        if state.require_proxy_user is not None:
+        # ⚠️ ADR-064：判据从 `require_proxy_user` 改成 `proxy_policy`（多用户那一档
+        #    可能只设了 `V2_PROXY_USERS`/`V2_ADMIN_USERS`，`require_proxy_user` 是 None）。
+        if state.proxy_policy is not None:
             payload["proxy_user_required"] = True
         return payload
 
@@ -935,11 +1035,15 @@ def create_app(state: AppState) -> FastAPI:
         response_model=SessionOut,
         dependencies=_PROTECTED_WRITE,
     )
-    async def create_session(body: CreateSessionBody) -> SessionOut:
+    async def create_session(
+        body: CreateSessionBody, actor: str = Depends(_actor_guard)
+    ) -> SessionOut:
         sid = new_id("sess")
         ts = now_iso()
         async with state.maker() as s:
-            s.add(Session(id=sid, user_id="local", title=body.title, created_at=ts, updated_at=ts))
+            # ⚠️ 以前这里写死 `user_id="local"`（单租户）。现在按**发起者**落库 ——
+            #    这张表从第一天就有这一列（models.py 里就写着"为多租户留扩展位"）。
+            s.add(Session(id=sid, user_id=actor, title=body.title, created_at=ts, updated_at=ts))
             await s.commit()
         return SessionOut(id=sid, title=body.title, created_at=ts, updated_at=ts)
 
@@ -948,14 +1052,24 @@ def create_app(state: AppState) -> FastAPI:
         response_model=list[MessageOut],
         dependencies=_PROTECTED,
     )
-    async def list_messages(sid: str, after_seq: int = Query(default=0, ge=0)) -> list[MessageOut]:
+    async def list_messages(
+        sid: str,
+        after_seq: int = Query(default=0, ge=0),
+        actor: str = Depends(_actor_guard),
+    ) -> list[MessageOut]:
         """读历史。服务端是唯一来源。
 
         `after_seq` 让长会话可以增量拉 —— 不是性能优化，
         是**让"客户端不需要拿全量"这件事成为可能**。
         """
         async with state.maker() as s:
-            exists = (await s.execute(select(Session.id).where(Session.id == sid))).scalar_one_or_none()
+            # ⚠️ 作用域在这里（ADR-064）：**别人的会话与不存在同体同文（404）**——
+            #    区分了就成了探测口（"这个 sid 存在吗"）。
+            exists = (
+                await s.execute(
+                    select(Session.id).where(Session.id == sid, Session.user_id == actor)
+                )
+            ).scalar_one_or_none()
             if exists is None:
                 raise HTTPException(404, "会话不存在")
             rows = (
@@ -995,7 +1109,7 @@ def create_app(state: AppState) -> FastAPI:
         response_model=list[AttemptOut],
         dependencies=_PROTECTED,
     )
-    async def list_attempts(sid: str) -> list[AttemptOut]:
+    async def list_attempts(sid: str, actor: str = Depends(_actor_guard)) -> list[AttemptOut]:
         """列出该会话所有未成功的尝试，按写入时间正序。
 
         ## 为什么前端需要它
@@ -1017,7 +1131,9 @@ def create_app(state: AppState) -> FastAPI:
         """
         async with state.maker() as s:
             row = (
-                await s.execute(select(Session).where(Session.id == sid))
+                await s.execute(
+                    select(Session).where(Session.id == sid, Session.user_id == actor)
+                )
             ).scalar_one_or_none()
             if row is None:
                 raise HTTPException(404, "会话不存在")
@@ -1059,15 +1175,22 @@ def create_app(state: AppState) -> FastAPI:
         response_model=list[SessionOut],
         dependencies=_PROTECTED,
     )
-    async def list_sessions() -> list[SessionOut]:
-        """列出全部会话，按 `updated_at` 倒序。
+    async def list_sessions(actor: str = Depends(_actor_guard)) -> list[SessionOut]:
+        """列出**我的**会话，按 `updated_at` 倒序。
 
         倒序是契约而不是习惯：侧栏直接渲染，前端不做二次排序。
         `updated_at` 在提交消息、改标题、Run 收尾时都会推进。
+
+        ⚠️ ADR-064：`WHERE user_id = 我` —— 复核回件实测过：这条查询原来**一条**
+        `user_id` 条件都没有，第 2 个用户登录会直接看到别人全部对话。
         """
         async with state.maker() as s:
             rows = (
-                await s.execute(select(Session).order_by(Session.updated_at.desc()))
+                await s.execute(
+                    select(Session)
+                    .where(Session.user_id == actor)
+                    .order_by(Session.updated_at.desc())
+                )
             ).scalars().all()
         return [
             SessionOut(id=r.id, title=r.title, created_at=r.created_at, updated_at=r.updated_at)
@@ -1079,11 +1202,13 @@ def create_app(state: AppState) -> FastAPI:
         response_model=SessionDetailOut,
         dependencies=_PROTECTED,
     )
-    async def get_session(sid: str) -> SessionDetailOut:
+    async def get_session(sid: str, actor: str = Depends(_actor_guard)) -> SessionDetailOut:
         """会话详情，含 `active_run_id`。"""
         async with state.maker() as s:
             row = (
-                await s.execute(select(Session).where(Session.id == sid))
+                await s.execute(
+                    select(Session).where(Session.id == sid, Session.user_id == actor)
+                )
             ).scalar_one_or_none()
             if row is None:
                 raise HTTPException(404, "会话不存在")
@@ -1105,11 +1230,15 @@ def create_app(state: AppState) -> FastAPI:
         response_model=SessionOut,
         dependencies=_PROTECTED_WRITE,
     )
-    async def patch_session(sid: str, body: PatchSessionBody) -> SessionOut:
+    async def patch_session(
+        sid: str, body: PatchSessionBody, actor: str = Depends(_actor_guard)
+    ) -> SessionOut:
         """改标题。推进 `updated_at` —— 否则侧栏排序不会把它顶上去。"""
         async with state.maker() as s:
             row = (
-                await s.execute(select(Session).where(Session.id == sid))
+                await s.execute(
+                    select(Session).where(Session.id == sid, Session.user_id == actor)
+                )
             ).scalar_one_or_none()
             if row is None:
                 raise HTTPException(404, "会话不存在")
@@ -1125,7 +1254,7 @@ def create_app(state: AppState) -> FastAPI:
         status_code=204,
         dependencies=_PROTECTED_WRITE,
     )
-    async def delete_session(sid: str) -> Response:
+    async def delete_session(sid: str, actor: str = Depends(_actor_guard)) -> Response:
         """删除会话（级联清空消息/事件/尝试）。
 
         ## 为什么有活跃 Run 时必须 409
@@ -1160,7 +1289,9 @@ def create_app(state: AppState) -> FastAPI:
         # "查到的没有活跃 Run"在锁释放之前一直是事实。
         async with write_txn(state.maker) as s:
             row = (
-                await s.execute(select(Session).where(Session.id == sid))
+                await s.execute(
+                    select(Session).where(Session.id == sid, Session.user_id == actor)
+                )
             ).scalar_one_or_none()
             if row is None:
                 raise HTTPException(404, "会话不存在")
@@ -1184,12 +1315,19 @@ def create_app(state: AppState) -> FastAPI:
         status_code=202,
         dependencies=_PROTECTED_WRITE,
     )
-    async def create_run(sid: str, body: CreateRunBody) -> RunOut:
+    async def create_run(
+        sid: str,
+        body: CreateRunBody,
+        request: Request,
+        actor: str = Depends(_actor_guard),
+    ) -> RunOut:
         """提交一条指令，**立刻返回 run_id**，不等它跑完。
 
         这是"托管 Run"的全部含义：HTTP 请求的生命周期与 Agent 执行的
         生命周期解耦。客户端拿到 run_id 后去订阅事件流。
         """
+        async with state.maker() as s:
+            await _owned_session(s, sid, actor)      # 别人的会话 ⇒ 404（ADR-064）
         try:
             handle = await state.manager.create_run(sid, body.text)
         except SessionNotFoundError:
@@ -1233,7 +1371,11 @@ def create_app(state: AppState) -> FastAPI:
             # 关掉会把其他正在跑的 Run 一起打断（它们的 httpx 调用
             # 会抛 `RuntimeError: Cannot send a request, as the client
             # has been closed`）。真正的关闭在 `main.py` 的 lifespan 里。
-            await run_loop(deps, handle.run_id, sid, handle.token)
+            # ⚠️ `run_as(actor)`：这一轮的工具调用要按**发起者**读/写研数
+            #    （`coach.run_context` 的 contextvar；每个 task 一份 context，
+            #    所以并发的两个用户不会互相串）。ADR-064。
+            with run_as(actor, admin=_actor_is_admin(request)):
+                await run_loop(deps, handle.run_id, sid, handle.token)
 
         handle.task = asyncio.create_task(run_in_background(state.manager, handle, body_run))
         return RunOut(
@@ -1251,7 +1393,10 @@ def create_app(state: AppState) -> FastAPI:
         dependencies=_PROTECTED_WRITE,
     )
     async def decide_approval(
-        rid: str, aid: str, body: ApprovalDecisionBody
+        rid: str,
+        aid: str,
+        body: ApprovalDecisionBody,
+        actor: str = Depends(_actor_guard),
     ) -> ApprovalResolvedOut:
         """兑现一次审批。**202 立刻返回**，不等工具跑。
 
@@ -1262,6 +1407,16 @@ def create_app(state: AppState) -> FastAPI:
             approval_voided   "这轮已经结束了，待决审批已作废"
             run_not_waiting   "这轮已经不在等审批了"（非法组合，理论上不该出现）
         """
+        async with state.maker() as s:
+            owned = (
+                await s.execute(
+                    select(Run.id)
+                    .join(Session, Run.session_id == Session.id)
+                    .where(Run.id == rid, Session.user_id == actor)
+                )
+            ).scalar_one_or_none()
+        if owned is None:
+            raise HTTPException(404, "会话不存在")     # 别人的 Run ⇒ 与不存在同体同文
         outcome = "allowed-once" if body.decision == "allow" else "rejected"
         try:
             result = await state.manager.resolve_approval(
@@ -1293,12 +1448,22 @@ def create_app(state: AppState) -> FastAPI:
         "/api/runs/{rid}/cancel",
         dependencies=_PROTECTED_WRITE,
     )
-    async def cancel_run(rid: str) -> dict[str, Any]:
+    async def cancel_run(rid: str, actor: str = Depends(_actor_guard)) -> dict[str, Any]:
         """取消。**协作式**：只发信号，不砍任务。
 
         返回 `signalled` —— False 表示这条 Run 已经不在活跃状态
         （可能刚好自然结束了）。此时**不要**报错：那是一次正常竞态。
         """
+        async with state.maker() as s:
+            owned = (
+                await s.execute(
+                    select(Run.id)
+                    .join(Session, Run.session_id == Session.id)
+                    .where(Run.id == rid, Session.user_id == actor)
+                )
+            ).scalar_one_or_none()
+        if owned is None:
+            raise HTTPException(404, "会话不存在")
         signalled = await state.manager.cancel(rid)
         return {"run_id": rid, "signalled": signalled}
 
@@ -1312,6 +1477,7 @@ def create_app(state: AppState) -> FastAPI:
         rid: str,
         request: Request,
         after: int = Query(default=0, ge=0),
+        actor: str = Depends(_actor_guard),
     ) -> StreamingResponse:
         """订阅事件流。`after=N` 是续播的关键。
 
@@ -1327,7 +1493,27 @@ def create_app(state: AppState) -> FastAPI:
         `stream_snapshot`（来自内存 ActiveRunBuffer），再接实时 delta。
         """
 
+        async with state.maker() as s:
+            owned = (
+                await s.execute(
+                    select(Run.id)
+                    .join(Session, Run.session_id == Session.id)
+                    .where(Run.id == rid, Session.user_id == actor)
+                )
+            ).scalar_one_or_none()
+
         async def gen() -> AsyncIterator[bytes]:
+            if owned is None:
+                # 别人的 Run 与不存在的 Run **同一条路**：都回"不认识这一轮"的收尾帧。
+                # 不 404 —— 这条端点的既有契约是「未知 run 明确收尾、不许静默挂住」，
+                # 而且 404 会让"这个 run_id 存在吗"变成一个可探测的问题（ADR-064）。
+                yield Event(
+                    type="run_finished",
+                    data={"reason": "run_not_found", "status": None},
+                    seq=after,
+                    run_id=rid,
+                ).to_sse().encode()
+                return
             # ---- 半成品快照由 replay_then_live 自己发 ----
             #
             # ⚠️ 这里曾经有一段"先 snapshot 再进 replay_then_live"的代码，
@@ -1480,6 +1666,16 @@ async def build_state(
         #    集体报"连接线程泄漏"。
         await engine.dispose()
         raise
+    # ---- 单租户时期的会话归属（ADR-064）----
+    #
+    # `create_session` 以前把 `user_id` 写死成 `"local"`。多租户上线后那些行是
+    # **孤儿**：所有查询都按 `user_id == actor` 作用域，连 owner 自己也看不见
+    # 自己 2026-12-20 之前的对话。启动时一次性收纳到 `owner`（历史数据的归属人）。
+    # 幂等（只动 `local` 那批）；`UPDATE` 走同一个 `BEGIN IMMEDIATE` 写事务。
+    async with engine.begin() as _conn:
+        await _conn.execute(
+            text("UPDATE sessions SET user_id = 'owner' WHERE user_id = 'local'")
+        )
     maker = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
     bus = EventBus()
     log = EventLog(maker, bus)

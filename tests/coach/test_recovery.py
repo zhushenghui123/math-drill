@@ -58,7 +58,7 @@ async def state(tmp_path):
 async def _mk_session(state: AppState) -> str:
     sid = new_id("sess")
     async with state.maker() as s:
-        s.add(Session(id=sid, user_id="u", title="t", created_at=now_iso(), updated_at=now_iso()))
+        s.add(Session(id=sid, user_id="owner", title="t", created_at=now_iso(), updated_at=now_iso()))
         await s.commit()
     return sid
 

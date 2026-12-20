@@ -426,6 +426,7 @@ math-drill/
 │       ├── test_lifespan.py       # 优雅关闭 / 连接线程归零
 │       ├── test_math_tools.py     # 研数 8 工具客户端
 │       ├── test_sympy_tool.py     # math_verify 隔离子进程
+│       ├── test_multitenant.py    # 多租户隔离（ADR-064）：跨用户 404 / 角色闸 / 老行收纳 / 工具上下文
 │       ├── test_context_budget.py # 预算门控 / pairing / tiktoken 降级
 │       ├── test_models.py         # 数据模型与不变量
 │       ├── test_tools.py          # registry / 工具调用
@@ -754,7 +755,8 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │                                  #   进程内与研数说话的唯一通道 = `bridge/coach_adapter.py`（桥在 bridge 侧）
 │   ├── api.py                     # FastAPI 应用：HTTP/SSE 契约（create_app / AppState；sessions/runs/events/approvals/meta + /healthz）
 │   ├── main.py                    # 教练**独立**进程入口（`python -m coach.main`，8770）；上线形态是单进程（见 bridge/api.py）
-│   ├── auth.py                    # 身份闸：口令 Bearer / `v2_session` cookie / 反代 `Remote-User` 白名单（check_auth_config / check_bind_safety）
+│   ├── auth.py                    # 身份闸：口令 Bearer / `v2_session` cookie / 反代 `Remote-User`（单人闸 + **多用户 `ProxyPolicy`**：V2_PROXY_USERS/V2_ADMIN_USERS，ADR-064）
+│   ├── run_context.py             # 这一轮的操作者 + 角色（contextvar：`run_as(user, admin=)` —— 多租户下工具按发起者读写）
 │   ├── models.py                  # 六张表（sessions/messages/runs/run_events/approvals/attempts）+ PRAGMA + 单活唯一索引
 │   ├── migrations.py              # 教练库的显式版本 + 幂等 + 启动期 fail-closed 自检
 │   ├── txn.py                     # write_txn：写事务边界（跨 await 不持事务）
@@ -778,7 +780,7 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │       ├── fake_math_drill.py     # 假研数（MockTransport；评测永不打真服务）
 │       ├── cases.json             # 30 条**合成**用例（题号 eval_001..eval_030）
 │       └── __init__.py
-├── tests/                         # 跨域与内核测试（unittest；**19 个 .py** —— 全部列出，不留"8/19"这种账）
+├── tests/                         # 跨域与内核测试（unittest；**25 个 .py** —— 全部列出，不留"8/19"这种账）
 │   ├── test_exact.py              # 原型迁移后落此（T0.5）
 │   ├── test_judge.py              # [T1] 10 例回归 + 6 例边界 + 性质测试
 │   ├── test_store.py              # [T2] 存储内核（片 2 加固后 302 项里的主体：连接/并发/写事务/blob 路径/v9 五列/自检）
@@ -794,8 +796,10 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │   ├── test_daily_plan.py         # agent 排的题单优先（ADR-027）+ `UserScopedStore` 的按人注入
 │   ├── test_wrong_filter_behavior.py  # 「做过但从没做对过」的口径（含三态 pending 不算错）
 │   ├── test_agent_creds.py        # 每人一把 agent 凭据（schema v6 / 重登轮换 / 桶键按凭据分）
+│   ├── test_coach_adapter_user.py # 进程内适配器按 Run 的操作者切数据（ADR-064）+ 跨用户写只给管理员
 │   ├── test_kp_parse.py           # 考点表解析（data-knowledge.js → kp 行）
 │   ├── test_backup_check.py       # deploy/backup_check.sh 的验收口径
+│   ├── test_gate_auth.py          # 闸门鉴权（限速先于鉴权 / 环回校验 / 403 次序）
 │   ├── test_go_redirect.py        # deploy/dsh-math/go-redirect.py（一键入口，零鉴权但那页只有 token 链接）
 │   ├── test_log_redaction.py      # ★ 访问日志**不得出现 query 串**（单元 + **端到端**：真服务 + 真日志流，token 一字不进）
 │   ├── test_unified_server.py     # ★ 片 5 单进程集成：适配器与 HTTP 同构 · 答案隔离（遍历 registry 工具）· SSE 不吞流 · SIGTERM 优雅停机
@@ -1002,7 +1006,7 @@ math.zhu2006.xyz {
 | **访问 token** | **`/etc/math-drill/token`**（`chmod 600`，属主 `math-drill`） | ⛔ **绝不入仓**（H7） | 路径经 systemd `Environment=MATH_DRILL_TOKEN_FILE=...` 注入；**文件缺失或为空 → 进程拒绝启动**（不设默认 token） |
 | **LLM key** | 客户端 localStorage（用户自持）；**教练侧**的上游 key = `V2_API_KEY`，落 `/etc/math-drill/coach.env`（600，由 systemd `EnvironmentFile` 注入） | ⛔ 绝不入仓 | 研数侧服务端不代理、不存储（`explain_llm` 红线）；教练侧只在进程内作上游鉴权头，**不打印、不进日志**（`V2_*` 契约与独立进程时代一字未改） |
 | **教练库** | **`<data_dir>/coach.db`**（与 `math-drill.db` **两个文件**） | ⛔ 绝不入仓（`*.db` 在 .gitignore） | 两域各有自己的迁移账本（`PRAGMA user_version` vs `schema_version`）与并发假设 ⇒ 不共表、不共版本号（ADR-061） |
-| **教练的身份闸** | `V2_REQUIRE_PROXY_USER=<管理员名>`（**必须配**）+ `V2_ALLOWED_ORIGINS=https://<域名>` | ✅ 键值**非机密**（用户名/域名），随 systemd 单元入仓 | 只认 Authelia 注入的 `Remote-User`；与 `V2_ACCESS_TOKEN` **启动期互斥**；不配就退回"本机零配置"（只剩 Caddy 一道门）——所以生产**必须**配（ADR-057/061） |
+| **教练的身份闸** | **多用户**：`V2_PROXY_USERS=*`（或白名单）+ `V2_ADMIN_USERS=zhu` + `V2_ALLOWED_ORIGINS=https://<域名>`；旧的单人闸 `V2_REQUIRE_PROXY_USER=<名>` 仍成立（与 `V2_PROXY_USERS` 同时设 ⇒ 拒启） | ✅ 键值**非机密**（用户名/域名），随 systemd 单元入仓 | 只认 Authelia 注入的 `Remote-User`；与 `V2_ACCESS_TOKEN` **启动期互斥**；不配就退回"本机零配置"（只剩 Caddy 一道门）——所以生产**必须**配（ADR-057/061/064）。**多用户**：`V2_PROXY_USERS=*` 放行任意已认证用户、`V2_ADMIN_USERS` 定管理员；教练所有查询按 `user_id` 作用域（ADR-064） |
 
 `config/server.toml` 字段（契约，实现按此读）：
 

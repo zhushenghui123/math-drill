@@ -1209,3 +1209,48 @@ class CoachFaceAndPerUserBucketCase(ServerCase):
 
         keys = self.bridge.limiter.api_bucket_ids()
         self.assertTrue(any(k.startswith("coach:") for k in keys), keys)
+
+
+class RoleGateCase(ServerCase):
+    """角色闸（ADR-064）：**跨用户**写只有管理员能调，个人写不受影响。
+
+    判据都是行为：同一个 `POST /m/qbank/set_difficulty`，`Remote-User` 换个人就 403。
+    管理员 = `owner`（`zhu` 经 `owner_user` 映射过来，`Principal.admin=True`）。
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.store.load_kp([{"id": "c1n1", "title": "数列极限的定义",
+                             "chapter": "第一章 函数、极限与连续", "subject": "calculus",
+                             "exam": "all", "related": None}])
+
+    def test_54_difficulty_write_is_admin_only(self) -> None:
+        body = {"qid": QUESTION["id"], "difficulty": 4, "reason": "role-gate", "src": "test"}
+        # 普通成员（边缘身份 alice）→ 403，且**没有**写库
+        status, out, _ = _req(self.url("/m/qbank/set_difficulty"), method="POST",
+                              body=body, headers={"Remote-User": "alice"})
+        self.assertEqual(status, 403, out)
+        self.assertEqual(out, {"error": "forbidden"})
+        row = self.store.conn.execute(
+            "SELECT COUNT(*) AS c FROM agent_difficulty").fetchone()
+        self.assertEqual(int(row["c"]), 0, "被拒的请求不许留下难度记录")
+
+        # 管理员（zhu → owner）→ 200
+        status, out, _ = _req(self.url("/m/qbank/set_difficulty"), method="POST",
+                              body=body, headers={"Remote-User": "zhu"})
+        self.assertEqual(status, 200, out)
+
+        # 个人写不受影响：成员照旧能写**自己**的复盘（按 `_user` 归属）
+        status, out, _ = _req(self.url("/m/coach/note"), method="POST",
+                              body={"qid": QUESTION["id"], "kind": "review",
+                                    "summary": "alice 的复盘"},
+                              headers={"Remote-User": "alice"})
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out.get("user"), "alice")
+        self.assertEqual(len(self.store.list_notes(qid=QUESTION["id"], user="alice")), 1)
+        self.assertEqual(len(self.store.list_notes(qid=QUESTION["id"], user="owner")), 0)
+
+        # 读面没有角色闸：成员照样能看题库列表
+        status, _, _ = _req(self.url("/m/qbank/list?limit=1"),
+                            headers={"Remote-User": "alice"})
+        self.assertEqual(status, 200)

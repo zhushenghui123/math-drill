@@ -35,6 +35,7 @@ import hmac
 import os
 import stat as stat_module
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
@@ -142,8 +143,93 @@ def read_require_proxy_user(environ: Mapping[str, str] | None = None) -> str | N
     return normalize_proxy_user(env.get("V2_REQUIRE_PROXY_USER"))
 
 
+@dataclass(frozen=True)
+class ProxyPolicy:
+    """反代身份策略（**多用户**，2026-12-20）：允许谁进 + 谁是管理员。
+
+    · `users is None` ⇒ **任意**已认证的 `Remote-User` 都放行（`V2_PROXY_USERS=*`）。
+      这时"谁"完全由前置 Authelia 决定 —— Caddy 已经先剥掉客户端自带的
+      `Remote-*` 再让 Authelia 写真身份（`deploy/caddy.block` 的两段 `handle`）。
+      这也是本项目从"单人自用"走向"分发权限给多人"的那一档。
+    · `users` 非 None ⇒ 白名单（`V2_PROXY_USERS=alice,bob`）。
+    · `admins` ⇒ 管理员（`V2_ADMIN_USERS=zhu`）：改题库难度/写复盘这类**跨用户**
+      的动作只给管理员（见 ADR-064）。
+
+    旧的单人闸 `V2_REQUIRE_PROXY_USER=<名>` 仍然成立，语义 = 白名单只有他、
+    且他兼任管理员 —— 所以既有部署与既有用例零改动。
+    """
+
+    users: frozenset[str] | None
+    admins: frozenset[str]
+
+    def allows(self, user: str) -> bool:
+        return self.users is None or user in self.users
+
+    def is_admin(self, user: str) -> bool:
+        return user in self.admins
+
+
+def read_proxy_policy(environ: Mapping[str, str] | None = None) -> ProxyPolicy | None:
+    """从环境变量取**反代身份策略**。`None` = 不启用反代身份闸。
+
+    两条来源，后者（旧的单人闸）只在前者没设时生效：
+
+        V2_PROXY_USERS=*           允许任意已认证的 Remote-User
+        V2_PROXY_USERS=alice,bob   白名单
+        V2_ADMIN_USERS=zhu         管理员（默认 = 白名单里的第一个；`*` 模式下必须显式给）
+        V2_REQUIRE_PROXY_USER=zhu  旧的单人闸 ⇒ 白名单={zhu}、管理员={zhu}
+    """
+    env = os.environ if environ is None else environ
+    raw_users = (env.get("V2_PROXY_USERS") or "").strip()
+    if raw_users and (env.get("V2_REQUIRE_PROXY_USER") or "").strip():
+        # 两套白名单同时配 = 不知道该信哪个（旧的只认一个人、新的认一批）⇒ 拒启，
+        # 不玩"新的优先"（那会让还留着旧变量的部署以为旧值仍在生效）。
+        raise AuthConfigError(
+            "V2_PROXY_USERS 与 V2_REQUIRE_PROXY_USER 不能同时设置（两套白名单判据不同）"
+        )
+    if raw_users:
+        if raw_users == "*":
+            users: frozenset[str] | None = None
+        else:
+            parsed = [normalize_proxy_user(x) for x in raw_users.split(",")]
+            users = frozenset(u for u in parsed if u)
+            if not users:
+                raise AuthConfigError("V2_PROXY_USERS 里没有任何合法用户名")
+        raw_admins = (env.get("V2_ADMIN_USERS") or "").strip()
+        admins = frozenset(
+            u for u in (normalize_proxy_user(x) for x in raw_admins.split(",")) if u
+        )
+        return ProxyPolicy(users, admins)
+    single = normalize_proxy_user(env.get("V2_REQUIRE_PROXY_USER"))
+    if single is not None:
+        return ProxyPolicy(frozenset({single}), frozenset({single}))
+    return None
+
+
+def proxy_actor(values: Sequence[str] | None, policy: ProxyPolicy) -> tuple[int | None, str | None]:
+    """**多用户**的 `Remote-User` 判据：`(verdict, 用户名)`。
+
+    `verdict is None` ⇒ 放行，第二个元素是**本次请求的操作者**；否则 401（没带）
+    或 403（多头歧义 / 不在白名单）。判定顺序：先"带没带"，再"是不是唯一"，
+    最后才看白名单 —— 于是"不在白名单的人"拿到的是 403 而不是 401，
+    与旧的单人闸同一种语义（"你是谁我知道，但这里不给你进"）。
+    """
+    if values is None:
+        return 401, None
+    stripped = {v.strip() for v in values if v.strip() != ""}
+    if not stripped:
+        return 401, None
+    if len(stripped) > 1:
+        return 403, None
+    candidate = next(iter(stripped))
+    if not policy.allows(candidate):
+        return 403, None
+    return None, candidate
+
+
 def check_auth_config(
-    *, access_token: str | None, require_proxy_user: str | None
+    *, access_token: str | None, require_proxy_user: str | None,
+    proxy_policy: ProxyPolicy | None = None,
 ) -> None:
     """口令模式与「反代用户模式」**互斥**，同时配置直接拒启。
 
@@ -153,10 +239,11 @@ def check_auth_config(
     同时配置时"到底哪条路能进"没有任何可读的答案，而排查者只会看到
     "我明明带了正确的 Bearer 却被 401"。与其让人猜，不如起不来。
     """
-    if access_token is not None and require_proxy_user is not None:
+    if access_token is not None and (require_proxy_user is not None or proxy_policy is not None):
         raise AuthConfigError(
             "V2_ACCESS_TOKEN / V2_ACCESS_TOKEN_FILE 与 --require-proxy-user / "
-            "V2_REQUIRE_PROXY_USER 不能同时设置（两套闸门判据不同，不知道该信哪个）"
+            "V2_REQUIRE_PROXY_USER / V2_PROXY_USERS 不能同时设置"
+            "（两套闸门判据不同，不知道该信哪个）"
         )
 
 
@@ -218,6 +305,7 @@ def check_bind_safety(
     access_token: str | None,
     trust_proxy_auth: bool,
     require_proxy_user: str | None = None,
+    proxy_policy: ProxyPolicy | None = None,
 ) -> None:
     """非 loopback 监听的守门（**fail-closed**）。
 
@@ -241,7 +329,7 @@ def check_bind_safety(
         return
     if access_token is not None:
         return
-    if require_proxy_user is not None:
+    if require_proxy_user is not None or proxy_policy is not None:
         return
     if trust_proxy_auth:
         return
@@ -272,13 +360,16 @@ __all__ = [
     "MIN_TOKEN_LENGTH",
     "PROXY_USER_HEADER",
     "AuthConfigError",
+    "ProxyPolicy",
     "check_auth_config",
     "check_bind_safety",
     "cookie_matches",
     "cookie_value",
     "looks_like_https",
     "normalize_proxy_user",
+    "proxy_actor",
     "proxy_user_verdict",
+    "read_proxy_policy",
     "read_access_token",
     "read_require_proxy_user",
     "tokens_match",

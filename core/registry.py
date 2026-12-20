@@ -109,6 +109,16 @@ class Registry:
             raise ManifestError(f"{name}: write_rpc 含未声明的 rpc {unknown!r}")
         if len(set(writes)) != len(writes):
             raise ManifestError(f"{name}: write_rpc 有重复项 {writes!r}")
+        # `admin_rpc`（ADR-064 角色闸）：**跨用户**写 —— 改的是所有人共用的东西
+        # （如题库难度）。只有管理员（`Principal.admin`）能调；校验同 write_rpc。
+        admins = manifest.get("admin_rpc", [])
+        if not isinstance(admins, list):
+            raise ManifestError(f"{name}: admin_rpc 必须是字符串列表")
+        unknown_admin = [w for w in admins if w not in manifest.get("rpc", [])]
+        if unknown_admin:
+            raise ManifestError(f"{name}: admin_rpc 含未声明的 rpc {unknown_admin!r}")
+        if len(set(admins)) != len(admins):
+            raise ManifestError(f"{name}: admin_rpc 有重复项 {admins!r}")
 
     def _is_enabled(self, manifest: dict) -> bool:
         """启停表优先于 manifest 的 enabled（MODULE_TEMPLATE §2）。"""
@@ -152,6 +162,15 @@ class Registry:
         """
         manifest = self.manifests.get(key) or {}
         return rpc_name in (manifest.get("write_rpc") or [])
+
+    def is_admin_rpc(self, key: str, rpc_name: str) -> bool:
+        """这个 rpc 是**跨用户**写吗（改的是所有人共用的东西）？
+
+        bridge 用它决定角色闸：不是管理员（`Principal.admin`）→ 403。
+        与 `is_write` 正交 —— `write_rpc` 管"能不能用 GET 打"，`admin_rpc` 管"谁能打"。
+        """
+        manifest = self.manifests.get(key) or {}
+        return rpc_name in (manifest.get("admin_rpc") or [])
 
     def dispatch(self, key: str, rpc_name: str, payload: dict, ctx):
         """调模块回调：`/m/<module>/<rpc>` 的落点（bridge 调用）。"""

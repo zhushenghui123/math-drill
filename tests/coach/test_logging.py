@@ -254,7 +254,7 @@ async def loop_env(tmp_path):
     mgr = RunManager(maker, bus, log, buf)
     sid = new_id("sess")
     async with maker() as s:
-        s.add(Session(id=sid, user_id="u", title="t", created_at=now_iso(), updated_at=now_iso()))
+        s.add(Session(id=sid, user_id="owner", title="t", created_at=now_iso(), updated_at=now_iso()))
         await s.commit()
     try:
         yield {"maker": maker, "log": log, "buf": buf, "mgr": mgr, "sid": sid}

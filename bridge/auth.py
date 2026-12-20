@@ -32,6 +32,11 @@ AGENT_MSG = b"md-agent-v1"           # 服务间凭据的域分离常量（ADR-0
 #: 只有这个来源地址的 `Remote-User` 才可信（服务只绑 127.0.0.1；外网只能到 Caddy）。
 TRUSTED_EDGE_ADDR = "127.0.0.1"
 
+#: **管理员**在 bridge 侧的 user id（ADR-064）。跨用户写（题库难度 `set_difficulty`）
+#: 只给它 —— 其余用户（`alice` 这类）能刷题、能写**自己**的复盘与题单，但改不动
+#: 所有人共用的题库。
+ADMIN_USER = "owner"
+
 
 def session_value(token: str) -> str:
     """派生式会话值（§13.3）：零存储、可重算、轮换 token 自动失效。"""
@@ -131,11 +136,16 @@ def context_from_scope(scope: Mapping[str, Any]) -> AuthContext:
 
 @dataclass(frozen=True)
 class Principal:
-    """这次请求**意味着谁**：身份档 + 归属用户 + 限速桶键。三者由同一段代码产出。"""
+    """这次请求**意味着谁**：身份档 + 归属用户 + 限速桶键（+ 是否管理员）。
+
+    四者由同一段代码产出 —— 角色不能是"另外算的一个东西"，否则总有一条路径会漏。
+    """
 
     identity: str        # "browser" | "agent" | "anon"
     user: str            # "owner" | "alice" | ...
     bucket: str          # "ip:<addr>" | "user:<sha256[:16]>" | "agent:<sha256[:16]>"
+    #: 管理员（= `user == ADMIN_USER`）。跨用户写（改题库难度）只给它。
+    admin: bool = False
 
 
 def resolve_principal(
@@ -174,7 +184,9 @@ def resolve_principal(
         if who:
             # 桶键用**请求里实际带的那把**凭据做哈希 ⇒ 每人一个桶
             #（否则所有人共用一个桶、互相挤额度）；表内**不存凭据原文**。
-            return Principal("agent", _map_owner(who, owner_user), "agent:" + _hash_bucket(bearer))
+            mapped = _map_owner(who, owner_user)
+            return Principal("agent", mapped, "agent:" + _hash_bucket(bearer),
+                             admin=mapped == ADMIN_USER)
 
     # ④ 其余一律匿名（回落 IP 桶）
     return Principal("anon", "owner", "ip:" + ctx.client_ip)
@@ -212,19 +224,20 @@ def decide_without_lookup(
         #    全站共用一个桶：多用户下彼此挤额度，而且**一个人刷满就把所有人挡在 429**
         #    （评审回件点名的"限速按用户"）。用户名同样不进桶键原文（表会被 dump /
         #    日志化），与 agent 桶同一套 `_hash_bucket`。
-        return Principal("browser", _map_owner(remote_user, owner_user),
-                         "user:" + _hash_bucket(remote_user))
+        mapped = _map_owner(remote_user, owner_user)
+        return Principal("browser", mapped, "user:" + _hash_bucket(remote_user),
+                         admin=mapped == ADMIN_USER)
 
     # ② 浏览器会话 cookie
     if cookie and hmac.compare_digest(cookie, cookie_value):
         # 桶按 IP（这条是**单用户 / 开发态**的路：cookie 是派生值、不该进桶键；
         # 部署态的多用户走 ① 的边缘鉴权，那条已经按用户分桶了）
-        return Principal("browser", "owner", "ip:" + ctx.client_ip)
+        return Principal("browser", "owner", "ip:" + ctx.client_ip, admin=True)
 
     # ③ 实例级那把服务间 Bearer：命中即 owner，**零次查库**
     bearer = ctx.bearer
     if bearer and hmac.compare_digest(bearer, agent_value_):
-        return Principal("agent", "owner", "agent:" + _hash_bucket(bearer))
+        return Principal("agent", "owner", "agent:" + _hash_bucket(bearer), admin=True)
 
     # ④ 连 Bearer 都没有 ⇒ 查表也查不出任何东西，**直接匿名**，别为这个白跑一次线程池
     #    （匿名请求是最多的：每个静态面之外的未登录请求都走这条）

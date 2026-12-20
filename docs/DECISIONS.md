@@ -2434,3 +2434,69 @@ agent_post_judge => HTTP/1.1 200 OK | {"canonical": "SECRET_ANSWER_42", ...}
 匿名 401；缺 qid 400 / 未知 qid 404；settings 写读回一致、旧版本 409、非 dict 400、
 整块 `PUT /api/state` 仍然跳过 `settings`。`contract_diff --strict-new` 87/0/0（新增端点
 不落在冻结契约里）。
+
+## ADR-064 · 真多租户（教练面按 `user_id` 作用域）+ 角色闸（admin / member）—— 2026-12-20
+
+**背景：一条「把账号发出去」就当场炸的边界**
+
+2026-12-20 的第二轮外部评审（按「分发给别人用 + 学高并发」的视角）实测出一条
+在单人自用下永远看不见的事实：**教练面是零租户**，而研数面早就按 `user` 隔离了。
+
+- `coach/api.py` 的 `create_session` 把 `user_id` **写死**成 `"local"`；
+- `list_sessions` / `list_messages` / `list_attempts` / `get_session` / `patch_session` /
+  `delete_session` / `create_run` / 审批 / 取消 / 事件流 —— **一条 `WHERE user_id` 都没有**；
+- `deploy/math-drill.service` 的 `V2_REQUIRE_PROXY_USER=zhu` 让**第 2 个用户直接 403**
+  （所以他之前"看不出"这些问题，因为根本没人进得来）；
+- `bridge/coach_adapter.py` 的 `InProcessMathDrillClient(bridge, user="owner")` 是
+  **启动时建的单例**：一旦放第 2 个人进来，他问「我最近错哪了」读的是 owner 的 attempts，
+  点「批准」写回的是 owner 今天的题单。
+
+**决策（四件，一起做才成立）**
+
+1. **身份：多用户 `ProxyPolicy`。** `coach/auth.py` 新增 `ProxyPolicy(users, admins)` +
+   `read_proxy_policy()` + `proxy_actor()`：
+   - `V2_PROXY_USERS=*`（任意已认证的 `Remote-User`）或 `alice,bob`（白名单）；
+   - `V2_ADMIN_USERS=zhu`（管理员）；
+   - 旧的 `V2_REQUIRE_PROXY_USER=<名>` 仍成立（语义 = 白名单只有他、他兼管理员），
+     与 `V2_PROXY_USERS` 同时设 ⇒ **拒启**（两套白名单判据不同，不玩"新的优先"）。
+   主管道 `state.proxy_policy`（旧的单人闸推导成同一个对象），早闸中间件、路由依赖、
+   `/api/auth/status` 三处读**同一个**对象。
+2. **作用域：教练所有查询按 `user_id`。** 新增依赖 `_actor_guard`（先过 `_require_auth`）
+   给出操作者；`_actor_from_headers` 在反代模式把 `Remote-User` 过 `state.user_map`
+   （`zhu` → `owner`，与 `bridge/auth.py` 的 `_map_owner` **同一口径** —— 两边不一致会让
+   教练读到的与研数写回的落在两个不同的人名下）。
+   **别人的会话/轮次与不存在的同体同文（404）**：区分了就成了"这个 sid/rid 存在吗"的探测口。
+   唯一的例外是事件流：不属于我的 run 走「未知 run」那条路（发一帧 `run_finished
+   reason=run_not_found` 然后收尾）—— 那条端点的既有契约是"未知 run 明确收尾、不许挂住"。
+3. **工具按 Run 的操作者切数据。** 新增 `coach/run_context.py`（contextvar
+   `run_as(user, admin=)`）；`create_run` 的 `body_run` 里设一次；`InProcessMathDrillClient`
+   **每次调用现取**（构造参数降级成兜底），并且在线程池提交**之前**取（contextvar 不跨线程）。
+4. **角色闸：跨用户写只给 admin。** `Principal` 新增 `admin`（= `user == "owner"`，在
+   `bridge/auth.py` 一处产出）；manifest 新增 `admin_rpc`（`qbank` 的 `set_difficulty`），
+   registry 校验 + `is_admin_rpc()`，`/m/<模块>/<rpc>` 对非管理员回 **403**；教练侧的
+   对应洞在适配器里堵（`set_difficulty` 非 admin 直接拒）—— 挡在适配器而不是工具层：
+   工具层只是 schema，换条路就能绕。个人写（自己的复盘 / 题单 / 报错）不受影响。
+
+**顺便修掉的一个既存数据问题**：单租户时期落的 `sessions.user_id='local'` 在多租户下是
+**孤儿**（连 owner 自己都看不见自己以前的对话）。`build_state` 启动时一次性收纳
+`local → owner`（幂等，走 `engine.begin()` 的写事务）。
+
+**代价 / 边界（如实登记）**
+
+1. 教练的会话隔离是**应用层 `WHERE`**，不是数据库 RLS —— 漏写一条查询就漏一个面。
+   这一轮的防线是**用例**（`tests/coach` 里的 `test_multitenant.py` 逐个端点撞 404）而不是结构。
+   真要"漏 SQL 也漏不出数据"得上 PostgreSQL + RLS（第二/三阶的活）。
+2. 角色只有两档（admin / member），没有更细的权限模型；`V2_ADMIN_USERS` 是环境变量，
+   改它要重启进程。
+3. 管理员判据在 bridge 侧是"`user == owner`"（由 `auth.owner_user` 映射而来），
+   不是 Authelia 的组 —— 因为 bridge 请求里没有组信息（Caddy 只转发了 `Remote-*` 里的
+   `Remote-User`，`Remote-Groups` 没有进桥）。若要按组授权，需要把组一并注入并落进
+   `Principal`。
+4. 这一片**不碰**并发/弹性（进程内 `_active` / 限流桶 `MemoryStorage` / SymPy 子进程没有
+   全局信号量 / 无 token 预算）—— 那些是第二阶的活，见更新单 10。
+
+**验收**：`tests/coach` 里的 `test_multitenant.py`（7 条：两会话互不可见、别人的会话逐端点 404、
+Run 级端点作用域、白名单 403、老行收纳、contextvar 隔离）；`tests/test_api.py` 的
+`RoleGateCase`（成员 403 且不落库 / 管理员 200 / 个人写不受影响 / 读面无闸）；
+`tests/test_coach_adapter_user.py`（同一份适配器按 run 取不同用户、写路径按人、
+并发两轮不串、跨用户写只有 admin）。coach pytest 676 + 7 → 683；unittest 350 → 353。

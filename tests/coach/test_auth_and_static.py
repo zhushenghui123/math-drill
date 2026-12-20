@@ -69,7 +69,7 @@ async def state(tmp_path):
     mgr = RunManager(maker, bus, log, buf)
     async with maker() as s:
         s.add(
-            Session(id="sess-1", user_id="u", title="t", created_at=now_iso(), updated_at=now_iso())
+            Session(id="sess-1", user_id="owner", title="t", created_at=now_iso(), updated_at=now_iso())
         )
         await s.commit()
     try:

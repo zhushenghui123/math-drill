@@ -144,7 +144,7 @@ async def env(tmp_path):
     sid = new_id("sess")
     async with maker() as s:
         s.add(
-            Session(id=sid, user_id="u", title="t", created_at=now_iso(), updated_at=now_iso())
+            Session(id=sid, user_id="owner", title="t", created_at=now_iso(), updated_at=now_iso())
         )
         await s.commit()
     try:
@@ -760,7 +760,7 @@ async def _second_session(env) -> str:
     sid = new_id("sess")
     async with env["maker"]() as s:
         s.add(
-            Session(id=sid, user_id="u", title="t2", created_at=now_iso(), updated_at=now_iso())
+            Session(id=sid, user_id="owner", title="t2", created_at=now_iso(), updated_at=now_iso())
         )
         await s.commit()
     return sid

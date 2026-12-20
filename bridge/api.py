@@ -308,6 +308,7 @@ async def build_coach_state(cfg: Config, bridge: Bridge):
         check_auth_config,
         check_bind_safety,
         read_access_token,
+        read_proxy_policy,
         read_require_proxy_user,
     )
     from coach.main import apply_env_configuration
@@ -320,9 +321,12 @@ async def build_coach_state(cfg: Config, bridge: Bridge):
     try:
         access_token = read_access_token()
         require_proxy_user = read_require_proxy_user()
-        check_auth_config(access_token=access_token, require_proxy_user=require_proxy_user)
+        proxy_policy = read_proxy_policy()          # 多用户（ADR-064）：V2_PROXY_USERS / V2_ADMIN_USERS
+        check_auth_config(access_token=access_token, require_proxy_user=require_proxy_user,
+                          proxy_policy=proxy_policy)
         check_bind_safety(cfg.bind_host, access_token=access_token,
-                          trust_proxy_auth=False, require_proxy_user=require_proxy_user)
+                          trust_proxy_auth=False, require_proxy_user=require_proxy_user,
+                          proxy_policy=proxy_policy)
     except AuthConfigError as exc:
         # 只报配置问题本身（路径/八进制权限/歧义），不回显口令内容
         raise SystemExit(f"教练侧鉴权配置有问题：{exc}") from None
@@ -331,6 +335,11 @@ async def build_coach_state(cfg: Config, bridge: Bridge):
     try:
         state.access_token = access_token
         state.require_proxy_user = require_proxy_user
+        state._proxy_policy = proxy_policy
+        # `Remote-User` → bridge 侧 user id：与 `bridge/auth.py` 的 `_map_owner` **同一个口径**
+        # （`zhu` → `owner`）。两边不一致的话，教练读到的与研数写回的会落在两个不同的人名下。
+        owner_user = getattr(cfg, "owner_user", "owner")
+        state.user_map = (lambda name, _o=owner_user: "owner" if name == _o else name)
         detail = configure_coach_math_tools(state, bridge)
         log.info("coach.math_tools", detail=detail)
         apply_env_configuration(state)

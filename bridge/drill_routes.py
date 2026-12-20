@@ -265,7 +265,8 @@ def build_router(bridge: Bridge) -> APIRouter:
         payload.update({k: v[-1] for k, v in parse_qs(request.url.query).items() if v})
         # 把"当前是谁"交给模块（保留键 `_user`）——放在合并之后 ⇒ **客户端传同名值会被覆盖**，
         # 不能靠它冒充别人。模块（ADR-022 的 feedback）需要它做归属。
-        user = _principal(request).user
+        principal = _principal(request)
+        user = principal.user
         payload["_user"] = user
 
         key = next((k for k in (f"modules/{name}", f"generators/{name}")
@@ -276,6 +277,10 @@ def build_router(bridge: Bridge) -> APIRouter:
         #    rpc 一样回 404（本仓既有口径：方法不对 → 404 不是 405）。
         if bridge.registry.is_write(key, rpc) and request.method not in ("POST", "PUT"):
             return json_response(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+        # 角色闸（ADR-064）：**跨用户**写（改所有人共用的题库难度）只有管理员能调。
+        # 普通用户（`alice`）刷题、写自己的复盘/题单都不受影响 —— 那些按 `_user` 归属。
+        if bridge.registry.is_admin_rpc(key, rpc) and not principal.admin:
+            return json_response(HTTPStatus.FORBIDDEN, {"error": "forbidden"})
         try:
             out = bridge.registry.dispatch(key, rpc, payload,
                                           ctx=UserScopedStore(bridge.store, user))

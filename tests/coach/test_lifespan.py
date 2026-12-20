@@ -49,7 +49,7 @@ async def test_ghost_run_converged_on_startup(tmp_path):
     async with state.maker() as s:
         from coach.models import Session, now_iso
 
-        s.add(Session(id="sess-ghost", user_id="u", title="幽灵", created_at=now_iso(), updated_at=now_iso()))
+        s.add(Session(id="sess-ghost", user_id="owner", title="幽灵", created_at=now_iso(), updated_at=now_iso()))
         await s.commit()
 
     # ⚠️ 必须分两次提交：Run 有 FK 指向 sessions，
@@ -96,7 +96,7 @@ async def test_active_run_converged_on_shutdown(tmp_path):
         async with state.maker() as s:
             from coach.models import Session, now_iso
 
-            s.add(Session(id="sess-live", user_id="u", title="活跃", created_at=now_iso(), updated_at=now_iso()))
+            s.add(Session(id="sess-live", user_id="owner", title="活跃", created_at=now_iso(), updated_at=now_iso()))
             await s.commit()
         handle = await state.manager.create_run("sess-live", "做点事")
         run_id = handle.run_id
@@ -151,7 +151,7 @@ async def test_no_connection_thread_leak_after_lifespan(tmp_path):
 
                 s.add(
                     Session(
-                        id=f"sess-{i}", user_id="u", title="x", created_at=now_iso(), updated_at=now_iso()
+                        id=f"sess-{i}", user_id="owner", title="x", created_at=now_iso(), updated_at=now_iso()
                     )
                 )
                 await s.commit()
