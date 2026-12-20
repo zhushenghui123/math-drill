@@ -2647,3 +2647,63 @@ Remote-Groups Remote-Email Remote-Name`），没读它的是 Python。于是判�
 `RoleGateCase.test_57/test_58`；`tests/coach` 里的 `test_multitenant.py`
 （`V2_ADMIN_GROUPS` + 互斥拒启 + `proxy_actor` 保留名）。
 门禁：unittest 357 → 364 · coach pytest 688 → 690 · contract_diff 87 PASS / 0 FAIL / 0 GAP · refcheck 全绿。
+
+---
+
+## ADR-067 · 换掉 Authelia：**Casdoor（OIDC IdP）+ oauth2-proxy**（"档 B"，2026-12-20）
+
+**背景**：想给同学真账号（自助注册、邀请码、邮箱验证、找回密码），而 Authelia 文件后端**没有自助注册**。
+第二轮评审给了三个方案，决策人否掉「自写注册模块」（标题的"底线 = 不重复造轮子"）与「先过渡再换」，
+一句「**一步到位直接上 B**」。评审定的候选组合是 Casdoor + oauth2-proxy（内存最省的可行解）。
+
+**落地形态**（细节见 `deploy/sso/README.md`）：
+
+- **Casdoor v4.38.0**（官方 Linux 二进制，`/opt/casdoor`，systemd `casdoor.service`，`User=casdoor`、
+  `MemoryMax=256M`）→ 连本机 PG（`kaoyan-vocab-db` 的独立库 `casdoor` + 独立角色 `casdoor_app`）。
+  组织 `zhulab`（**不是 `built-in`** —— 那里面全是 Casdoor 全局管理员），组 `admins` / `members`。
+- **oauth2-proxy v7.6.0**（`quay.io/...`，`--network host`，只绑 `127.0.0.1:4180`，`--memory=64m`）
+  → 当 Caddy `forward_auth` 的桥（`uri /oauth2/auth`），会话存独立 `sso-redis`（127.0.0.1:6380）。
+- **Caddy 16 个站点块全部改写**（Authelia 退役）：`/oauth2/*` → 4180，`auth` 域其余 → Casdoor:8000；
+  `forward_auth 127.0.0.1:4180` + `copy_headers` 用 `X-Auth-Request-Preferred-Username>Remote-User` /
+  `X-Auth-Request-Groups>Remote-Groups` / `X-Auth-Request-Email>Remote-Email` 改名 ⇒ **后端一行没改**
+  （仍读 `Remote-User` / `Remote-Groups`）。
+- `/api/*`、`/m/*`、`/coach-api/*` **保持 401**；页面路由 401 → 302 跳
+  `https://auth.zhu2006.xyz:8443/oauth2/start?rd={scheme}://{http.request.hostport}{uri}`。
+- **4 个私有 DSH 站（math-dsh / dsh / english-dsh / eng，各 443+8443）强制 `allowed_groups=admins`**
+  —— 换 IdP 后这是必须做的（不然任何新注册用户能拿明文 launch token）。
+  这 8 块此前**连 `request_header -Remote-*` 都没有**，这次一并补上。
+- **`admin_group`/`V2_ADMIN_GROUPS`（ADR-066）与 Casdoor `admins` 组对齐**：`zhu` 在 `admins` ⇒ 管理员。
+- 注册：**邀请码必填**（`disableSelfSignup=true`，Casdoor `Invitation zhulab/math2026`，quota 20，
+  新用户入 `zhulab/members`）；`owner`/`local`/`root`/`system` 已建号并 `isForbidden=true`。
+
+**踩过的坑（都实测过，写进 deploy/sso/README.md 免得再踩）**：
+
+1. **`tokenFormat=JWT` 的 id_token 没有 `preferred_username`** ⇒ oauth2-proxy 的 `PreferredUsername` 为空
+   ⇒ `Remote-User` 没人填 ⇒ 后端 401。改成 `JWT-Custom` + `tokenFields=[Name,Email,Groups]` +
+   `tokenAttributes` 加 `preferred_username`/`email_verified` 才通。`JWT-Empty` 更糟（连 email 都没有 ⇒ callback 500）。
+2. **`email_verified` 必须真**（否则 callback 报 "email … isn't verified"）；同时 `Email` 的 signup rule
+   当前是 **`No verification`**（还没有 SMTP creds）。**待办**：配外部 SMTP 后改回 `Normal`。
+3. **Caddy 指令序**：`handle` 在 `route` **之前** ⇒ 把 forward_auth 放在顶层 `route`、而后面还有 `handle {}`
+   时那层 `route` **根本不跑**（实测 DSH 站被自己的 401 自愈劫走）。必须把 auth 与 handle 放进**同一个 route**。
+4. **`{http.request.host}` 丢端口**（8443 的 rd 变成 443 的地址，移动网 443 被掐 ⇒ 打不开）。要用
+   `{http.request.hostport}`。
+5. **单文件 bind mount 换 inode**：`sed -i` 之后容器读的还是旧内容（md5 对不上）。就地重写（`cat > file`）
+   或 `docker restart caddy-for-ols`（这次为了避免重启，先就地写对，再重启过一次）。
+6. `whitelist-domain` 必须带 `:8443`；`--skip-oidc-discovery` 让切流前也能起（discovery 会打到旧 Authelia）。
+
+**验收（生产实测）**：
+
+- 10 个受保护站 × 2 端口：匿名 302→`/oauth2/start`（rd 带正确端口）；伪造
+  `Remote-User`/`Remote-Groups` 一律 401/302（不再是 200）。
+- `/api/state`、`/m/qbank/list`、`/coach-api/sessions` 未登录 **401**。
+- `zhu` 走完整 OIDC 链登录后：`/api/state` 200（旧数据仍在）、`/m/feedback/list` 200、
+  `/m/qbank/set_difficulty` 404（过角色闸）、`dsh.zhu2006.xyz:8443` 200（一键入口可用）。
+- `testmember`（仅 members）：`/api/state` 200（自己的空数据）、`set_difficulty` 403、
+  `/m/feedback/list` 403、`dsh…:8443` **403**（`allowed_groups` 生效）。
+- 邀请码注册实测建号（`probeuser` → 自动 `zhulab/members`）后删除；invitation usedCount 归零。
+- DSH 插件回环 Bearer（`/home/mathdsh/.dsh/math-drill/agent-credential`）仍 200（不经 Caddy）。
+- Authelia 已 `docker stop`（容器与 `/root/authelia` 保留，回滚 10 秒：还原 Caddyfile + `docker start authelia`）。
+
+**代价 / 待办**：SMTP 未配（注册邮箱**未验证**）；Casdoor 的 `/api/mcp* /api/saml* /api/ldap* /api/scim*`
+已在 Caddy 回 404（评审提的 CVE 面）；`casdoor`/`sso-redis`/`oauth2-proxy` 未入任何自动备份；
+`docs/ARCHITECTURE.md` 里"Authelia"字样留待下片统一改（本轮只改 `deploy/caddy.block` + 新增 `deploy/sso/`）。

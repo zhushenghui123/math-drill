@@ -1,38 +1,60 @@
-# deploy/caddy.block —— **追加**到 /root/obsidian-livesync/Caddyfile 的站点块
+# deploy/caddy.block —— 站点块模板（2026-12-20 换 IdP 后同步，ADR-067）
 #
-# 实测（2026-09-17）：Caddy 跑在 Docker 容器 caddy-for-ols（compose 服务名 caddy），
-# 既有两块 obsidian.*（纯 reverse_proxy，无 tls）与 reader.*（有 tls dns cloudflare）。
-# → **照 reader.* 写，不要照 obsidian.***。
+# ⚠️ 线上 /root/obsidian-livesync/Caddyfile 共 16 个站点块（每个域名有 443 + 8443 两份），
+#    本片段只收 4 个 443 块作样板：math / auth / math-dsh / dsh。
+#    其余块（各站 8443 + english-dsh/eng/reader/obsidian/vocab）见线上文件，改法同款。
 #
-# 操作纪律（§12.2）：改前备份 + 记 sha256 → caddy validate 绿 → caddy reload → 失败即回滚；
-# **禁止** docker compose up -d（会连带重建 CouchDB / dsh-web）。
+# 2026-12-20 换 IdP（ADR-067）：
+#   · Authelia（:9091，/api/authz/forward-auth）退役 → **oauth2-proxy**（:4180，/oauth2/auth）
+#     + **Casdoor**（:8000，systemd `casdoor.service`）当 OIDC provider；
+#   · forward_auth 的上游头从 `Remote-*` 改成 `X-Auth-Request-*`，在 Caddy 用 copy_headers
+#     的 `A>B` 改名语法映射回后端认的 `Remote-*`（后端一行没改）；
+#   · **Any/All 站点都必须先剥客户端自带的 Remote-* 与 X-Auth-Request-***（否则伪造头直通）；
+#   · 页面路由 401 → 302 跳 `https://auth.zhu2006.xyz:8443/oauth2/start`；API 路由（/api/*、/m/*、
+#     /coach-api/*）保持 401 不跳转（agent 会被 302 打懵）；
+#   · DSH 私有站（math-dsh/dsh/english-dsh/eng）强制 `allowed_groups=admins`（普通注册用户 403；
+#     否则新注册用户能直接拿到明文 launch token）；
+#   · `rd` 参数用 `{http.request.hostport}`：用 `{http.request.host}` 会丢 :8443 端口（实测）。
 #
-# ⚠️ 本文件是**片段**（4 个站点块），线上 /root/obsidian-livesync/Caddyfile 现有 16 块
-#    （上述 4 块的 443 版 + 全部 8443 版等）。2026-12-16 把 3 处 `@browser` 条件豁免同步为
-#    线上的无条件 forward_auth —— 见 dsh.zhu2006.xyz 块里的 K1 说明。
-#    线上还有 `@static` 长缓存、`encode zstd gzip`、8443 站点块等**未纳入本片段**（另单追平）。
+# 纪律：改前 cp 备份 → caddy validate 绿 → caddy reload → 20 项回归；**禁止** docker compose up -d。
+# ⚠️ 单文件 bind mount：`sed -i` / `mv` 会换 inode，容器读不到新内容（必须就地重写容器那个 inode，
+#    或 docker restart caddy-for-ols）。踩过一次。
 
 math.zhu2006.xyz {
+	encode zstd gzip
 	tls {
 		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
 	}
+	# 浏览器走登录页；带 Authorization 头的**服务间请求（DSH 插件）绕过它**（ADR-021）
+	# ⚠️ 2026-12-03 安全修复（第二轮）：此处原为 `@browser { not header Authorization * }`。
+	# 该 matcher 只判断「有没有 Authorization 头」，不校验其有效性 ⇒ 任何客户端带
+	# `Authorization: x` 即可绕过 Authelia，拿到含明文 launch token 的自跳转页面。
+	# 443 块已修，8443 块漏改（外部验收实测复现），此处一并改为**无条件** forward_auth。
+	# 静态产物长缓存
+	@static path /assets/* /plugins/* /favicon.svg /manifest.webmanifest
+	header @static Cache-Control "public, max-age=31536000, immutable"
 
-	# 教练（`/coach-api/*`）—— ⚠️ 2026-12-17 片 6（ADR-061）：**与研数同一个进程**。
-	# - 不走 @browser 豁免：无条件过 Authelia，阻断「伪造 Authorization + Remote-User」绕过；
-	# - route 块显式锁死顺序：① 剥离客户端自带 Remote-* 头 → ② Authelia forward_auth 写入真实身份 →
-	#   ③ 反代 127.0.0.1:8081（**同一个端口**；flush_interval -1 保 SSE）
-	# ⚠️ **不再** `uri strip_prefix /coach-api` + `rewrite * /api{path}`：那两步是"两个进程
-	#    两个 app"时代的产物。单进程里 `bridge/api.py` 自己把 `/coach-api/<x>` 映射到教练的
-	#    `/api/<x>`（`CoachApiMount`）—— 这里再改写一次会得到 `/api/api/...` 全线 404。
+	# 教练（`/coach-api/*`）—— ⚠️ 2026-12-17（ADR-061）：与研数**同一个进程**（127.0.0.1:8081）。
+	# 无条件过 Authelia：先剥离客户端自带 Remote-* 头，再由 forward_auth 写入真实身份。
+	# ⚠️ 不做 strip_prefix / rewrite：单进程里 bridge 自己把 /coach-api/<x> 映射到教练 /api/<x>，
+	#    这里再改写会得到 /api/api/... ⇒ 全线 404。
 	handle /coach-api/* {
 		route {
 			request_header -Remote-User
 			request_header -Remote-Groups
 			request_header -Remote-Email
 			request_header -Remote-Name
-			forward_auth 127.0.0.1:9091 {
-				uri /api/authz/forward-auth
-				copy_headers Remote-User Remote-Groups Remote-Email Remote-Name
+			request_header -X-Auth-Request-User
+			request_header -X-Auth-Request-Preferred-Username
+			request_header -X-Auth-Request-Groups
+			request_header -X-Auth-Request-Email
+			forward_auth 127.0.0.1:4180 {
+				uri /oauth2/auth
+				copy_headers {
+					X-Auth-Request-Preferred-Username>Remote-User
+					X-Auth-Request-Groups>Remote-Groups
+					X-Auth-Request-Email>Remote-Email
+				}
 			}
 			reverse_proxy 127.0.0.1:8081 {
 				flush_interval -1
@@ -40,72 +62,192 @@ math.zhu2006.xyz {
 		}
 	}
 
-	# 研数（math-drill）主应用
-	# ⚠️ 2026-12-03 线上安全修复：此处原为 `@browser { not header Authorization * }` 条件豁免
-	#    （ADR-021 想给"带 Authorization 的服务间请求"放行），但该 matcher 只判断「有没有这个头」、
-	#    **不校验其有效性** ⇒ 任何客户端带 `Authorization: x` 就绕过 Authelia。
-	#    线上已改为**无条件** forward_auth；本片段同步（2026-12-16）。
-	# ⚠️ 与上面 `/coach-api/*` **同一个后端端口**（单进程，ADR-061）
-	handle {
-		# ⚠️ 2026-12-20：补 `request_header -Remote-*`（与上面 `/coach-api/*` 块**同款**）。
-		#    主块此前没有这一层：身份完全靠「Authelia 会返回非空 Remote-User 覆盖原头」这个
-		#    巧合成立。一旦某条路径被豁免、或有人照旧文档加回 `not header Authorization *`，
-		#    客户端自带 `Remote-User: zhu` 就能直通 owner + browser（连标准答案面一起拿走）。
-		#    `route` 用来把顺序钉死：先剥（防伪造）→ 再验（Authelia 写真实身份）→ 再反代。
+	handle /api/* {
 		route {
 			request_header -Remote-User
 			request_header -Remote-Groups
 			request_header -Remote-Email
 			request_header -Remote-Name
-			forward_auth 127.0.0.1:9091 {
-				uri /api/authz/forward-auth
-				copy_headers Remote-User Remote-Groups Remote-Email Remote-Name
+			request_header -X-Auth-Request-User
+			request_header -X-Auth-Request-Preferred-Username
+			request_header -X-Auth-Request-Groups
+			request_header -X-Auth-Request-Email
+			forward_auth 127.0.0.1:4180 {
+				uri /oauth2/auth
+				copy_headers {
+					X-Auth-Request-Preferred-Username>Remote-User
+					X-Auth-Request-Groups>Remote-Groups
+					X-Auth-Request-Email>Remote-Email
+				}
 			}
+			reverse_proxy 127.0.0.1:8081
+		}
+	}
+
+	handle /m/* {
+		route {
+			request_header -Remote-User
+			request_header -Remote-Groups
+			request_header -Remote-Email
+			request_header -Remote-Name
+			request_header -X-Auth-Request-User
+			request_header -X-Auth-Request-Preferred-Username
+			request_header -X-Auth-Request-Groups
+			request_header -X-Auth-Request-Email
+			forward_auth 127.0.0.1:4180 {
+				uri /oauth2/auth
+				copy_headers {
+					X-Auth-Request-Preferred-Username>Remote-User
+					X-Auth-Request-Groups>Remote-Groups
+					X-Auth-Request-Email>Remote-Email
+				}
+			}
+			reverse_proxy 127.0.0.1:8081
+		}
+	}
+
+	handle {
+		# 页面请求：未登录 401 → 302 去 IdP 登录（API 面必须保持 401，agent 不能被跳转）
+		route {
+			request_header -Remote-User
+			request_header -Remote-Groups
+			request_header -Remote-Email
+			request_header -Remote-Name
+			request_header -X-Auth-Request-User
+			request_header -X-Auth-Request-Preferred-Username
+			request_header -X-Auth-Request-Groups
+			request_header -X-Auth-Request-Email
+			forward_auth 127.0.0.1:4180 {
+				uri /oauth2/auth
+				copy_headers {
+					X-Auth-Request-Preferred-Username>Remote-User
+					X-Auth-Request-Groups>Remote-Groups
+					X-Auth-Request-Email>Remote-Email
+				}
+				@unauth status 401
+				handle_response @unauth {
+					redir https://auth.zhu2006.xyz:8443/oauth2/start?rd={scheme}://{http.request.hostport}{uri} 302
+				}
+			}
+			# 与 /coach-api/* 同一后端端口（单进程，ADR-061）
 			reverse_proxy 127.0.0.1:8081
 		}
 	}
 }
 
-# Authelia 自己的登录页（证书同样用 Cloudflare DNS 挑战）
 auth.zhu2006.xyz {
+	encode zstd gzip
 	tls {
 		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
 	}
-	reverse_proxy 127.0.0.1:9091
+	# 2026-12-20 换 IdP：/oauth2/* 归 oauth2-proxy（4180），其余归 Casdoor（8000，systemd）
+	handle /oauth2/* {
+		reverse_proxy 127.0.0.1:4180
+	}
+	# Casdoor 高危 API 面在网关层封死（评审建议）
+	handle /api/mcp* {
+		respond 404
+	}
+	handle /api/saml* {
+		respond 404
+	}
+	handle /api/ldap* {
+		respond 404
+	}
+	handle /api/scim* {
+		respond 404
+	}
+	# Casdoor 的 SPA 静态资源长缓存（1 Mbps 窄带宽）
+	handle /static/* {
+		header Cache-Control "public, max-age=31536000, immutable"
+		reverse_proxy 127.0.0.1:8000
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8000
+	}
 }
 
-# 数学 DSH 的公网入口（2026-10-09 加）：回环 39195 + Authelia 登录，与 math.zhu2006.xyz 同款
-# ⚠️ 配了这一段，dsh-math.service 的 ExecStart 也必须带 `--trusted-host math-dsh.zhu2006.xyz`（否则 401）
 math-dsh.zhu2006.xyz {
+	encode zstd gzip
 	tls {
 		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
 	}
-	# ⚠️ 同上：原 `@browser` 条件豁免已去掉（2026-12-03 线上修复 / 2026-12-16 同步进本片段）
-	forward_auth 127.0.0.1:9091 {
-		uri /api/authz/forward-auth
-		copy_headers Remote-User Remote-Groups Remote-Email Remote-Name
+	# 浏览器走登录页；带 Authorization 头的服务间请求绕过（ADR-021 同款）
+	# ⚠️ 2026-12-03 安全修复（第二轮）：此处原为 `@browser { not header Authorization * }`。
+	# 该 matcher 只判断「有没有 Authorization 头」，不校验其有效性 ⇒ 任何客户端带
+	# `Authorization: x` 即可绕过 Authelia 拿到后端页面。此处改为**无条件** forward_auth。
+	route {
+		request_header -Remote-User
+		request_header -Remote-Groups
+		request_header -Remote-Email
+		request_header -Remote-Name
+		request_header -X-Auth-Request-User
+		request_header -X-Auth-Request-Preferred-Username
+		request_header -X-Auth-Request-Groups
+		request_header -X-Auth-Request-Email
+		forward_auth 127.0.0.1:4180 {
+			uri /oauth2/auth?allowed_groups=admins
+			copy_headers {
+				X-Auth-Request-Preferred-Username>Remote-User
+				X-Auth-Request-Groups>Remote-Groups
+				X-Auth-Request-Email>Remote-Email
+			}
+			@unauth status 401
+			handle_response @unauth {
+				redir https://auth.zhu2006.xyz:8443/oauth2/start?rd={scheme}://{http.request.hostport}{uri} 302
+			}
+		}
+		# 静态产物长缓存（客户端包 ~1MB，这条线路窄；第二次起秒开）
+		@static path /assets/* /plugins/* /favicon.svg /manifest.webmanifest
+		header @static Cache-Control "public, max-age=31536000, immutable"
+		# API 请求原样透传（401 保持 JSON，不跳转）
+		handle /api/* {
+			reverse_proxy 127.0.0.1:39195
+		}
+		# 页面请求：DSH 自带 token 门返回 401 时，自动去「一键入口」自愈
+		# （dsh.zhu2006.xyz → 读 dsh-math.log 里最新 token → 跳回 ?token=… → DSH 种 cookie）
+		handle {
+			reverse_proxy 127.0.0.1:39195 {
+				@needsToken status 401
+				handle_response @needsToken {
+					redir https://dsh.zhu2006.xyz/ 302
+				}
+			}
+		}
 	}
-	reverse_proxy 127.0.0.1:39195
 }
 
-# 数学 DSH 的「一键入口」（2026-10-09 加）：一个可以把地址存成书签、永远不用碰 token 的入口。
-# 为什么单独一个子域：math-dsh.* 那块已经在正常工作，**不去动它**（Caddy 容器只 bind 挂了 Caddyfile 一个文件，
-# 加不了静态文件/新目录），所以用"本机小服务（39196）+ 独立子域"的隔离做法。
-# 39196 上是 deploy/dsh-math/go-redirect.py：请求时读 dsh-math.log 里最新的 token，
-# 回一个**自己会跳转的页面**（不是 302 —— 见该脚本头部关于"重定向链里 cookie 不落盘"的实测记录）。
 dsh.zhu2006.xyz {
+	encode zstd gzip
 	tls {
 		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
 	}
-	# ⚠️ **本块是 K1（P0）事故现场**：原 `@browser { not header Authorization * }` 让
-	#    «带任意 Authorization 头» 的请求绕过 Authelia，直达 39196 拿到**含明文 launch token**
-	#    的自跳转页面（go-redirect.py 自身零鉴权）。线上 2026-12-03 已改为无条件 forward_auth
-	#    （443 + 8443 两块都改），2026-12-16 同步进本片段。
-	#    一键入口只给人用、从不需要服务间调用 ⇒ 没有任何理由保留豁免。
-	# ⚠️ 一个域名有 N 个站点块（443 / 8443 各一份），改鉴权必须**按块改、按块验**。
-	forward_auth 127.0.0.1:9091 {
-		uri /api/authz/forward-auth
-		copy_headers Remote-User Remote-Groups Remote-Email Remote-Name
+	# ⚠️ 2026-12-03 安全修复：此处原为 `@browser { not header Authorization * }` 条件豁免，
+	# 但 matcher 只判断「有没有 Authorization 头」，不校验其有效性 ⇒ 任何客户端带
+	# `Authorization: x` 即可绕过 Authelia，直达后端拿到含明文 launch token 的自跳转页面。
+	# 一键入口只给人用、从不需要服务间调用，故改为**无条件** forward_auth。
+	route {
+		request_header -Remote-User
+		request_header -Remote-Groups
+		request_header -Remote-Email
+		request_header -Remote-Name
+		request_header -X-Auth-Request-User
+		request_header -X-Auth-Request-Preferred-Username
+		request_header -X-Auth-Request-Groups
+		request_header -X-Auth-Request-Email
+		forward_auth 127.0.0.1:4180 {
+			uri /oauth2/auth?allowed_groups=admins
+			copy_headers {
+				X-Auth-Request-Preferred-Username>Remote-User
+				X-Auth-Request-Groups>Remote-Groups
+				X-Auth-Request-Email>Remote-Email
+			}
+			@unauth status 401
+			handle_response @unauth {
+				redir https://auth.zhu2006.xyz:8443/oauth2/start?rd={scheme}://{http.request.hostport}{uri} 302
+			}
+		}
+		reverse_proxy 127.0.0.1:39196
 	}
-	reverse_proxy 127.0.0.1:39196
 }
+
