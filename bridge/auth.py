@@ -37,6 +37,33 @@ TRUSTED_EDGE_ADDR = "127.0.0.1"
 #: 所有人共用的题库。
 ADMIN_USER = "owner"
 
+#: 边缘注入的**组**头（Authelia / oauth2-proxy 都写它；Caddy 已 `copy_headers` 转发，ADR-066）。
+REMOTE_GROUPS_HEADER = "remote-groups"
+
+#: ⚠️ 保留用户名（ADR-066）：`owner` 是历史数据的归属名（`ADMIN_USER`），`local` 是
+#: `build_state` 会归并进 `owner` 的旧值。**任何代理送来的**这两个名字一律拒（403），
+#: 否则一个注册成 `owner` 的新用户会直接落进历史数据里（= 拿走主任的全部作答）。
+RESERVED_REMOTE_USERS = frozenset({"owner", "local"})
+
+
+def parse_remote_groups(values: Iterable[str]) -> frozenset[str]:
+    """`Remote-Groups` 头 → 组名集合。
+
+    两个来源的格式都是**逗号分隔**（Authelia 与 oauth2-proxy 的 `X-Auth-Request-Groups`
+    在 `--set-xauthrequest` 下都是 `a,b`）。**HTTP/2 会把同名头拆成多帧** ⇒ 要合并全部
+    取值再切。含控制字符的脏值整条丢弃（fail-closed）。
+    """
+    out: set[str] = set()
+    for raw in values:
+        for piece in raw.split(","):
+            name = piece.strip()
+            if not name:
+                continue
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+                continue
+            out.add(name)
+    return frozenset(out)
+
 
 def session_value(token: str) -> str:
     """派生式会话值（§13.3）：零存储、可重算、轮换 token 自动失效。"""
@@ -63,6 +90,8 @@ class AuthContext:
     authorization: str = ""
     remote_user: str | None = None
     client_ip: str = ""
+    #: 边缘注入的 `Remote-Groups`（ADR-066）—— 管理员的**唯一**判据。
+    remote_groups: frozenset[str] = frozenset()
 
     @property
     def bearer(self) -> str:
@@ -131,6 +160,7 @@ def context_from_scope(scope: Mapping[str, Any]) -> AuthContext:
         authorization=auths[0] if auths else "",
         remote_user=_edge_user(remote_users),
         client_ip=str(client[0]),
+        remote_groups=parse_remote_groups(_header_values(scope, REMOTE_GROUPS_HEADER)),
     )
 
 
@@ -162,6 +192,7 @@ def resolve_principal(
     agent_value_: str,
     user_of_agent_cred,
     owner_user: str = "owner",
+    admin_group: str = "admins",
 ) -> Principal:
     """每请求的**身份判定单点**（§3.4）：`browser` / `agent` / `anon`。
 
@@ -179,7 +210,7 @@ def resolve_principal(
 
     fast = decide_without_lookup(
         ctx, cookie_name=cookie_name, cookie_value=cookie_value,
-        agent_value_=agent_value_, owner_user=owner_user)
+        agent_value_=agent_value_, owner_user=owner_user, admin_group=admin_group)
     if fast is not None:
         return fast
 
@@ -198,6 +229,17 @@ def resolve_principal(
     return Principal("anon", "owner", "ip:" + ctx.client_ip)
 
 
+def _admin_by_group(mapped: str, groups: frozenset[str], admin_group: str) -> bool:
+    """管理员判据（ADR-066 单点）：**边缘组**优先；`admin_group` 为空才退回老判据。
+
+    `admin_group` 为空串 = 部署还没配组（或纯本地/测试）⇒ 回到
+    `user == ADMIN_USER` 的老语义，让「没配 `Remote-Groups` 的部署」不至于自锁。
+    """
+    if admin_group:
+        return admin_group in groups
+    return mapped == ADMIN_USER
+
+
 def decide_without_lookup(
     ctx: AuthContext,
     *,
@@ -205,6 +247,7 @@ def decide_without_lookup(
     cookie_value: str,
     agent_value_: str,
     owner_user: str = "owner",
+    admin_group: str = "admins",
 ) -> Principal | None:
     """**不碰数据库**就能定的档位（①边缘 ②cookie ③实例级 Bearer）；定不了 ⇒ `None`。
 
@@ -230,9 +273,14 @@ def decide_without_lookup(
         #    全站共用一个桶：多用户下彼此挤额度，而且**一个人刷满就把所有人挡在 429**
         #    （评审回件点名的"限速按用户"）。用户名同样不进桶键原文（表会被 dump /
         #    日志化），与 agent 桶同一套 `_hash_bucket`。
+        if remote_user in RESERVED_REMOTE_USERS and remote_user != owner_user:
+            # 代理送来 `owner` / `local`：那是历史数据/旧归并的保留名，**不是人**。
+            # （`owner_user` 本身就是它时除外 —— 那是本地/测试的 owner_user="owner" 配置。）
+            return Principal("forbidden", "", "user:" + _hash_bucket(remote_user))
         mapped = _map_owner(remote_user, owner_user)
         return Principal("browser", mapped, "user:" + _hash_bucket(remote_user),
-                         admin=mapped == ADMIN_USER, edge=True)
+                         admin=_admin_by_group(mapped, ctx.remote_groups, admin_group),
+                         edge=True)
 
     # ② 浏览器会话 cookie
     if cookie and hmac.compare_digest(cookie, cookie_value):

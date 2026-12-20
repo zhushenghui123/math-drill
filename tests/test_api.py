@@ -1235,9 +1235,10 @@ class RoleGateCase(ServerCase):
             "SELECT COUNT(*) AS c FROM agent_difficulty").fetchone()
         self.assertEqual(int(row["c"]), 0, "被拒的请求不许留下难度记录")
 
-        # 管理员（zhu → owner）→ 200
+        # 管理员（zhu → owner，**且** Remote-Groups 里有 admins）→ 200
         status, out, _ = _req(self.url("/m/qbank/set_difficulty"), method="POST",
-                              body=body, headers={"Remote-User": "zhu"})
+                              body=body,
+                              headers={"Remote-User": "zhu", "Remote-Groups": "admins"})
         self.assertEqual(status, 200, out)
 
         # 个人写不受影响：成员照旧能写**自己**的复盘（按 `_user` 归属）
@@ -1274,7 +1275,8 @@ class RoleGateCase(ServerCase):
         self.assertEqual(out, {"error": "forbidden"})
 
         status, out, _ = _req(self.url("/m/feedback/list"),
-                              headers={"Remote-User": "zhu"})
+                              headers={"Remote-User": "zhu",
+                                       "Remote-Groups": "admins"})
         self.assertEqual(status, 200, out)
         self.assertEqual(out.get("n"), 1)
 
@@ -1295,3 +1297,31 @@ class RoleGateCase(ServerCase):
         self.assertEqual(status, 200)
         self.assertIn("md_session", (hdrs.get("set-cookie") or ""),
                       "纯 cookie 档要保留滑动续期")
+
+    def test_57_admin_is_decided_by_remote_groups(self) -> None:
+        """ADR-066：管理员 = `Remote-Groups` 里的 `admins`，不是"名字是 zhu"。"""
+        body = {"qid": QUESTION["id"], "difficulty": 4, "reason": "group-gate", "src": "test"}
+        # zhu 但**没进 admins 组** ⇒ 不是管理员 → 403
+        status, out, _ = _req(self.url("/m/qbank/set_difficulty"), method="POST",
+                              body=body,
+                              headers={"Remote-User": "zhu", "Remote-Groups": "members"})
+        self.assertEqual(status, 403, out)
+        # 名字不同但进了 admins 组 ⇒ 管理员（写的是**自己**的判定，不串数据）
+        status, out, _ = _req(self.url("/m/qbank/set_difficulty"), method="POST",
+                              body=body,
+                              headers={"Remote-User": "alice", "Remote-Groups": "admins,members"})
+        self.assertEqual(status, 200, out)
+        # 多个同名 `Remote-Groups` 头（HTTP/2 会拆帧）也要认出 admins
+        status, out, _ = _req(self.url("/m/qbank/set_difficulty"), method="POST",
+                              body=body,
+                              headers={"Remote-User": "zhu", "Remote-Groups": "members, admins"})
+        self.assertEqual(status, 200, out)
+
+    def test_58_reserved_proxy_users_are_403(self) -> None:
+        """代理送来 `owner` / `local` ⇒ 403（不是"当成历史数据的主人"）。"""
+        for name in ("owner", "local"):
+            with self.subTest(name=name):
+                status, out, _ = _req(self.url("/api/state"),
+                                      headers={"Remote-User": name})
+                self.assertEqual(status, 403, out)
+                self.assertEqual(out, {"error": "forbidden"})

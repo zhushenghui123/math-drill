@@ -15,7 +15,7 @@ import httpx
 import pytest
 
 from coach.api import AppState, create_app, build_state
-from coach.auth import ProxyPolicy, read_proxy_policy
+from coach.auth import AuthConfigError, ProxyPolicy, read_proxy_policy
 from coach.events import ActiveRunBuffer, EventBus, EventLog
 from coach.models import Base, Session, install_pragmas, now_iso
 from coach.run_manager import RunManager
@@ -141,6 +141,31 @@ async def test_proxy_policy_whitelist_and_admin_role():
     assert legacy is not None
     assert legacy.users == frozenset({"zhu"}) and legacy.admins == frozenset({"zhu"})
     assert read_proxy_policy({}) is None
+
+
+async def test_admin_groups_policy_and_mutual_exclusion():
+    """ADR-066：管理员按 `Remote-Groups` 的组（`V2_ADMIN_GROUPS`），与 `V2_ADMIN_USERS` 互斥。"""
+    policy = read_proxy_policy({"V2_PROXY_USERS": "*", "V2_ADMIN_GROUPS": "admins"})
+    assert policy is not None and policy.admin_groups == frozenset({"admins"})
+    assert policy.is_admin("zhu", frozenset({"admins", "members"}))
+    assert not policy.is_admin("zhu", frozenset({"members"}))
+    assert not policy.is_admin("zhu", frozenset())
+    # 按人那套仍成立（没设组时）
+    assert not policy.is_admin("zhu")
+
+    # 两套管理员判据同时设 ⇒ 拒启（双真值漂移）
+    with pytest.raises(AuthConfigError):
+        read_proxy_policy({"V2_PROXY_USERS": "*", "V2_ADMIN_USERS": "zhu",
+                           "V2_ADMIN_GROUPS": "admins"})
+
+
+async def test_reserved_proxy_users_are_403():
+    """保留名 `owner` / `local` 被代理送来 ⇒ 403（不是"当成历史数据主人"）。"""
+    from coach.auth import proxy_actor
+    policy = ProxyPolicy(None, frozenset())
+    for name in ("owner", "local"):
+        assert proxy_actor([name], policy) == (403, None)
+    assert proxy_actor(["alice"], policy) == (None, "alice")
 
 
 async def test_whitelist_rejects_stranger_with_403(mt_state):

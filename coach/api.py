@@ -61,10 +61,12 @@ from sqlalchemy.ext.asyncio import (
 
 from coach.auth import (
     COOKIE_NAME,
+    PROXY_GROUPS_HEADER,
     PROXY_USER_HEADER,
     cookie_matches,
     cookie_value,
     looks_like_https,
+    parse_proxy_groups,
     ProxyPolicy,
     proxy_actor,
     proxy_user_verdict,
@@ -504,7 +506,8 @@ def _actor_is_admin(request: Request) -> bool:
     verdict, remote = proxy_actor(request.headers.getlist(PROXY_USER_HEADER), policy)
     if verdict is not None or remote is None:
         return False
-    return policy.is_admin(remote)
+    groups = parse_proxy_groups(request.headers.getlist(PROXY_GROUPS_HEADER))
+    return policy.is_admin(remote, groups)
 
 
 def _auth_verdict(request: Request) -> int | None:

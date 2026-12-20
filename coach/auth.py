@@ -57,6 +57,12 @@ PROXY_USER_HEADER: Final[str] = "remote-user"
 #: 用户名长度上限。它来自 HTTP 头，先设一个上界再比较（防超长头打日志/占内存）。
 MAX_PROXY_USER_LENGTH: Final[int] = 64
 
+#: 前置反代注入的**组**头（ADR-066；与 `bridge/auth.py` 同一口径）。
+PROXY_GROUPS_HEADER: Final[str] = "remote-groups"
+
+#: 保留用户名：`owner` = 历史数据归属名、`local` = 旧归并值。**不是人**。
+RESERVED_PROXY_USERS: Final[frozenset[str]] = frozenset({"owner", "local"})
+
 #: 口令的最短长度。太短的口令 + 只靠 Cookie 摘要 = 可离线爆破（摘要没有盐以外的成本）。
 MIN_TOKEN_LENGTH: Final[int] = 8
 
@@ -161,12 +167,15 @@ class ProxyPolicy:
 
     users: frozenset[str] | None
     admins: frozenset[str]
+    #: 管理员**组**（`V2_ADMIN_GROUPS=admins`，ADR-066）。与 `admins`（按人）取"或"，
+    #: 两者同时设为**启动期错误**（双真值漂移），见 `read_proxy_policy`。
+    admin_groups: frozenset[str] = frozenset()
 
     def allows(self, user: str) -> bool:
         return self.users is None or user in self.users
 
-    def is_admin(self, user: str) -> bool:
-        return user in self.admins
+    def is_admin(self, user: str, groups: frozenset[str] = frozenset()) -> bool:
+        return bool(groups & self.admin_groups) or user in self.admins
 
 
 def read_proxy_policy(environ: Mapping[str, str] | None = None) -> ProxyPolicy | None:
@@ -176,7 +185,8 @@ def read_proxy_policy(environ: Mapping[str, str] | None = None) -> ProxyPolicy |
 
         V2_PROXY_USERS=*           允许任意已认证的 Remote-User
         V2_PROXY_USERS=alice,bob   白名单
-        V2_ADMIN_USERS=zhu         管理员（默认 = 白名单里的第一个；`*` 模式下必须显式给）
+        V2_ADMIN_USERS=zhu         管理员（按人；**与 `V2_ADMIN_GROUPS` 互斥**）
+        V2_ADMIN_GROUPS=admins     管理员组（按 `Remote-Groups`，ADR-066 起的正路）
         V2_REQUIRE_PROXY_USER=zhu  旧的单人闸 ⇒ 白名单={zhu}、管理员={zhu}
     """
     env = os.environ if environ is None else environ
@@ -196,14 +206,43 @@ def read_proxy_policy(environ: Mapping[str, str] | None = None) -> ProxyPolicy |
             if not users:
                 raise AuthConfigError("V2_PROXY_USERS 里没有任何合法用户名")
         raw_admins = (env.get("V2_ADMIN_USERS") or "").strip()
+        raw_groups = (env.get("V2_ADMIN_GROUPS") or "").strip()
+        if raw_admins and raw_groups:
+            # 两套管理员判据同时配 = 不知道谁说了算（按人 vs 按组）⇒ 拒启。
+            raise AuthConfigError(
+                "V2_ADMIN_USERS 与 V2_ADMIN_GROUPS 不能同时设置（两套管理员判据）"
+            )
         admins = frozenset(
             u for u in (normalize_proxy_user(x) for x in raw_admins.split(",")) if u
         )
-        return ProxyPolicy(users, admins)
+        admin_groups = frozenset(
+            g.strip() for g in raw_groups.split(",") if g.strip()
+        )
+        return ProxyPolicy(users, admins, admin_groups)
     single = normalize_proxy_user(env.get("V2_REQUIRE_PROXY_USER"))
     if single is not None:
         return ProxyPolicy(frozenset({single}), frozenset({single}))
     return None
+
+
+def parse_proxy_groups(values: Sequence[str] | None) -> frozenset[str]:
+    """`Remote-Groups` 头 → 组名集合（逗号分隔，合并全部同名头，控制字符丢弃）。
+
+    与 `bridge/auth.py` 的 `parse_remote_groups` **同一口径**（那是另一套进程内桥，
+    两份实现各自单测；改判据时两边都得跟着改）。
+    """
+    if not values:
+        return frozenset()
+    out: set[str] = set()
+    for raw in values:
+        for piece in str(raw).split(","):
+            name = piece.strip()
+            if not name:
+                continue
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+                continue
+            out.add(name)
+    return frozenset(out)
 
 
 def proxy_actor(values: Sequence[str] | None, policy: ProxyPolicy) -> tuple[int | None, str | None]:
@@ -222,6 +261,11 @@ def proxy_actor(values: Sequence[str] | None, policy: ProxyPolicy) -> tuple[int 
     if len(stripped) > 1:
         return 403, None
     candidate = next(iter(stripped))
+    if policy.users is None and candidate in RESERVED_PROXY_USERS:
+        # 保留名不是人（ADR-066）：**通配**部署下（谁都能进）放过去 = 注册成 `owner`
+        # 的人把历史数据领走。显式白名单里写了它 ⇒ 那是配置人自己的选择，不拦
+        # （测试/小规模部署里 `V2_PROXY_USERS=owner` 这种写法照旧成立）。
+        return 403, None
     if not policy.allows(candidate):
         return 403, None
     return None, candidate

@@ -110,7 +110,7 @@ cd frontend && npm ci && npm run build && cd ..
 #    ⚠️ **单进程**：这一个命令同时托研数 HTTP 面与 `/coach-api/*`（教练，ADR-061）
 MATH_DRILL_TOKEN_FILE=/path/to/token .venv/bin/python -m bridge.api
 #    教练侧的上游/密钥走 `V2_*` 环境变量（`V2_UPSTREAM_URL` / `V2_MODEL` / `V2_API_KEY`）；
-#    生产还要 `V2_PROXY_USERS=*` + `V2_ADMIN_USERS=zhu` 与 `V2_ALLOWED_ORIGINS=https://<你的域名>`
+#    生产还要 `V2_PROXY_USERS=*` + `V2_ADMIN_GROUPS=admins` 与 `V2_ALLOWED_ORIGINS=https://<你的域名>`
 #    （多用户，ADR-064；旧的单人闸 `V2_REQUIRE_PROXY_USER=zhu` 仍成立但要二选一）
 #    （见 deploy/math-drill.service）。不配上游密钥也能起 —— 教练会明确报 401，不会假装能用
 

@@ -756,7 +756,7 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │                                  #   进程内与研数说话的唯一通道 = `bridge/coach_adapter.py`（桥在 bridge 侧）
 │   ├── api.py                     # FastAPI 应用：HTTP/SSE 契约（create_app / AppState；sessions/runs/events/approvals/meta + /healthz）
 │   ├── main.py                    # 教练**独立**进程入口（`python -m coach.main`，8770）；上线形态是单进程（见 bridge/api.py）
-│   ├── auth.py                    # 身份闸：口令 Bearer / `v2_session` cookie / 反代 `Remote-User`（单人闸 + **多用户 `ProxyPolicy`**：V2_PROXY_USERS/V2_ADMIN_USERS，ADR-064）
+│   ├── auth.py                    # 身份闸：口令 Bearer / `v2_session` cookie / 反代 `Remote-User`（单人闸 + **多用户 `ProxyPolicy`**：V2_PROXY_USERS/V2_ADMIN_USERS/**V2_ADMIN_GROUPS**，ADR-064/066）
 │   ├── run_context.py             # 这一轮的操作者 + 角色（contextvar：`run_as(user, admin=)` —— 多租户下工具按发起者读写）
 │   ├── llm_keys.py                # 每用户自己的上游模型凭据（ADR-065）：0600 文件 + 哈希文件名，只回 key_hint
 │   ├── models.py                  # 六张表（sessions/messages/runs/run_events/approvals/attempts）+ PRAGMA + 单活唯一索引
@@ -1008,7 +1008,7 @@ math.zhu2006.xyz {
 | **访问 token** | **`/etc/math-drill/token`**（`chmod 600`，属主 `math-drill`） | ⛔ **绝不入仓**（H7） | 路径经 systemd `Environment=MATH_DRILL_TOKEN_FILE=...` 注入；**文件缺失或为空 → 进程拒绝启动**（不设默认 token） |
 | **LLM key** | 客户端 localStorage（用户自持）；**教练侧**的上游 key = `V2_API_KEY`，落 `/etc/math-drill/coach.env`（600，由 systemd `EnvironmentFile` 注入） | ⛔ 绝不入仓 | 研数侧服务端不代理、不存储（`explain_llm` 红线）；教练侧只在进程内作上游鉴权头，**不打印、不进日志**（`V2_*` 契约与独立进程时代一字未改） |
 | **教练库** | **`<data_dir>/coach.db`**（与 `math-drill.db` **两个文件**） | ⛔ 绝不入仓（`*.db` 在 .gitignore） | 两域各有自己的迁移账本（`PRAGMA user_version` vs `schema_version`）与并发假设 ⇒ 不共表、不共版本号（ADR-061） |
-| **教练的身份闸** | **多用户**：`V2_PROXY_USERS=*`（或白名单）+ `V2_ADMIN_USERS=zhu` + `V2_ALLOWED_ORIGINS=https://<域名>`；旧的单人闸 `V2_REQUIRE_PROXY_USER=<名>` 仍成立（与 `V2_PROXY_USERS` 同时设 ⇒ 拒启） | ✅ 键值**非机密**（用户名/域名），随 systemd 单元入仓 | 只认 Authelia 注入的 `Remote-User`；与 `V2_ACCESS_TOKEN` **启动期互斥**；不配就退回"本机零配置"（只剩 Caddy 一道门）——所以生产**必须**配（ADR-057/061/064）。**多用户**：`V2_PROXY_USERS=*` 放行任意已认证用户、`V2_ADMIN_USERS` 定管理员；教练所有查询按 `user_id` 作用域（ADR-064） |
+| **教练的身份闸** | **多用户**：`V2_PROXY_USERS=*`（或白名单）+ `V2_ADMIN_GROUPS=admins`（按组，ADR-066；旧的 `V2_ADMIN_USERS` 按人仍成立、互斥拒启） + `V2_ALLOWED_ORIGINS=https://<域名>`；旧的单人闸 `V2_REQUIRE_PROXY_USER=<名>` 仍成立（与 `V2_PROXY_USERS` 同时设 ⇒ 拒启） | ✅ 键值**非机密**（用户名/域名），随 systemd 单元入仓 | 只认 Authelia 注入的 `Remote-User`；与 `V2_ACCESS_TOKEN` **启动期互斥**；不配就退回"本机零配置"（只剩 Caddy 一道门）——所以生产**必须**配（ADR-057/061/064）。**多用户**：`V2_PROXY_USERS=*` 放行任意已认证用户、管理员按 `Remote-Groups` 里的组（`V2_ADMIN_GROUPS=admins`）定；教练所有查询按 `user_id` 作用域（ADR-064） |
 
 `config/server.toml` 字段（契约，实现按此读）：
 

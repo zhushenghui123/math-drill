@@ -60,6 +60,9 @@ class AuthSection(BaseModel):
     cookie_ttl_days: int = Field(default=365, gt=0)
     token_file_env: str = "MATH_DRILL_TOKEN_FILE"
     owner_user: str = "zhu"
+    #: 管理员的**边缘组名**（`Remote-Groups` 里含它 ⇒ `Principal.admin=True`）。
+    #: 空串 ⇒ 退回老判据（`user == owner_user` 映射出来的 `owner`）。ADR-066。
+    admin_group: str = "admins"
 
 
 class RateLimitSection(BaseModel):

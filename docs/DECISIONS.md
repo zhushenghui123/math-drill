@@ -2596,3 +2596,54 @@ key 全文**、他人看不到、文件 0600/目录 0700/文件名不含用户�
 `test_55`（报错队列 403/200）与 `test_56`（边缘不下发 cookie / cookie 档照旧续期）。
 门禁：unittest 355 → 357 · coach pytest 688 → 688（新增的用例就在这个文件里）·
 contract_diff 87 PASS / 0 FAIL / 0 GAP。
+
+---
+
+## ADR-066 · 管理员判据统一到边缘组（`Remote-Groups`）+ 保留用户名收口 —— 2026-12-20
+
+**背景**：ADR-064 的代价里记着「`admin = user == owner`，不是 Authelia 组（Caddy 没转发
+`Remote-Groups`）」。第二轮评审把这条判死后纠正了：**Caddy 早就转发 `Remote-Groups` 了**
+（`deploy/caddy.block` 两段 `route` 里 `request_header -Remote-*` + `copy_headers Remote-User
+Remote-Groups Remote-Email Remote-Name`），没读它的是 Python。于是判据双轨分裂：
+
+- `bridge` 侧：`user == ADMIN_USER`（`owner_user` 映射出来）——只认一个人；
+- `coach` 侧：`V2_ADMIN_USERS` 名单——又认另一套。
+
+同一件事两处真值，早晚会漂（加第二个管理员就得两处凑巧写对）。
+
+**决策**：
+
+1. **管理员 = `Remote-Groups` 里含 `auth.admin_group`（默认 `"admins"`）**。
+   - `bridge/auth.py`：`AuthContext` 多 `remote_groups`（`parse_remote_groups` 合并**全部**
+     同名头再逗号切——HTTP/2 会拆帧；含控制字符的脏值丢弃，fail-closed）；
+     `decide_without_lookup` / `resolve_principal` 多 `admin_group` 参数，
+     `Principal.admin = admin_group in groups`。`admin_group=""` 才退回老判据
+     （没配组的部署不至于自锁）。
+   - `coach/auth.py`：`ProxyPolicy.admin_groups` + `V2_ADMIN_GROUPS=admins`；
+     `is_admin(user, groups)` = `groups ∩ admin_groups` 或 `user in admins`。
+     **`V2_ADMIN_GROUPS` 与 `V2_ADMIN_USERS` 同时设 ⇒ `AuthConfigError` 拒启**（双真值）。
+   - `config/server.toml` 新增 `admin_group = "admins"`；`deploy/math-drill.service`
+     的 `V2_ADMIN_USERS=zhu` 换成 `V2_ADMIN_GROUPS=admins`。
+2. **保留用户名 `owner` / `local` 一律 403**（`bridge` 返回 `identity="forbidden"`；
+   `coach.auth.proxy_actor` 同样 403）。理由：`owner` 是历史数据归属名（`ADMIN_USER`）、
+   `local` 是 `build_state` 会并进 `owner` 的旧值 —— 一旦开放注册，有人注册成 `owner`
+   就等于把主任的全部作答领走。`owner_user` 本身就是它（本地/测试配置）时不算冲突；
+   coach 侧只在**通配**策略（`V2_PROXY_USERS=*`）下拦 —— 显式白名单里写了 `owner`
+   是配置人自己的选择（`test_auth_and_static.py` 的 `PROXY_USER = "owner"` 就是这种）。
+3. `zhu` 仍经 `owner_user` 映射到 `owner` ——**数据归属一个字没动**（`sessions.user_id` /
+   `blob.json` / `math-drill.db` 里的 `owner` 行照旧）。改的只有"谁是管理员"的判据。
+
+**边界 / 代价**：
+
+- **部署顺序是硬的**：`users_database.yml` 里 `zhu` 原本**没有 `groups` 字段**（实测
+  `grep -c groups` = 0）⇒ 若先上代码后补组，`zhu` 会在窗口期里降成非管理员。
+  必须先给 `zhu` 补 `groups: [admins]`（Authelia 文件后端热加载），**再**部署本片。
+- 组名是**字符串精确匹配**（不做大小写折叠/子串）。IdP 侧默认把组渲染成
+  `built-in/admins` 之类的带前缀形态时，要改成"只出名字"（Casdoor 是 `Token group format = Name`）。
+- 机器可读的组头仍只对**回环来源**可信（`TRUSTED_EDGE_ADDR`）—— 与 `Remote-User` 同一道门。
+
+**验收**：`tests/test_gate_auth.py` 的 `AdminGroupCase`（5 条：多头解析、组才是判据、
+空组回落、保留名 forbidden、`context_from_scope` 读组）；`tests/test_api.py` 的
+`RoleGateCase.test_57/test_58`；`tests/coach` 里的 `test_multitenant.py`
+（`V2_ADMIN_GROUPS` + 互斥拒启 + `proxy_actor` 保留名）。
+门禁：unittest 357 → 364 · coach pytest 688 → 690 · contract_diff 87 PASS / 0 FAIL / 0 GAP · refcheck 全绿。

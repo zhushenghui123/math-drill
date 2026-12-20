@@ -31,6 +31,7 @@ from bridge.auth import (  # noqa: E402
     AuthContext,
     context_from_scope,
     decide_without_lookup,
+    parse_remote_groups,
     resolve_principal,
 )
 from bridge.middleware import (  # noqa: E402
@@ -261,3 +262,60 @@ class EdgeIdentityHygieneCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AdminGroupCase(unittest.TestCase):
+    """④ 管理员判据走边缘组（ADR-066）—— 与 `bridge` 侧老判据的差别钉在这里。
+
+    · `Remote-Groups` 含 `admins` ⇒ `Principal.admin`；不含 ⇒ 不是（哪怕名字是 `zhu`）。
+    · `admin_group=""` 才退回老判据（`user == ADMIN_USER`）—— 那是没配组的部署的退路。
+    · 保留名 `owner` / `local` 被代理送来 ⇒ identity=`forbidden`（中间件翻 403）。
+    """
+
+    def _p(self, *, owner_user: str = "zhu", admin_group: str = "admins", **kw):
+        return decide_without_lookup(
+            AuthContext(cookies={}, authorization="", client_ip="127.0.0.1", **kw),
+            cookie_name="md_session", cookie_value=SESSION_VALUE,
+            agent_value_=INSTANCE_CRED, owner_user=owner_user, admin_group=admin_group)
+
+    def test_groups_header_parsing(self):
+        self.assertEqual(parse_remote_groups(["admins,members"]), {"admins", "members"})
+        # HTTP/2 会把同名头拆多帧 —— 要合并全部取值
+        self.assertEqual(parse_remote_groups(["admins", "members, ops"]),
+                         {"admins", "members", "ops"})
+        self.assertEqual(parse_remote_groups(["  ", ",,"]), set())
+        # 控制字符的脏值丢弃（fail-closed：不因为脏头多给一个组）
+        self.assertEqual(parse_remote_groups(["admins,\x01evil"]), {"admins"})
+
+    def test_group_is_the_admin_criterion(self):
+        p = self._p(remote_user="zhu", remote_groups=frozenset({"admins"}))
+        self.assertEqual(p.user, "owner", "zhu 仍映射到历史数据 owner")
+        self.assertTrue(p.admin)
+        # 同一个人、没组 ⇒ 不是管理员（按组判，不是按名判）
+        p = self._p(remote_user="zhu", remote_groups=frozenset({"members"}))
+        self.assertFalse(p.admin)
+        # 换个名字但进了 admins 组 ⇒ 管理员（数据还是他自己的 user）
+        p = self._p(remote_user="alice", remote_groups=frozenset({"admins"}))
+        self.assertEqual(p.user, "alice")
+        self.assertTrue(p.admin)
+
+    def test_empty_admin_group_falls_back_to_owner_user(self):
+        p = self._p(remote_user="zhu", admin_group="", remote_groups=frozenset())
+        self.assertTrue(p.admin, "没配组 ⇒ 退回 user == owner_user 的老判据")
+        p = self._p(remote_user="alice", admin_group="", remote_groups=frozenset())
+        self.assertFalse(p.admin)
+
+    def test_reserved_names_are_forbidden(self):
+        for name in ("owner", "local"):
+            with self.subTest(name=name):
+                p = self._p(remote_user=name)
+                self.assertEqual(p.identity, "forbidden")
+                self.assertFalse(p.admin)
+        # owner_user 本身就是 "owner"（本地/测试）⇒ 那是自己人，不算保留名冲突
+        p = self._p(remote_user="owner", owner_user="owner")
+        self.assertEqual(p.identity, "browser")
+
+    def test_context_reads_groups_header(self):
+        scope = _scope(remote_user="zhu",
+                       headers_extra=[(b"remote-groups", b"admins,members")])
+        self.assertEqual(context_from_scope(scope).remote_groups, {"admins", "members"})

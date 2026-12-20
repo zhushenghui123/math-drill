@@ -368,6 +368,11 @@ class DrillGateMiddleware:
             return
 
         # ② 凭据门
+        if principal.identity == "forbidden":
+            # 保留用户名（`owner` / `local`）被代理送进来 —— 它不是人，是历史数据的名字。
+            # 放过去 = 注册成 `owner` 的用户直接落进主人的作答里（ADR-066）。
+            await json_response(403, {"error": "forbidden"})(scope, receive, send)
+            return
         if principal.identity == "anon":
             await json_response(401, {"error": "unauthorized"})(scope, receive, send)
             return
@@ -424,7 +429,8 @@ class DrillGateMiddleware:
         b = self.bridge
         kwargs = dict(cookie_name=b.cfg.cookie_name, cookie_value=b.cookie_value,
                       agent_value_=b.agent_value,
-                      owner_user=getattr(b.cfg, "owner_user", "owner"))
+                      owner_user=getattr(b.cfg, "owner_user", "owner"),
+                      admin_group=getattr(b.cfg, "admin_group", "admins"))
         fast = decide_without_lookup(ctx, **kwargs)
         if fast is not None:
             return fast
