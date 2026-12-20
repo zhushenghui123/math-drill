@@ -85,8 +85,21 @@ ss -lntp | grep -E "8000|4180"    # 两者都必须只见 127.0.0.1（ADR-068）
 systemctl show casdoor -p CPUQuotaPerSecUSec -p MemoryMax   # 1.5s / 256M
 ```
 
-**注册入口**：`https://auth.zhu2006.xyz:8443/signup`（或登录页的注册链接），勾上邀请码 + 用户名/密码/邮箱（邮箱当前不校验）。
+**注册入口（只有这一条路）**：`https://auth.zhu2006.xyz:8443/signup/zhu-sso?invitationCode=<邀请码>`
+（邀请码明文在 `/root/idp/invitation.txt`，Casdoor Invitation `zhulab/math2026`，quota 20，有效期到 2027-06-30）。
+
+- **研数本身没有注册接口**（`bridge/`、`coach/`、`frontend/` 里 0 个 signup 路由）：身份完全外包给 Casdoor。
+- **登录页上没有「注册」链接**：`application zhu-sso` 的 `disableSelfSignup=true` ⇒ Casdoor 前端 `LoginPage`
+  的 `Signup link` 分支直接 `return null`。`/signup`（不带 applicationName）会落到 `app-built-in` ⇒ 服务端
+  回 `signup-disabled`（已实测），所以**不要发不带应用名的 `/signup`**。
+- **`zhu-sso` 的 signupItems 里没有 `Invitation code` 项** ⇒ 注册页表单上**没有邀请码输入框**，
+  邀请码必须由 URL 的 `?invitationCode=` 带进去（前端 `u.get("invitationCode")` 取值并 `get-invitation-info` 校验，
+  为空的时页面直接显示 "The application does not allow to sign up new account"）。
+  表单字段：Username / Display name / Password / Confirm password / Email（邮箱当前不校验）。
+
 新用户自动进 `zhulab/members` 组 ⇒ 能进研数、**进不了 4 个私有 DSH 站**（`allowed_groups=admins`）。
+实测（2026-12-20）：带邀请码 `POST /api/signup` → `{"status":"ok","data":"zhulab/<user>"}`，组 `zhulab/members`、非 admin。
+**要发链接给别人的话，就是上面那条带 `?invitationCode=` 的完整 URL**（码是凭据，别贴到公开的地方）。
 
 **管理员**：`zhu`（`zhulab/admins` + `zhulab/members`）→ Casdoor 组 `admins` ⇒ `Remote-Groups` 含 admins
 ⇒ 后端 `Principal.admin=True`（ADR-066）。加第二个管理员 = 在 Casdoor 里把他拉进 `admins` 组（**一处**，不再两处）。
