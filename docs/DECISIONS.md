@@ -2848,6 +2848,13 @@ Remote-Groups Remote-Email Remote-Name`），没读它的是 Python。于是判�
   Python 侧 `coach pytest` **699**（`test_llm_settings.py` 6 条，含新的 providers 断言）·
   unittest 366 · 契约 87/0/0 · refcheck 全绿。
 
+### 顺手对齐的一处口径（实测出来的）
+
+生产 `GET /api/settings/llm` 在 `configured=true` 时仍回 `fallback_available=true`
+（而 `PUT` 那条路回 `false`）—— **同一个字段两条路两个值**，前端恰好先看 `configured` 才没露馅。
+已经配了自己 key 的人永远不会走到"管理员回落在实例那份"那条分支，说它"可用"是假陈述 ——
+现在 `fallback = not configured and 管理员 and 实例有 key`，并用一条测试钉住「GET 与 PUT 同口径」。
+
 ### 代价 / 待办
 
 - 面板只对**自己**有效（`data_dir` 下的 0600 文件按 `actor` 命名），管理员要替别人配只能登录对方账号 ——

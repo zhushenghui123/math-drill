@@ -1109,8 +1109,15 @@ def create_app(state: AppState) -> FastAPI:
         """
         view = public_view(read_user_llm(state.data_dir, actor))
         # 没填自己的人是不是还能用（管理员回落到实例 key）—— 前端据此显示"可以直接用"还是"去填 key"
+        #
+        # ⚠️ 只在自己**没配**的时候才是 True：已经配了自己的 key 的人，"还能回落实例那份"是个
+        #    假陈述（`_upstream_for_actor` 的规则 1 优先于规则 2，永远不会回落）。
+        #    真实服务上 GET 曾经在 configured=true 时也回 true（PUT 那条路回 false）——
+        #    同一个字段两条路两个值，前端又恰好先看 `configured` 才没露馅（ADR-069 顺手对齐）。
         fallback = bool(
-            _actor_is_admin(request) and "Authorization" in state.upstream_headers
+            not view["configured"]
+            and _actor_is_admin(request)
+            and "Authorization" in state.upstream_headers
         )
         return {**view, "providers": sorted(PROVIDERS), "fallback_available": fallback}
 

@@ -79,6 +79,39 @@ async def test_get_exposes_the_provider_enum_single_source(mt):
         assert "api_key" not in r.json()
 
 
+async def test_fallback_available_is_false_once_you_have_your_own_key(mt):
+    """`fallback_available` 只在**没配自己 key** 时才可能为 true（ADR-069 顺手对齐）。
+
+    真实服务上实测过：`GET` 在 `configured=true` 时仍回 `fallback_available=true`
+    （`PUT` 那条路回的是 `false`）—— 同一个字段两条路两个值，而前端恰好先看 `configured`
+    才没露馅。这里把它钉死：自己配了 key，`_upstream_for_actor` 的规则 1 就优先于"管理员回落"，
+    那个回落**永远不会发生**，说它"可用"是假陈述。
+    """
+    state, _tmp = mt
+    state.upstream_headers = {"Authorization": "Bearer instance-key"}
+    app = create_app(state)
+    async with _client(app) as c:
+        # 管理员（zhu→owner）没配自己的 key：确实能回落实例那份
+        r = await c.get("/api/settings/llm", headers={"Remote-User": ADMIN})
+        assert r.json()["configured"] is False
+        assert r.json()["fallback_available"] is True
+
+        # 配上自己的 key 之后，这句话就不成立了
+        r = await c.put(
+            "/api/settings/llm",
+            json={"api_key": "sk-1234567890abcdef", "provider": "deepseek",
+                  "model": "deepseek-chat"},
+            headers={"Remote-User": ADMIN},
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["configured"] is True
+        assert r.json()["fallback_available"] is False
+
+        r = await c.get("/api/settings/llm", headers={"Remote-User": ADMIN})
+        assert r.json()["configured"] is True
+        assert r.json()["fallback_available"] is False, "GET 与 PUT 必须同口径"
+
+
 async def test_put_get_delete_roundtrip_never_echoes_the_key(mt):
     state, tmp = mt
     app = create_app(state)
