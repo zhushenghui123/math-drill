@@ -9,6 +9,10 @@ After=math-drill.service
 Type=oneshot
 User=math-drill
 Group=math-drill
+# 落盘权限位（部署验收 P2-1 同类，2026-12-20 修）：备份里是**整库**（含对话与全部做题记录），
+# 默认 umask 022 ⇒ 0644，同机任何本地用户可读。0027 ⇒ 新建备份 0640。
+# ⚠️ 主服务的 `UMask=0027` 管不到这个单元：两者是**各自**的 systemd 进程。
+UMask=0027
 ExecStart=/opt/math-drill/scripts/backup_check.sh
 
 NoNewPrivileges=true

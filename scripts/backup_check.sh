@@ -8,6 +8,10 @@
 # （2026-09-17 实测），而 Python 标准库自带 sqlite3 且它就在机器上（服务端零依赖的前提）。
 # `Connection.backup()` 就是官方的在线备份 API —— 不是自己造轮子。
 set -eu
+# 落盘权限（2026-12-20 修，同 deploy/backup.service 的 `UMask=0027`）：
+# 备份是**整库**（对话 + 做题记录），默认 umask 022 会生成 0644 = 同机任何本地用户可读。
+# 两层都写：单元层给 systemd 跑时用，这里给手动执行（`sudo scripts/backup_check.sh`）时用。
+umask 027
 
 DATA_DIR="${MATH_DRILL_DATA_DIR:-/var/lib/math-drill}"
 BACKUP_DIR="${MATH_DRILL_BACKUP_DIR:-/var/backups/math-drill}"
@@ -20,6 +24,7 @@ if [ ! -f "$DB" ]; then
 fi
 
 mkdir -p "$BACKUP_DIR"
+chmod 0750 "$BACKUP_DIR" 2>/dev/null || true   # 目录本身也别 world-readable（已存在时也收一次）
 STAMP=$(date +%Y%m%d-%H%M%S)
 TARGET="$BACKUP_DIR/math-drill-$STAMP.db"
 
