@@ -13,10 +13,14 @@ import tailwindcss from '@tailwindcss/vite'
  *   ② `build.outDir: 'dist'` —— 与 `.gitignore` 的 `frontend/dist/` 成对；
  *      产物不入仓（可再生产）。
  *   ③ `server.proxy` 只代理**四个后端前缀**（`/api`、`/m`、`/setup` + `/coach-api`）。
+ *      四个前缀**同一个后端端口 `127.0.0.1:8081`**（ADR-061 单进程；`/coach-api/*` 由
+ *      `bridge/api.py` 自己挂到教练的 `/api/*`）。
+ *      ⚠️ 2026-12-20：`/coach-api` 的代理此前指向已删除的独立进程 `:8770` 且做了
+ *      `rewrite → /api`（那是「两个进程两个 app」的时代）。单进程下照旧写会
+ *      `ECONNREFUSED`（本地 `npm run dev` 调教练直接死）—— **不要**再加 `rewrite`：
+ *      Caddy 那边同样不改写，两条路必须同一语义。
  *      这是开发态让 Vite dev server 与后端同源的手段，**不是**第二个 HTTP 出口：
  *      生产态没有 Node 运行时，浏览器直连 bridge / 反代。
- *      `/coach-api` 是教练（agent v2，独立进程 :8770）：改写回它的 `/api/*`，
- *      与生产 Caddy 的 `handle_path` 同一语义 —— 两边不一致时"本地好使线上 404"。
  */
 /**
  * 手动分包：把**四个稳定的 vendor 桶**拆出来（Stage 2 新增，ADR-035）。
@@ -59,12 +63,12 @@ export default defineConfig({
       '/api': { target: 'http://127.0.0.1:8081', changeOrigin: true },
       '/m': { target: 'http://127.0.0.1:8081', changeOrigin: true },
       '/setup': { target: 'http://127.0.0.1:8081', changeOrigin: true },
-      // 教练（agent v2，独立进程 :8770）—— 同源 `/coach-api/*` 改写成它的 `/api/*`。
-      // 生产是 Caddy 做同一件事；开发态靠这条代理，所以**两边的前缀语义必须一致**。
+      // 教练（同一进程的 `CoachApiMount`，**同一个 8081**，ADR-061）。
+      // ⚠️ 不改写路径：`/coach-api/<x>` 由 bridge 自己映射到教练的 `/api/<x>`；
+      //    这里再 `rewrite` 会得到 `/api/api/...`（生产 Caddy 同样不做 rewrite，两边必须一致）。
       '/coach-api': {
-        target: 'http://127.0.0.1:8770',
-        changeOrigin: false,
-        rewrite: (p) => p.replace(/^\/coach-api/, '/api'),
+        target: 'http://127.0.0.1:8081',
+        changeOrigin: true,
         configure: (proxy) => {
           // SSE 必须关掉代理缓冲，否则"流式"会变成"一次性吐完"（观感是卡住十几秒后整段出来）
           proxy.on('proxyRes', (proxyRes) => {
