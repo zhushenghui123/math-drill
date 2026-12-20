@@ -8,6 +8,8 @@
     /api/kp         GET|HEAD               考点目录
     /api/attempts   GET|HEAD               做题聚合（复盘用）
     /api/judge      POST                   判分 + 落库（ADR-003 / ADR-007）
+    /api/question   GET|HEAD               单题（含 answer/analysis）—— **只给 browser**（ADR-063）
+    /api/settings   PUT                    settings 段的版本仲裁写 —— **只给 browser**（ADR-063）
     /m/<模块>/<rpc> GET|HEAD|POST|PUT       模块 rpc（入参 = body ⊕ query）
     <其余>          GET|HEAD|POST|PUT       静态面（匿名可读）
 
@@ -186,6 +188,64 @@ def build_router(bridge: Bridge) -> APIRouter:
         status, body = bridge.judge_request(parse_json_payload(request),
                                             user=principal.user)
         return json_response(int(status), body)
+
+    # ---------------------------------------------------------------- /api/question
+    @r.api_route("/api/question", methods=READ_METHODS, include_in_schema=False)
+    def api_question(request: Request) -> Response:  # noqa: ANN202
+        """单题（含 answer / analysis）—— **只给 browser 身份**（ADR-063）。
+
+        和 `/api/judge` 同一条判据、同一个理由：这条面回的是标准答案与解析，给 agent
+        （服务间 Bearer）就是绕开 ADR-016 决策 4 的答案分层。**fail-closed**：不是浏览器
+        会话一律 403，不"给半份"（不给 answer 的版本另有 `/m/qbank/detail`，那才是 agent 的面）。
+        """
+        principal = _principal(request)
+        if principal.identity != "browser":
+            return json_response(HTTPStatus.FORBIDDEN, {"error": "forbidden"})
+        qid = (parse_qs(request.url.query).get("qid") or [""])[0]
+        if not qid:
+            return json_response(HTTPStatus.BAD_REQUEST,
+                                 {"error": ErrorCode.MALFORMED_REQUEST.value,
+                                  "message": "需要 qid"})
+        question = bridge.single_question(qid, with_answer=True, user=principal.user)
+        if question is None:
+            return json_response(HTTPStatus.NOT_FOUND,
+                                 {"error": ErrorCode.UNKNOWN_QID.value,
+                                  "message": f"题库没有 {qid}"})
+        return json_response(HTTPStatus.OK, {"question": question})
+
+    # ---------------------------------------------------------------- /api/settings
+    @r.api_route("/api/settings", methods=["PUT"], include_in_schema=False)
+    def api_settings_put(request: Request) -> Response:  # noqa: ANN202
+        """设置（`blob.settings` 段）的**显式写口**（ADR-063）。
+
+        为什么不是 `PUT /api/state`：`settings` 的合并规则是 `server_authoritative`
+        （`core/store.py` 的 `MERGE_RULES`），整块 PUT 会**跳过**它 —— 那是"两台设备
+        不会互踩"的保证，不能为了省一个端点撤掉。所以设置走自己的一条版本仲裁写：
+        同样 `base_version` 不符 → **409 + latest**，同样知道 `settings` 是非 dict 就 400。
+
+        为什么只给 browser：这一页改的是"人自己的偏好"（考试范围 / 倒计时 / 每日新学量），
+        控制台是它唯一的编辑面；agent 侧要改设置的场景目前不存在，**有需求再开**（fail-closed）。
+        """
+        principal = _principal(request)
+        if principal.identity != "browser":
+            return json_response(HTTPStatus.FORBIDDEN, {"error": "forbidden"})
+        payload = parse_json_payload(request)
+        base = payload.get("base_version", -1)
+        if isinstance(base, bool) or not isinstance(base, (int, str)):
+            return json_response(HTTPStatus.BAD_REQUEST,
+                                 {"error": ErrorCode.MALFORMED_REQUEST.value,
+                                  "message": "base_version 必须是整数"})
+        settings = payload.get("settings")
+        if not isinstance(settings, dict):
+            return json_response(HTTPStatus.BAD_REQUEST,
+                                 {"error": ErrorCode.MALFORMED_REQUEST.value,
+                                  "message": "settings 必须是对象"})
+        try:
+            blob = bridge.store.put_settings(base, settings, user=principal.user)
+        except ConflictError as exc:
+            return json_response(HTTPStatus.CONFLICT,
+                                 {"error": "conflict", "latest": exc.latest})
+        return json_response(HTTPStatus.OK, blob)
 
     # ---------------------------------------------------------------- /m/<模块>/<rpc>
     @r.api_route("/m/{rest:path}", methods=DRILL_METHODS, include_in_schema=False)

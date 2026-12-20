@@ -1049,3 +1049,117 @@ class WriteMethodGateCase(ServerCase):
         status, out, _ = _req(self.url("/m/qbank/list?limit=1"), cookie=self.cookie,
                               headers={"Origin": "https://evil.example"})
         self.assertEqual(status, 200, out)
+
+
+class SingleQuestionAndSettingsCase(ServerCase):
+    """ADR-063：单题面（`/api/question`）与设置写口（`/api/settings`）。
+
+    两条都**只给浏览器会话**（和 `/api/judge` 同一条判据）：
+      · `/api/question` 回的是 `answer` + `analysis` ⇒ 给 agent 就是绕开 ADR-016 决策 4；
+      · `/api/settings` 改的是人自己的偏好，控制台是唯一编辑面。
+    闸门是 fail-closed 的：Bearer（agent）→ **403**，匿名 → **401**（凭据门先挡）。
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.store.load_kp([{"id": "c1n1", "title": "数列极限的定义",
+                             "chapter": "第一章 函数、极限与连续", "subject": "calculus",
+                             "exam": "all", "related": None}])
+
+    def test_50_question_gives_answer_only_to_browser(self) -> None:
+        url = self.url(f"/api/question?qid={QUESTION['id']}")
+
+        status, body, _ = _req(url, cookie=self.cookie)
+        self.assertEqual(status, 200, body)
+        q = body["question"]
+        self.assertEqual(q["id"], QUESTION["id"])
+        self.assertEqual(q["stem"], QUESTION["stem"])
+        self.assertEqual(q["answer"], QUESTION["answer"], "浏览器会话该拿得到答案")
+        self.assertEqual(q["analysis"], QUESTION["analysis"])
+        # 形状与今日题单同一份整形（不是第二套契约）
+        self.assertEqual(q["kidTitle"], "数列极限的定义")
+        self.assertEqual(q["chapter"], "第一章 函数、极限与连续")
+        self.assertEqual(q["subject"], "calculus")
+        self.assertIs(q["done"], False)
+        self.assertEqual(q["difficultySource"], "question")
+
+        # agent（服务间 Bearer）→ 403，**一个答案字段都不给**
+        status, out, _ = _req(url, bearer=self.bearer)
+        self.assertEqual(status, 403, out)
+        self.assertEqual(out, {"error": "forbidden"})
+
+        # 匿名 → 401（凭据门在前）
+        status, out, _ = _req(url)
+        self.assertEqual(status, 401, out)
+        self.assertEqual(out["error"], "unauthorized")
+
+        # 入参：缺 qid → 400；不存在的 qid → 404
+        status, out, _ = _req(self.url("/api/question"), cookie=self.cookie)
+        self.assertEqual(status, 400, out)
+        status, out, _ = _req(self.url("/api/question?qid=no-such-qid"), cookie=self.cookie)
+        self.assertEqual(status, 404, out)
+        self.assertEqual(out["error"], "unknown_qid")
+
+        # 作答之后 done/wrong 跟着变（同一份统计口径，不另算）
+        _req(self.url("/api/judge"), method="POST",
+             body={"qid": QUESTION["id"], "raw_answer": QUESTION["answer"]},
+             cookie=self.cookie)
+        status, body, _ = _req(url, cookie=self.cookie)
+        self.assertEqual(status, 200, body)
+        self.assertIs(body["question"]["done"], True)
+        self.assertIs(body["question"]["wrong"], False)
+
+    def test_51_settings_put_is_version_checked(self) -> None:
+        status, blob, _ = _req(self.url("/api/state"), cookie=self.cookie)
+        self.assertEqual(status, 200, blob)
+        base = blob["server_version"]
+
+        want = {"examTrack": "math2", "examDate": "2027-12-25", "dailyNew": 3}
+        status, out, _ = _req(self.url("/api/settings"), method="PUT",
+                              body={"base_version": base, "settings": want},
+                              cookie=self.cookie)
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out["server_version"], base + 1)
+        self.assertEqual(out["data"]["settings"], want)
+
+        # 读回：`GET /api/state` 的 settings 段就是它（不是第二份真值）
+        status, blob2, _ = _req(self.url("/api/state"), cookie=self.cookie)
+        self.assertEqual(status, 200, blob2)
+        self.assertEqual(blob2["data"]["settings"], want)
+
+        # 版本仲裁：拿旧版本号再写 → 409 + latest（与 /api/state 同一形状）
+        status, out, _ = _req(self.url("/api/settings"), method="PUT",
+                              body={"base_version": base, "settings": {"dailyNew": 1}},
+                              cookie=self.cookie)
+        self.assertEqual(status, 409, out)
+        self.assertEqual(out["latest"]["server_version"], base + 1)
+
+        # 入参：settings 不是对象 / base_version 是 bool → 400
+        status, out, _ = _req(self.url("/api/settings"), method="PUT",
+                              body={"base_version": base + 1, "settings": [1, 2]},
+                              cookie=self.cookie)
+        self.assertEqual(status, 400, out)
+        status, out, _ = _req(self.url("/api/settings"), method="PUT",
+                              body={"base_version": True, "settings": {}},
+                              cookie=self.cookie)
+        self.assertEqual(status, 400, out)
+
+        # 只给浏览器：agent → 403、匿名 → 401；方法不对 → 404（本仓口径）
+        status, out, _ = _req(self.url("/api/settings"), method="PUT",
+                              body={"base_version": base + 1, "settings": {}},
+                              bearer=self.bearer)
+        self.assertEqual(status, 403, out)
+        status, out, _ = _req(self.url("/api/settings"), method="PUT",
+                              body={"base_version": base + 1, "settings": {}})
+        self.assertEqual(status, 401, out)
+        status, out, _ = _req(self.url("/api/settings"), cookie=self.cookie)
+        self.assertEqual(status, 404, out)
+
+        # settings 是 server_authoritative：整块 PUT /api/state 仍然**动不了它**
+        status, out, _ = _req(self.url("/api/state"), method="PUT",
+                              body={"base_version": base + 1,
+                                    "data": {"settings": {"dailyNew": 6}}},
+                              cookie=self.cookie)
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out["data"]["settings"], want,
+                         "整块 PUT 必须仍然跳过 settings（否则两台设备互踩）")

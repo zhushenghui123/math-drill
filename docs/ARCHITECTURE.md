@@ -527,8 +527,8 @@ math-drill/
 ### 11.5 路由权威与权限门的落位（质检官 S2 定案）
 
 - **HTTP 面唯一持有者 = `bridge/api.py`**，且**它就是进程入口**（`python3 -m bridge.api`）。对齐决策人 whale-moe 的 `bridge/control_api.py` 章（一台轻服务器 = 静态资源 + JSON API）。**原 v2.2 的 `core/server.py` 已从树中删除**——它会造成 `core→bridge` 违规边（ADR-010）。`core/registry.py` 仍是被 bridge 调用的装载器。
-- **MANIFEST 不再声明 routes**（撤回 v2.1 §10.C#2 的「注册路由」表述），模块只声明回调 `rpc[]`（函数名清单）；bridge 统一以 **`/m/<module>/<rpc>`** 挂载；**bridge 自有端点恰好五个**：`/api/state`、`/api/judge`、`/api/daily`、**`/api/kp`**、**`/api/attempts`**（⚠️ 原「固定四个」为笔误；§1 图中的 `/api/questions` 是**离线打包路径**，非运行时端点——已修正）。
-- **引导端点 `/setup` 是唯一不过凭据门的入口**（v2.7 补，回应复核 B2；**v2.15 措辞对齐**：门里现在有两种凭据）：它就是「换取凭证」的入口，若也过门则永远拿不到 cookie（部署死锁）。它只受 §13.3 的独立限速，不参与统一过滤器；上一句的「恰好五个」专指 `/api/*` 自有端点，**不含 `/setup`**。
+- **MANIFEST 不再声明 routes**（撤回 v2.1 §10.C#2 的「注册路由」表述），模块只声明回调 `rpc[]`（函数名清单）；bridge 统一以 **`/m/<module>/<rpc>`** 挂载；**bridge 自有端点恰好七个**：`/api/state`、`/api/judge`、`/api/daily`、**`/api/kp`**、**`/api/attempts`**、**`/api/question`**、**`/api/settings`**（v2.52/ADR-063 加后两个，均只给 browser 会话；⚠️ 原「固定四个」为笔误；§1 图中的 `/api/questions` 是**离线打包路径**，非运行时端点——已修正）。
+- **引导端点 `/setup` 是唯一不过凭据门的入口**（v2.7 补，回应复核 B2；**v2.15 措辞对齐**：门里现在有两种凭据）：它就是「换取凭证」的入口，若也过门则永远拿不到 cookie（部署死锁）。它只受 §13.3 的独立限速，不参与统一过滤器；上一句的「恰好七个」专指 `/api/*` 自有端点，**不含 `/setup`**。
 - **片 4（2026-12-17）分层的落位**：`bridge/api.py` 仍是**唯一的 HTTP 持有者与进程入口**，但内部拆成七件（见 §11.9 的 bridge 段）。三条实现层面的契约跟着分层搬家：① **429 → 401 → 400** 的次序由 `middleware.py` 的 `DrillGateMiddleware`（限速 → 鉴权 → 请求体上限）保证，旧实现是 `_dispatch` 里的三段 `if`；② **方法不对 → 404 `not_found`（不是 405）** 由 `api.py` 的 `StarletteHTTPException` 处理器折出来（Starlette 默认是 405 + `Allow`）；③ **这一面永远不出 422** —— 请求体不用 pydantic 模型（FastAPI 的校验在读体之后且返 422），由闸门缓冲成字节、路由自己 `json.loads`。中间件一律**纯 ASGI**（`@app.middleware("http")` / `BaseHTTPMiddleware` 会整块吞掉响应体 ⇒ 片 5 之后同一进程里的教练 SSE 流会被缓冲到结束才吐）。
 - **安全后果（质检官警告的正解）**：全部 `/m/*` 与 `/api/*` 经 **bridge 单点凭据门 + rate-limit**（凭据 = 浏览器会话 cookie **或** 服务间 Bearer，二者互不可替代；**加鉴权路径不加端点**，见 ADR-015 决策 3）——test_api.py 现在可以写了（单一过滤器；**唯一例外见上一条**）。
 
@@ -580,7 +580,7 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │       └── README.md
 ├── bridge/                        # ★ 装配层（片 4 分七件；HTTP 面仍**只有它**持有）
 │   ├── api.py                     # ★ 进程入口（python3 -m bridge.api）+ FastAPI 装配：HTTP 唯一持有者
-│                                  #   （凭据门 + rate-limit + 挂载 /m/* 与**五个** /api/*；v2.15 措辞对齐、v2.20 更正"三个"这个陈旧计数）
+│                                  #   （凭据门 + rate-limit + 挂载 /m/* 与**七个** /api/*；v2.15 措辞对齐、v2.20 更正"三个"这个陈旧计数）
 │                                  #   ⚠️ 模块路由入参 = JSON body ⊕ 查询串（ADR-017 决策 6）
 │                                  #   片 4 起只做装配：create_app / build / main + 异常处理器 + 中间件接线
 │   ├── config.py                  # config/server.toml → Config（pydantic-settings，**只挂 TOML 源**；无 env/CLI 覆盖）
@@ -592,7 +592,7 @@ math-drill/                        # 仓库根（落盘路径见 IMPLEMENTATION_
 │                                  #   RateLimiter（limits 的 MemoryStorage + FixedWindowRateLimiter）+ json_response()
 │   ├── static.py                  # StaticSite：路径合法性（dotfile / tests/** / 兄弟目录软链 403）+ MIME 表 + HTML no-cache
 │   ├── service.py                 # 业务数据面（Bridge / UserScopedStore）：判定 · 做题聚合 · 题单（片 5 的进程内适配器打这里）
-│   ├── drill_routes.py            # 研数路由（FastAPI APIRouter）：/setup · 五个 /api/* · /m/{rest} · 静态兜底（端点全同步 def）
+│   ├── drill_routes.py            # 研数路由（FastAPI APIRouter）：/setup · 七个 /api/* · /m/{rest} · 静态兜底（端点全同步 def）
 │   ├── coach_adapter.py           # ★ 片 5：进程内适配器（唯一同时碰 core/bridge 与 coach 的桥；
 │                                  #   `identity=agent` / `with_answer=False` **硬编码**，九个方法与 `MathDrillClient` 同构）
 ├── modules/                       # 一切功能：每处 = manifest.json + module.py + [page.html] + README.md + tests/
@@ -1040,7 +1040,7 @@ tau_days = 10                     # ⚠️ 预留：选题器当前**未使用**
 | `frontend/dist/assets/**` | 前端资源（文件名带内容哈希） | 直接映射（`/assets/...`）；生产 Caddy 打 `immutable` 长缓存，靠哈希兜住 |
 | `web/` | **双轨回滚保留**（不是静态根） | bridge 不服务它；回滚 = `static_root` 改回 `"web"` + 重启。退役走独立 PR（观察期后另开） |
 | `tests/**`（任何静态根下）| node 测试 | ⛔ **禁止对外暴露**（403）；同时对任何 dotfile 一律 403（规则按 URL 前缀判定，与静态根无关） |
-| `/api/state`、`/api/judge`、`/api/daily`、`/api/kp`、`/api/attempts` | bridge 自有端点（五个；只读两个见 ADR-016） | 经**凭据门**（浏览器 cookie **或** 服务间 Bearer）+ 限速（桶键按身份，见 §13.1 注①） |
+| `/api/state`、`/api/judge`、`/api/daily`、`/api/kp`、`/api/attempts`、`/api/question`、`/api/settings` | bridge 自有端点（七个；只读两个见 ADR-016；`/api/question` 与 `/api/settings` 只给浏览器会话，见 ADR-063） | 经**凭据门**（浏览器 cookie **或** 服务间 Bearer）+ 限速（桶键按身份，见 §13.1 注①） |
 | `/m/<module>/<rpc>` | 模块 RPC（bridge 统一挂载） | 同上，无例外面 |
 | `/setup` | 一次性凭据入口 | ⚠️ **不过 token 门**（唯一例外——它就是换取凭证的入口）；见 §13.3，**独立限速** |
 
@@ -1104,7 +1104,7 @@ tau_days = 10                     # ⚠️ 预留：选题器当前**未使用**
 | **C1 树 ↔ 契约双向映射** | **路径 token 的语法（v2.10 定死）**：反引号包裹 **且** 满足其一 —— (a) 以已知顶层域开头（`core/ bridge/ modules/ generators/ contracts/ config/ web/ frontend/ dsh/ tests/ scripts/ deploy/ docs/ data/ references/ patches/`，见 §11.9 纪律 1）(b) 仓库根文件（`README.md` / `LICENSE` / `ATTRIBUTION` / `THIRD_PARTY_NOTICES.md` / `.gitignore`）。每命中一条 ⇒ 必须在 §11.9 树里出现；反向：树里每个条目至少被引用一次 | 悬空引用 / 树外文件 | v2.6 `config/server.toml`；v2.8 `patches/`、`tests/test_registry.py`；v2.47 `frontend/`（加 TOP_DOMAINS 时同批补的） |
 | **C2 同值多定义** | **单源清单**（`bind_host` / `port` / `data_dir` / token 路径 / `cookie_name` / `cookie_ttl_days` / 限速参数 / 表名 / `schema_version` / 上游 pin sha / `/api/*` 端点集合 = **11 组**；⚠️ `tau_days` 2026-10-14 移出（**死参数**，见缺陷-23））的**合法定义域只有 3 处**：① §13.1 的表 ② §11.9 树的注释 ③ `config/server.toml` / `server.example.toml` 样本。域外出现 → 红；域内两处**数值不一致** → 红；toml 样本行必须带可正则标记 `# 单源：<key>`（把"优先级声明"变成能 grep 到的短语）。⚠️ **机械校验覆盖面（v2.28 如实标注）**：`scripts/refcheck.py` 的 `SINGLE_SOURCE_KEYS` 覆盖 **7 组**（`bind_host` / `port` / `data_dir` / `cookie_name` / `cookie_ttl_days` / 限速参数）；**另 3 组目前无机械校验**（**token 路径** / 表名 / `schema_version`）—— 这 3 组全靠人工与 ADR 纪律。⚠️ 原写「另 5 组」里，**上游 pin sha 由 C3 查**（本表 C3 行④）、**`/api/*` 端点集合由 C2b 查**（`ENDPOINT_SET_EXPECTED`）—— 那两条不是「无校验」，是「校验在别的类里」（复核报告 缺陷-30） | 双真源 | v2.6 `data_dir`；v2.8 端口；**v2.28 清单补 `tau_days`（11 → 12 组）并如实标注 5 组无校验**（原表声明与实现不符：`tau_days` 在 `SINGLE_SOURCE_KEYS` 里却不在本表） |
 | **C3 文档自陈数字** | **声明式清单（v2.10 定死真值来源）**：① 「共 N 行」→ `wc -l docs/*.md` 合计 ② 「N 条清单 / N 项」→ 同批次 ADR 编号项计数（`DECISIONS.md` 对应小节）③ 测试基线 `511` → 在 fork 里实跑 `node web/tests/run-all.js` ④ 上游 pin sha → 在 fork 里 `git rev-parse HEAD` ⑤ 验收项数（§12.4 的 ①..⑫/⑪b）→ 逐条计数。任一不符 → 红 | 账本漂移 | v2.8「6 清单 vs 13 清单」；行数自陈 1724 vs 1744 |
-| **C2b 端点集合与计数短语** | `ENDPOINT_SET_EXPECTED`（`/api/attempts` `/api/daily` `/api/judge` `/api/kp` `/api/state` 五个）与文档里「恰好五个」类**计数短语**必须一致；绿的输出必须自报这一类（漏报 == 该类「不存在」） | 端点集合漂移（加/删端点却漏改活载体） | v2.28 加；⚠️ v2.29 实测**漏抓**一处陈旧计数（§11.9 的「挂载 /m/* 与三个 /api/*」），因为计数短语正则只认「恰好」那一路 —— 见复核报告 缺陷-30 |
+| **C2b 端点集合与计数短语** | `ENDPOINT_SET_EXPECTED`（`/api/attempts` `/api/daily` `/api/judge` `/api/kp` `/api/question` `/api/settings` `/api/state` 七个）与文档里「恰好七个」类**计数短语**必须一致；绿的输出必须自报这一类（漏报 == 该类「不存在」） | 端点集合漂移（加/删端点却漏改活载体） | v2.28 加；⚠️ v2.29 实测**漏抓**一处陈旧计数（§11.9 的「挂载 /m/* 与三个 /api/*」），因为计数短语正则只认「恰好」那一路 —— 见复核报告 缺陷-30 |
 | **C4 部署件入树** | `deploy/` 下的**顶层条目**必须在 §11.9 树里被点名（内部文件由 C1 的反向检查兜） | 磁盘上新增了部署件、树里没写（C1 的两个方向都扫不到） | v2.36 加；⚠️ 判据目前是**子串匹配**（复核报告 缺陷-30④：`deploy/tmpfiles.d/` 靠变更行里的宿主路径 `/etc/tmpfiles.d/math-drill.conf` 蒙混过关） |
 
 **豁免表（C1 必须内置）**：§2、§10.B、§9 变更记录、ADR 背景段里的历史旧名（`qa` 表名、`server/config.py`、`web/pages`、`core/server.py`、`config/modules.yaml`）；**规划期路径 `linalg-drill/**`**（`IMPLEMENTATION_BRIEF` §0.6/§1 用它指代"现行位置"，T0 迁移后即不存在——v2.10 加入，否则首跑当天报红）；以及**宿主态路径白名单**——`/etc/math-drill/**`、`/opt/math-drill`、`/var/lib/math-drill`、`/var/log/math-drill.log`、`/var/backups/math-drill/`、`/root/obsidian-livesync/Caddyfile`（这些本就不在仓库树里，不豁免首跑会被几十条假红淹没，第二次就没人跑了）。

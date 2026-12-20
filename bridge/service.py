@@ -256,6 +256,27 @@ class Bridge:
                             today=today, tau_days=self.cfg.tau_days)
         return [self._daily_question_json(r, stats, kp, adiff, with_answer=with_answer) for r in picked]
 
+    def single_question(self, qid: str, *, with_answer: bool, user: str = "owner") -> dict | None:
+        """**单题**（`/api/question`，ADR-063）—— 任意题都能拿到「题目本体 + 它在哪 + 练没练过」。
+
+        复用 `_daily_question_json` 的整形（**同一个形状**，不是第二套契约）：
+        题面 / 选项 / 题型 / 章节考点 / 生效难度 / done·wrong，`with_answer` 决定
+        answer+analysis 在不在（判据在路由那层，和 `/api/daily` / `/api/judge` 一样写死）。
+
+        为什么要有它：之前 answer/analysis **只随今日题单下发** ⇒ 两道产品缝
+        （复核回件 2026-12-20）：① 题库里任何一道题只能"看着"、不能练（不在今日题单
+        ⇒ 拿不到答案）；② SM-2 复习翻面时，不在今日题单的卡只能写一句"标准答案未在复习
+        通道下发"。不是缺数据，是缺一条**浏览器会话可用的单题读法**。
+        """
+        row = self.store.question_full(qid)
+        if row is None:
+            return None
+        stats = {r["qid"]: r for r in self.store.list_attempt_stats(user=user)}
+        kp = {r["id"]: {"chapter": r["chapter"], "subject": r["subject"], "title": r["title"]}
+              for r in self.store.list_kp()}
+        return self._daily_question_json(row, stats, kp, self.store.latest_difficulties(),
+                                         with_answer=with_answer)
+
     def daily_plan_meta(self, *, user: str = "owner") -> dict:
         """当天题单的**来源**（ADR-027）：控制台据此判断"我缓存的那份是不是过期了"。"""
         day = date.today().isoformat()

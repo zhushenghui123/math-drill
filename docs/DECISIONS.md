@@ -2352,3 +2352,67 @@ agent_post_judge => HTTP/1.1 200 OK | {"canonical": "SECRET_ANSWER_42", ...}
 - `docs/ARCHITECTURE.md` 真值树补两行（`docs/GIT_WORKFLOW.md`、`scripts/prepush_check.sh`）+ docs 计数 10 → **11 篇**。
 - `docs/OPEN_SOURCE.md` 回写两处已决事项（D1 提交作者身份 · D9 历史 101 KB 语料留痕）与「公有仓 ⇒ 域名已公开」的明账。
 - `refcheck` 全绿（C1 树↔契约要把新文件都点名）。
+
+## ADR-063 · 两个浏览器专属端点：单题面 `/api/question` 与设置写口 `/api/settings`（2026-12-20）
+
+**背景（复核回件 2026-12-20 的三条"产品没闭环"，同一个病因）**
+
+答案与解析**只随今日题单下发**（`/api/daily` 的 `with_answer`），而题库浏览那一面
+（`/m/qbank/list|detail`）**结构上没有** answer/analysis（ADR-017 决策 3 的列白名单，
+正确且必须保留）。两条合起来就是：
+
+1. **题库里任何一道题只能"看"，不能练** —— 不在今日题单 ⇒ 拿不到答案 ⇒ 前端
+   `QuestionDetail.tsx` 只好把「去练这道题」入口按 `inDaily` 藏起来，并在那儿写一段
+   "复制题号让 Agent 排入今日题单"的绕路文案。
+2. **SM-2 复习翻面时答案经常是空的** —— 复习卡大多是历史错题、并不在今天的题单里，
+   `ReviewPage.tsx` 只能退到一句"标准答案未在复习通道下发"。
+3. **设置页写不回服务端** —— `core/store.py` 有 `put_settings()`（就是为"客户端改设置 =
+   显式 PUT 特殊段"写的），`UserScopedStore` 白名单里也有它，**但没有任何 HTTP 路由调它**。
+   于是 `examTrack` / `examDate` / `dailyNew` 只能落 `localStorage`，手机与桌面各一份。
+
+**决策**
+
+加两个 `bridge` 自有端点（端点集合 **5 → 7**）：
+
+| 端点 | 方法 | 身份 | 干什么 |
+|---|---|---|---|
+| `/api/question?qid=` | GET / HEAD | **browser 专属** | 单题：题面 + `answer` + `analysis` + 章节/考点/生效难度/`done`/`wrong` |
+| `/api/settings` | PUT | **browser 专属** | 版本仲裁写 `blob.settings`（`base_version` 不符 → 409 + `latest`） |
+
+- **身份判据与 `/api/judge` 同一条**（ADR-062）：`principal.identity != "browser"` ⇒
+  `403 {"error": "forbidden"}`，fail-closed、**不"给半份"**（不给 answer 的版本早就有了，
+  是 `/m/qbank/detail`，那才是 agent 的面）。判据只写在路由这一层，是全仓第二处
+  `identity` 闸，与 `/api/daily` 的 `with_answer` 同一个源（`bridge/auth.py` 的每请求单点）。
+- **单题的形状不是第二套契约**：走 `Bridge.single_question()` → 复用 `_daily_question_json`，
+  与今日题单逐字段同形（前端拿到就能直接喂答题区，不用转译）。
+- **取全列用新的访问器** `Store.question_full()`，**不动** `get_question_view()` 的
+  列白名单 —— 泄漏需要**同时**改错两处。
+- **设置为什么不并进 `PUT /api/state`**：`settings` 的合并规则是 `server_authoritative`，
+  整块 PUT 会跳过它；那是"两台设备不互踩"的保证。所以设置走自己那条版本仲裁写，
+  冲突语义与 `/api/state` 逐字一致（409 + latest）。
+- **设置为什么只给 browser**：那一页改的是"人自己的偏好"，控制台是唯一编辑面。
+  agent 侧目前没有改设置的需求 —— **有需求再开**，现在 fail-closed。
+
+**同批必须改的活载体**（ADR-016 代价 1 的教训：加/删端点不许只改实现）
+
+`bridge/api.py` docstring（五→七）· `docs/ARCHITECTURE.md` §11.5 主句 + 同段回指 +
+§11.9 树两处注释 + §13.2 表 + §14.1 C2b 行 · `scripts/refcheck.py` 的
+`ENDPOINT_SET_EXPECTED` · `bridge/drill_routes.py` 路由表 · 上面这张表所在的 ADR。
+（`refcheck C2b` 会当场把这些逐个报出来 —— 它这次是**先红给我看**再改齐的。）
+
+**代价**
+
+1. 端点集合 5 → 7：以后每加一个答案面/写面都要重新过一遍"四处活载体"，摩擦回来了。
+   换来的是**不动** `/m/*` 那层（模块 rpc 至今拿不到 `identity`，这是能保持住的）。
+2. `/api/question` 一次只回一题 ⇒ 前端要整卷刷题仍得走 `/api/daily`；这条面只服务
+   "点进来就做这一道"。
+3. 设置写口只给 browser ⇒ DSH 插件与 agent 读不到、也改不了 `settings`（读：`/api/state`
+   照旧有；改：没有）。若哪天 agent 要替他设考试日期，是**再开一个口**，不是放开这条。
+4. 前端两条写路径（`PUT /api/state` 与 `PUT /api/settings`）会**各自**推进 `server_version`
+   ⇒ 并发写会 409。前端按"先状态后设置、409 取 `latest` 重放一次"处理。
+
+**验收**：`tests/test_api.py` 的 `SingleQuestionAndSettingsCase`（2 条 × 4 个用例口径）——
+浏览器 200 且带 answer/analysis；Bearer **403** 且响应体只有 `{"error":"forbidden"}`；
+匿名 401；缺 qid 400 / 未知 qid 404；settings 写读回一致、旧版本 409、非 dict 400、
+整块 `PUT /api/state` 仍然跳过 `settings`。`contract_diff --strict-new` 87/0/0（新增端点
+不落在冻结契约里）。

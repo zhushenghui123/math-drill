@@ -897,6 +897,23 @@ class Store:
     def question_count(self) -> int:
         return int(self.conn.execute("SELECT COUNT(*) AS c FROM questions").fetchone()["c"])
 
+    #: 单题**全列**（含 answer / analysis）—— 和 `_VIEW_COLS` 是**两个**访问器，别合并。
+    _FULL_COLS = ("id, kid, type, answer_type, stem, options, answer, analysis,"
+                  " difficulty, source")
+
+    def question_full(self, qid: str) -> dict | None:
+        """单题全列（**含** answer / analysis）；没有则 None（ADR-063）。
+
+        为什么不能复用 `get_question_view()`：那个访问器**结构上就没有** answer/analysis
+        （ADR-017 决策 3，题库浏览用）。也为什么不能把列加回去：那是"看得见"的面，
+        而这一条只服务**浏览器会话的单题面**（`/api/question`，判据在路由那层写死）。
+        两个访问器并存、各自只被一条路调用 —— 想泄题得**同时**改错两处。
+        """
+        row = self.conn.execute(
+            f"SELECT {self._FULL_COLS} FROM questions WHERE id = ?", (qid,)
+        ).fetchone()
+        return dict(row) if row else None
+
     # ------------------------------------------------------------ 语料出处（ADR-019）
     #: v9 的 5 个**结构列**（旁表，不在 `questions`）。`backfill_structure.py` 写
     #: chapter/section/topic/number_label，`split_question_types.py` 写 answer_source。
