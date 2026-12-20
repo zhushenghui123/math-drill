@@ -78,6 +78,7 @@ _OPENER = urllib.request.build_opener(_NoRedirect)
 
 def _req(url: str, *, method: str = "GET", body: dict | None = None,
          cookie: str | None = None, bearer: str | None = None,
+         headers: dict | None = None,
          timeout: float = 5.0, follow: bool = False) -> tuple[int, dict, dict]:
     """`cookie` / `bearer` 是本测试的**两个独立凭据通道**；都不传 = 匿名。
 
@@ -92,6 +93,8 @@ def _req(url: str, *, method: str = "GET", body: dict | None = None,
         req.add_header("Cookie", cookie)
     if bearer is not None:
         req.add_header("Authorization", f"Bearer {bearer}")
+    for hk, hv in (headers or {}).items():
+        req.add_header(hk, hv)
     try:
         opener = urllib.request.urlopen if follow else _OPENER.open
         with opener(req, timeout=timeout) as r:
@@ -970,3 +973,79 @@ class QBankSurfaceCase(ServerCase):
         for f in ("chapter", "total", "done", "mastered", "coverage", "score",
                   "accuracy", "attempts", "kids"):
             self.assertIn(f, g)
+
+
+class WriteMethodGateCase(ServerCase):
+    """写 rpc 的方法闸 + 写方法的 Origin 闸（2026-12-20 安全收口）。
+
+    两条各挡一类 CSRF：
+      · `/m/<模块>/<rpc>` 此前四种方法全放行 ⇒ `GET /m/qbank/set_difficulty?…` 能写库
+        （一条链接 / 一个 `<img src>` 就行）。现在写 rpc 只许 POST/PUT，其余回 **404**
+        （与本仓「方法不对 → 404 不是 405」同口径）。
+      · 写方法（POST/PUT/PATCH/DELETE）带了 `Origin` 就必须与 `Host` 同源，否则 **403**。
+        缺 `Origin` 放行（curl / 测试 / 同机脚本）；`Origin: null` 一律视为不同源。
+    """
+
+    def _difficulty(self, qid: str) -> int:
+        row = self.store.conn.execute(
+            "SELECT difficulty FROM questions WHERE id = ?", (qid,)).fetchone()
+        return int(row["difficulty"])
+
+    def test_48_write_rpc_rejects_get_and_head(self) -> None:
+        url = self.url(f"/m/qbank/set_difficulty?qid={QUESTION['id']}&difficulty=4"
+                       f"&reason=csrf&src=dsh")
+        for method in ("GET", "HEAD"):
+            status, body, _ = _req(url, method=method, cookie=self.cookie)
+            self.assertEqual(status, 404, f"{method} 打写 rpc 必须是 404：{body}")
+        self.assertEqual(self._difficulty(QUESTION["id"]), QUESTION["difficulty"],
+                         "被拒的 GET 不许真的写进库")
+
+        # 只读 rpc 仍然 GET 可用（别把读接口一起闸死）
+        status, _, _ = _req(self.url("/m/qbank/list?limit=1"), cookie=self.cookie)
+        self.assertEqual(status, 200)
+
+        # POST 照旧能写
+        status, out, _ = _req(self.url("/m/qbank/set_difficulty"), method="POST",
+                              body={"qid": QUESTION["id"], "difficulty": 4,
+                                    "reason": "ok", "src": "dsh"}, cookie=self.cookie)
+        self.assertEqual(status, 200, out)
+
+    def test_49_write_requires_same_origin_when_origin_present(self) -> None:
+        host = f"127.0.0.1:{self.port}"
+        body = {"qid": QUESTION["id"], "raw_answer": QUESTION["answer"]}
+
+        # 跨源 Origin ⇒ 403，且**不产生** Set-Cookie（滑动续期只给真通过的写请求）
+        status, out, hdrs = _req(self.url("/api/judge"), method="POST", body=body,
+                                 cookie=self.cookie,
+                                 headers={"Origin": "https://evil.example"})
+        self.assertEqual(status, 403, out)
+        self.assertIsNone(hdrs.get("set-cookie"))
+        self.assertEqual(self._difficulty(QUESTION["id"]), QUESTION["difficulty"])
+
+        # `Origin: null`（沙箱 iframe / 隐私模式）同样拒
+        status, out, _ = _req(self.url("/api/judge"), method="POST", body=body,
+                              cookie=self.cookie, headers={"Origin": "null"})
+        self.assertEqual(status, 403, out)
+
+        # 同源 Origin ⇒ 正常
+        status, out, _ = _req(self.url("/api/judge"), method="POST", body=body,
+                              cookie=self.cookie,
+                              headers={"Origin": f"http://{host}"})
+        self.assertEqual(status, 200, out)
+
+        # 不带 Origin ⇒ 放行（curl / 同机脚本 / 测试的默认姿势）
+        status, out, _ = _req(self.url("/api/judge"), method="POST", body=body,
+                              cookie=self.cookie)
+        self.assertEqual(status, 200, out)
+
+        # 写 rpc 也一样：跨源 POST 403
+        status, out, _ = _req(self.url("/m/qbank/set_difficulty"), method="POST",
+                              body={"qid": QUESTION["id"], "difficulty": 4,
+                                    "reason": "x", "src": "dsh"}, cookie=self.cookie,
+                              headers={"Origin": "https://evil.example"})
+        self.assertEqual(status, 403, out)
+
+        # 读方法不看 Origin（GET 无 Origin 或跨源都照旧）
+        status, out, _ = _req(self.url("/m/qbank/list?limit=1"), cookie=self.cookie,
+                              headers={"Origin": "https://evil.example"})
+        self.assertEqual(status, 200, out)

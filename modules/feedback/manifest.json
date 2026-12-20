@@ -6,6 +6,7 @@
     "file",
     "list"
   ],
+  "write_rpc": ["file"],
   "blob_fields": [],
   "deps": [
     "core"

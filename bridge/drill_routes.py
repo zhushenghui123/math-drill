@@ -210,6 +210,12 @@ def build_router(bridge: Bridge) -> APIRouter:
 
         key = next((k for k in (f"modules/{name}", f"generators/{name}")
                     if k in bridge.registry.loaded), f"modules/{name}")
+        # ⚠️ 写 rpc 只许 POST/PUT（2026-12-20 安全收口；manifest 的 `write_rpc` 声明）：
+        #    `/m/*` 四种方法都放行，此前 `GET /m/qbank/set_difficulty?...` 也能写库
+        #    ⇒ 一条链接 / 一个 `<img src>` 就能改题单与难度（CSRF）。方法与不存在的
+        #    rpc 一样回 404（本仓既有口径：方法不对 → 404 不是 405）。
+        if bridge.registry.is_write(key, rpc) and request.method not in ("POST", "PUT"):
+            return json_response(HTTPStatus.NOT_FOUND, {"error": "not_found"})
         try:
             out = bridge.registry.dispatch(key, rpc, payload,
                                           ctx=UserScopedStore(bridge.store, user))

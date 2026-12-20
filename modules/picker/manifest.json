@@ -4,5 +4,6 @@
   "enabled": true,
   "blob_fields": [],
   "rpc": ["plan_write", "plan_read"],
+  "write_rpc": ["plan_write"],
   "description": "当天题单的**写入口**（ADR-027）：agent 排的题单幂等替换落库、控制台当天以它为优先；兜底选题算法本体仍在 core/picker.py"
 }

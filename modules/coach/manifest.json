@@ -6,6 +6,7 @@
     "note",
     "list"
   ],
+  "write_rpc": ["note"],
   "blob_fields": [],
   "deps": [
     "core"

@@ -97,6 +97,18 @@ class Registry:
         for ev in manifest.get("events_emit", []):
             if ev not in event_names():
                 raise ManifestError(f"{name}: events_emit 含未注册事件 {ev!r}（contracts/events.py）")
+        # `write_rpc`（2026-12-20 安全收口）：显式声明**会写库**的 rpc。
+        # bridge 据此拒绝 `GET`/`HEAD` 打写接口 —— 否则一条链接/一个 `img src` 就能改数据
+        # （`/m/*` 允许四种方法，此前写 rpc 也能 GET）。
+        # 校验两条：必须是 `rpc` 的子集（否则是拼错了）；不许出现重复项。
+        writes = manifest.get("write_rpc", [])
+        if not isinstance(writes, list):
+            raise ManifestError(f"{name}: write_rpc 必须是字符串列表")
+        unknown = [w for w in writes if w not in manifest.get("rpc", [])]
+        if unknown:
+            raise ManifestError(f"{name}: write_rpc 含未声明的 rpc {unknown!r}")
+        if len(set(writes)) != len(writes):
+            raise ManifestError(f"{name}: write_rpc 有重复项 {writes!r}")
 
     def _is_enabled(self, manifest: dict) -> bool:
         """启停表优先于 manifest 的 enabled（MODULE_TEMPLATE §2）。"""
@@ -131,6 +143,15 @@ class Registry:
     # ------------------------------------------------------------ 查询
     def rpcs(self) -> dict[str, list[str]]:
         return {k: list(m.get("rpc", [])) for k, m in self.manifests.items()}
+
+    def is_write(self, key: str, rpc_name: str) -> bool:
+        """这个 rpc 会写库吗？（manifest 的 `write_rpc` 声明；未装载的 key 一律 False）。
+
+        bridge 用它决定**方法闸**：写 rpc 只许 `POST`/`PUT`（`GET` 写库 = CSRF 面）。
+        未声明 `write_rpc` 的模块 = 只读（现有 4 个有写动作的模块都显式声明了）。
+        """
+        manifest = self.manifests.get(key) or {}
+        return rpc_name in (manifest.get("write_rpc") or [])
 
     def dispatch(self, key: str, rpc_name: str, payload: dict, ctx):
         """调模块回调：`/m/<module>/<rpc>` 的落点（bridge 调用）。"""

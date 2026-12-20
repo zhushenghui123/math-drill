@@ -8,6 +8,7 @@
     "stem",
     "set_difficulty"
   ],
+  "write_rpc": ["set_difficulty"],
   "blob_fields": [],
   "deps": [
     "core"

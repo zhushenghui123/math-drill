@@ -33,6 +33,7 @@ import time
 import traceback
 import uuid
 from typing import Any, Awaitable, Callable, MutableMapping
+from urllib.parse import urlsplit
 
 import structlog
 from limits import RateLimitItemPerMinute, RateLimitItemPerSecond
@@ -175,6 +176,38 @@ class RateLimiter:
 
 #: 闸门只管这两类前缀（静态面与 `/setup` 自身有别的规则）
 GATE_PREFIXES = ("/api/", "/m/")
+
+#: 会改状态的 HTTP 方法（Origin 闸只管这些；GET/HEAD 是安全方法）
+WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
+
+
+def _origin_ok(scope: Scope) -> bool:
+    """写方法的**同源检查**（CSRF 的第二道；第一道是 `/m/*` 写 rpc 不许 GET）。
+
+    判据只有一条：**带了 `Origin` 就必须与 `Host` 同源**（大小写不敏感的 netloc 比较；
+    `Origin: null` 与解析不出 scheme/netloc 的一律当不同源）。
+    - 缺 `Origin` ⇒ **放行**：现代浏览器对跨站写请求必带 `Origin`，而 curl / 测试 / 同机
+      脚本不带；为了拒它们而误伤本地工具不划算（这条与 `coach/api.py:_check_origin`
+      同口径，那边也只在 Origin 存在时判）。
+    - 同源的 `https://math.zhu2006.xyz` 与 `https://math.zhu2006.xyz:8443` 都能过：
+      比的是 `Origin.netloc` 与 `Host`（Caddy 原样透传 Host，含端口）。
+    """
+    origin = host = None
+    for key, value in scope.get("headers") or ():
+        name = key.lower()
+        if name == b"origin":
+            origin = value.decode("latin-1").strip()
+        elif name == b"host":
+            host = value.decode("latin-1").strip()
+    if not origin:
+        return True
+    try:
+        parts = urlsplit(origin)
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https") or not parts.netloc or not host:
+        return False
+    return parts.netloc.lower() == host.lower()
 
 #: 请求 ID 的合法形状（进头、进日志 ⇒ 不接受任意长/任意控制字符）
 _RID_OK = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
@@ -319,6 +352,13 @@ class DrillGateMiddleware:
         # ② 凭据门
         if principal.identity == "anon":
             await json_response(401, {"error": "unauthorized"})(scope, receive, send)
+            return
+
+        # ③a 写方法的同源检查（CSRF 第二道；2026-12-20 安全收口）
+        #     位置在凭据门之后、请求体判定之前 ⇒ 「429 → 401 → 403 → 400」的次序。
+        #     与 429/401 一样**不带** Set-Cookie（滑动续期只给真通过的 browser 写请求）。
+        if scope.get("method") in WRITE_METHODS and not _origin_ok(scope):
+            await json_response(403, {"error": "forbidden"})(scope, receive, send)
             return
 
         # ③ 滑动续期：已鉴权的**浏览器**请求顺带把 cookie 有效期续上。
