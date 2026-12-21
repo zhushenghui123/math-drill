@@ -43,6 +43,8 @@
 | `disableSelfSignup` | **`false`**（+ `enableSignUp=true`） | 让登录页出现「立即注册」链接、注册页出表单；**注册仍必须有邀请码** —— 因为 signup item `Invitation code` 设了 **`required`**，服务端 `CheckInvitationCode` 对空码直接 `invitation-code-required`（实测）。⚠️ **关掉 `disableSelfSignup` 之后，「匿名可注册」的最后一道闸就是那个 `required` 项**，删它 = 敞开注册。代价：Casdoor 还会开口子给「验证码登录无账号 → 去注册页」，同样要过 signup items 的码 |
 | signup item `Invitation code` | 新增，`visible=true, required=true`（排在 `Confirm password` 之后） | 注册页才有邀请码输入框；Casdoor `CheckInvitationCode` 就是按 `IsSignupItemRequired("Invitation code")` 决定空码放不放行 |
 | signup item `Email` 的 `rule` | 目前 **`No verification`** | **待办**：配好外部 SMTP provider 后改回 `Normal`，把邮箱验证开回来 |
+| oauth2-proxy `--redirect-url` | **`https://math.zhu2006.xyz:8443/oauth2/callback`**（**不能**放 auth 域） | Casdoor 前端 `Wq(redirectUri)`：`redirect_uri` **与 Casdoor 同源**时会把登录请求的 `body.type` 强制回 `login`（不发授权码），登录完落 `/apps` 而不是回调。所以回调要挂到**另一个源**（math），并在这两个 math site block 里加 `handle /oauth2/* { reverse_proxy 127.0.0.1:4180 }`（先于 forward_auth）。APP 的 `redirectUris` 也要有这条（否则提示「重定向 URI … 在许可跳转列表中未找到」） |
+| bridge 的 uvicorn | **`proxy_headers=False`**（`bridge/api.py`） | 默认 `True` + `forwarded_allow_ips` 默认 `127.0.0.1` ⇒ Caddy 的 `X-Forwarded-For` 会被写进 `scope["client"]`，而 `bridge/auth.py` 的边缘身份要求 `client_ip == 127.0.0.1` ⇒ Remote-User 被丢、全站 401（实测：给 8081 加一个 `X-Forwarded-For` 头，`/api/state` 从 200 变 401） |
 | oauth2-proxy `--oidc-groups-claim` | `groups` | Casdoor 的 group claim 就叫 groups |
 | oauth2-proxy `--skip-oidc-discovery` | true + `--login-url/--redeem-url/--oidc-jwks-url` 指向 `https://auth.zhu2006.xyz:8443/...` | 切流前 discovery 会打到旧 Authelia；跳过它启动不依赖外网 |
 | `--whitelist-domain` | `.zhu2006.xyz,.zhu2006.xyz:8443` | **必须带 `:8443`**，否则 8443 的 rd 全被拒（实测） |

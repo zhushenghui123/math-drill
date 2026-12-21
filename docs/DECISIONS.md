@@ -3095,3 +3095,47 @@ plugin 33 · web 647。
 
 **文档**：`deploy/sso/README.md` 的「关键配置」表（`disableSelfSignup` 行改新值 + 新增 `Invitation code` 行）
 与「注册入口」整段重写。ADR-067 的旧句子就地加了指向本条的注。
+
+---
+
+## ADR-073 · 登录回不到研数的两处断点：同源 redirect_uri + uvicorn 把 client 改成了公网 IP（2026-12-21）
+
+**背景**：YG 报「登录成功之后不跳转回研数」。用无头浏览器（playwright + 系统 chrome）真跑一遍才复现 ——
+**curl 版 e2e 一直是绿的（假绿）**，因为它从 127.0.0.1 发请求、也没有走 Casdoor 前端的登录表单。
+
+### ① 登录成功却停在 `auth.zhu2006.xyz:8443/apps`
+
+- 现象：`/api/login` 的 POST body 是 `"type":"login"`（不是 `code`）⇒ 服务端走
+  `form.Type == ResponseTypeLogin` 分支，只回 userId；前端 `oe()` 看到 `s.type==="login"` 就跳 `/apps`。
+- 根因（Casdoor 4.38 前端源码）：`K(e)` 里 `e.type = Σ.responseType ?? "login"`，紧接着
+  `e.type!=="device" && Es(s.redirectUri) && (e.type="login")`。
+  `Es` = 一个「同源且同路径前缀」的判定：`t.origin !== origin || pathname` 不匹配则 false；
+  而 `Un`（meta `casdoor-issuer` 取的前缀）当前是空串 ⇒ **任何同源 redirect_uri 都会被判为「自家页面」**，
+  强制 `login`。我们的 `--redirect-url` 原本是 `https://auth.zhu2006.xyz:8443/oauth2/callback` = 同源 ⇒ 中招。
+- 修法（三处，缺一不可）：
+  1. `OAUTH2_PROXY_REDIRECT_URL` → `https://math.zhu2006.xyz:8443/oauth2/callback`（换一个源）；
+  2. 两个 math site block 加 `handle /oauth2/* { reverse_proxy 127.0.0.1:4180 }`（放在 forward_auth 之前，
+     否则 `/oauth2/start` 自己也要过 forward_auth → 死循环）；
+  3. Casdoor 应用 `zhu-sso` 的 `redirectUris` 补这条（不加会报「重定向 URI … 在许可跳转列表中未找到」）。
+- 验证：playwright 从 `https://math.zhu2006.xyz:8443/` 进 → 登录 → 落到 `研数 · 控制台`、`已同步 v106`、今日题单 8 题。
+
+### ② 跳回来了，但页面显示「未登录」、`/api/state` 401
+
+- 根因：`uvicorn.Config` 默认 `proxy_headers=True`，`forwarded_allow_ips` 默认 `127.0.0.1` ⇒ Caddy 传的
+  `X-Forwarded-For` 被写进 `scope["client"]`。而 `bridge/auth.py` 的边缘身份分支要求
+  `ctx.client_ip == TRUSTED_EDGE_ADDR`（`127.0.0.1`）⇒ 真实浏览器进来时 client 成了公网 IP，
+  `Remote-User` 被 `decide_without_lookup` 丢掉 ⇒ 匿名 ⇒ 401。
+- 实证：直连 8081 带 `Remote-User: zhu` → 200；**再加一个 `X-Forwarded-For` 头 → 401**。
+- 修法：`uvicorn.Config(..., proxy_headers=False)`（`bridge/api.py`）。代价：匿名桶退化成共享
+  `ip:127.0.0.1`（匿名请求本就过不了 forward_auth，影响可接受）。
+
+### ③ 顺手修的假绿：`scripts/prepush_check.sh` 的快照没软链 `frontend/dist`
+
+`git checkout-index` 导出的副本里 `frontend/dist` 不存在 ⇒ 4 个 `StaticSite` 测试报
+「静态根里没有 index.html」。工作树里跑全量是 375 OK，`--quick` 却红。补上 `frontend/dist` 软链后 `--quick` 全绿。
+
+**教训**：SSO 这类**只在浏览器里跑前端逻辑**的链路，curl 版 e2e 会给出假绿（它绕过了 Casdoor 的登录表单、
+而且从 127.0.0.1 发请求会让 `X-Forwarded-For` 恰好等于回环）。验收要**用无头浏览器真点一遍**。
+
+**门禁**：unittest 375 · coach pytest 702 · 契约 87/0/0 · refcheck 全绿 · prepush --quick 全绿。
+**线上**：Caddy reload + oauth2-proxy 容器按 env 重建 + Casdoor 应用 `redirectUris` 变更（三者都已做）。
