@@ -372,8 +372,15 @@ async def amain() -> int:
     log.info("server.starting", host=cfg.bind_host, port=cfg.port,
              modules=len(bridge.registry.loaded), static_root=str(bridge.static_root),
              coach="mounted at /coach-api")
+    # ⚠️ proxy_headers=False 必须：uvicorn 默认 True 会把 X-Forwarded-For 写进
+    #    scope["client"]，bridge 的边缘身份分支判的是 `ctx.client_ip == 127.0.0.1`
+    #    （见 bridge/auth.py TRUSTED_EDGE_ADDR）⇒ 真实浏览器经 Caddy 进来时
+    #    client 成了公网 IP，Remote-User 被丢掉 ⇒ 全站 401（2026-12-21 线上实测：
+    #    加一个 `X-Forwarded-For` 头打 8081 的 /api/state 就从 200 变 401）。
+    #    代价：匿名桶（ip:127.0.0.1）退化成共享桶；匿名请求本就过不了 forward_auth。
     server = uvicorn.Server(uvicorn.Config(app, host=cfg.bind_host, port=cfg.port,
-                                           log_config=None, access_log=False))
+                                           log_config=None, access_log=False,
+                                           proxy_headers=False))
     await server.serve()
     return 0
 

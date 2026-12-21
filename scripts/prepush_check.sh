@@ -89,7 +89,7 @@ git checkout-index -a --prefix="$TMP/" || { echo "❌ checkout-index 失败（�
 # 副本里没有（也不该有）被 gitignore 的目录：链回真身，测试才跑得起来
 # ⚠️ `dsh/math-drill-plugin/node_modules` 必须单独列 —— 插件有**自己的** node_modules
 #    （由 `tools/link-dsh-deps.mjs` 建，见 ADR-015/v2.16），漏了就是"33 条全红"。
-for p in .venv frontend/node_modules dsh/math-drill-plugin/node_modules data references; do
+for p in .venv frontend/node_modules frontend/dist dsh/math-drill-plugin/node_modules data references; do
   [ -e "$ROOT/$p" ] && ln -s "$ROOT/$p" "$TMP/$p"
 done
 echo "副本：$TMP（$STAGED 个暂存文件 + 5 个 ignore 面软链）"
